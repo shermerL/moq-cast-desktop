@@ -66,22 +66,6 @@ impl DiagnosticsUi {
         }
         moqcast_ui::v2::settings_row(ui, text(locale, "日志", "Logs"), |ui| {
             if (moqcast_ui::v2::Action {
-                label: text(locale, "导出本地日志", "Export local logs"),
-                size: egui::vec2(108.0, 40.0),
-                enabled: file_available && self.export_rx.is_none(),
-                tone: moqcast_ui::v2::ActionTone::Neutral,
-            })
-            .show(ui)
-            .on_hover_text(text(
-                locale,
-                "日志仅保存在本机，导出时由你选择位置。",
-                "Logs stay on this Mac; choose a location when exporting.",
-            ))
-            .clicked()
-            {
-                self.choose_export(ui.ctx().clone());
-            }
-            if (moqcast_ui::v2::Action {
                 label: text(locale, "打开目录", "Open folder"),
                 size: egui::vec2(96.0, 40.0),
                 enabled: file_available && self.open_rx.is_none(),
@@ -95,6 +79,22 @@ impl DiagnosticsUi {
             .clicked()
             {
                 self.open_directory(ui.ctx().clone());
+            }
+            if (moqcast_ui::v2::Action {
+                label: text(locale, "导出本地日志", "Export local logs"),
+                size: egui::vec2(108.0, 40.0),
+                enabled: file_available && self.export_rx.is_none(),
+                tone: moqcast_ui::v2::ActionTone::Neutral,
+            })
+            .show(ui)
+            .on_hover_text(text(
+                locale,
+                "ZIP 包含本地日志、环境和媒体会话摘要。",
+                "The ZIP contains local logs, environment details and media session summaries.",
+            ))
+            .clicked()
+            {
+                self.choose_export(ui.ctx().clone());
             }
         });
         if let Some(status) = self.localized_status(locale) {
@@ -136,13 +136,12 @@ impl DiagnosticsUi {
             .max_size(context.content_rect().size() - egui::vec2(72.0, 96.0))
             .min_size(egui::vec2(480.0, 280.0))
             .show(context, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(text(locale, "最低级别", "Minimum level"));
-                    moqcast_ui::v2::select(
-                        ui,
-                        egui::ComboBox::from_id_salt("diagnostics-level")
-                            .selected_text(self.minimum_level.as_str()),
-                        |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    egui::ComboBox::from_id_salt("diagnostics-level")
+                        .width(74.0)
+                        .selected_text(self.minimum_level.as_str())
+                        .show_ui(ui, |ui| {
                             for level in [
                                 LogLevel::Error,
                                 LogLevel::Warn,
@@ -151,31 +150,30 @@ impl DiagnosticsUi {
                             ] {
                                 ui.selectable_value(&mut self.minimum_level, level, level.as_str());
                             }
-                        },
-                    );
-                    ui.label(text(locale, "搜索", "Search"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(220.0)
-                            .hint_text(text(
-                                locale,
-                                "模块、线程或事件",
-                                "Target, thread, or event",
-                            )),
+                        });
+                    let search_width = (ui.available_width() - 188.0).max(64.0);
+                    moqcast_ui::v2::search_field(
+                        ui,
+                        egui::Id::new("diagnostics-log-search"),
+                        text(locale, "搜索日志", "Search logs"),
+                        &mut self.search,
+                        search_width,
                     );
                     moqcast_ui::v2::switch_with_label(
                         ui,
                         &mut self.pause_auto_scroll,
-                        text(locale, "暂停自动滚动", "Pause auto-scroll"),
-                    );
-                });
-
-                self.display_cache
-                    .refresh(&self.snapshot, self.minimum_level, &self.search);
-                ui.horizontal(|ui| {
+                        text(locale, "暂停", "Pause"),
+                    )
+                    .on_hover_text(text(
+                        locale,
+                        "暂停自动滚动",
+                        "Pause auto-scroll",
+                    ));
+                    self.display_cache
+                        .refresh(&self.snapshot, self.minimum_level, &self.search);
                     if (moqcast_ui::v2::Action {
-                        label: text(locale, "复制当前结果", "Copy visible logs"),
-                        size: egui::vec2(124.0, 40.0),
+                        label: text(locale, "复制", "Copy"),
+                        size: egui::vec2(64.0, 34.0),
                         enabled: true,
                         tone: moqcast_ui::v2::ActionTone::Neutral,
                     })
@@ -184,17 +182,10 @@ impl DiagnosticsUi {
                     {
                         context.copy_text(self.display_cache.lines.join("\n"));
                     }
-                    ui.label(
-                        RichText::new(format!(
-                            "{}: {}",
-                            text(locale, "已丢弃日志项", "Dropped log entries"),
-                            self.snapshot.dropped()
-                        ))
-                        .small(),
-                    );
                 });
                 ui.separator();
                 let scroll = egui::ScrollArea::both()
+                    .max_height((ui.available_height() - 26.0).max(24.0))
                     .stick_to_bottom(!self.pause_auto_scroll)
                     .auto_shrink([false, false]);
                 if self.display_cache.lines.is_empty() {
@@ -216,6 +207,14 @@ impl DiagnosticsUi {
                         }
                     });
                 }
+                ui.separator();
+                ui.small(format!(
+                    "{} {} · {} {}",
+                    self.display_cache.lines.len(),
+                    text(locale, "条记录", "entries"),
+                    text(locale, "已丢弃", "Dropped"),
+                    self.snapshot.dropped()
+                ));
             });
         self.visible = open;
         !open
@@ -477,10 +476,7 @@ mod tests {
 
     #[test]
     fn log_window_pause_label_click_toggles_once() {
-        for (locale, label) in [
-            (Locale::Chinese, "暂停自动滚动"),
-            (Locale::English, "Pause auto-scroll"),
-        ] {
+        for (locale, label) in [(Locale::Chinese, "暂停"), (Locale::English, "Pause")] {
             let diagnostics = moqcast_diagnostics::init(moqcast_diagnostics::Config::without_file(
                 crate::build_info::diagnostics(),
                 "UI fixture",

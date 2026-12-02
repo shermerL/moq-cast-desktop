@@ -273,7 +273,7 @@ fn nearby_highlights_only_playing_not_preparing_or_stopping() {
         );
         let size = egui::vec2(1040.0, 700.0);
         let out = render(&ctx, &mut app, &s, size, vec![]);
-        let pos = painted(&out, "Return").center();
+        let pos = painted(&out, "Return to player").center();
         for pressed in [true, false] {
             render(
                 &ctx,
@@ -602,4 +602,246 @@ fn waiting_for_another_video_track_clears_the_uploaded_texture() {
     state.set_remote_video("fixture", Default::default());
     app.sync_playback_frame(&ctx, &state, None);
     assert!(app.playback_texture.is_none() && app.playback_identity.is_none());
+}
+
+#[test]
+fn home_navigation_opens_the_relay_directory_and_preserves_the_selected_revision() {
+    let (mut app, mut commands) = fixture();
+    let mut state = AppSnapshot::default();
+    let generation = state.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    state.relay.server = "relay.example".into();
+    state.relay.entries.insert("screen/blue".into(), 9);
+    state.relay.version = Some("internal-version".into());
+    let ctx = egui::Context::default();
+    let size = egui::vec2(680.0, 520.0);
+    for label in ["Relay", "Watch"] {
+        let out = render(&ctx, &mut app, &state, size, vec![]);
+        let target = painted(&out, label);
+        if label == "Relay" {
+            assert!(
+                target.bottom() <= 56.0,
+                "transport switch belongs in the home header"
+            );
+        } else {
+            assert_eq!(app.page, Page::Relay);
+            assert!(painted(&out, "screen/blue").right() < target.left());
+            assert!(painted(&out, "Connected").bottom() < painted(&out, "Shared broadcasts").top());
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "internal-version")));
+        }
+        let pos = target.center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut app,
+                &state,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+    assert!(
+        matches!(commands.try_recv(), Ok(UserCommand::Relay(crate::relay::Command::Watch(s)))
+        if s.generation == generation && s.path == "screen/blue" && s.revision == 9)
+    );
+}
+
+#[test]
+fn linux_player_information_shows_the_last_audio_row_above_the_toolbar() {
+    let (mut app, _) = fixture();
+    app.page = Page::Watch;
+    let s = AppSnapshot {
+        media: MediaState::Viewing {
+            path: "screen/blue".into(),
+        },
+        remote_audio: RemoteAudioSnapshot {
+            phase: RemoteAudioPhase::PcmSubmitted,
+            codec: Some("Opus".into()),
+            sample_rate: Some(48000),
+            channels: Some(2),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let size = egui::vec2(680.0, 520.0);
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    let bounds = out
+        .platform_output
+        .accesskit_update
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find_map(|(_, n)| {
+            (n.label() == Some("Playback information"))
+                .then(|| n.bounds())
+                .flatten()
+        })
+        .expect("accessible player information button");
+    let pos = egui::pos2(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
+    for pressed in [true, false] {
+        render(
+            &ctx,
+            &mut app,
+            &s,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    let audio = painted(&out, "48 kHz · 2 channels");
+    assert!(audio.is_positive() && audio.bottom() < size.y - 52.0);
+}
+
+#[test]
+fn relay_publication_card_manages_and_stops_the_current_owner() {
+    let (mut app, mut commands) = fixture();
+    app.page = Page::Relay;
+    let mut s = AppSnapshot::default();
+    let connection = s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    s.route = crate::relay::MediaRoute::Publishing {
+        connection,
+        path: "demo/scene-a".into(),
+    };
+    s.media = MediaState::Publishing;
+    let ctx = egui::Context::default();
+    let size = egui::vec2(680.0, 520.0);
+    for label in ["Manage sharing", "Stop"] {
+        app.page = Page::Relay;
+        let out = render(&ctx, &mut app, &s, size, vec![]);
+        let positions = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == label))
+            .count();
+        assert_eq!(positions, 1, "the local card owns {label}");
+        let pos = painted(&out, label).center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut app,
+                &s,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        if label == "Manage sharing" {
+            assert_eq!(app.page, Page::RelayShare);
+            assert!(
+                commands.try_recv().is_err(),
+                "opening a live publication must not refresh its source"
+            );
+        } else {
+            assert_eq!(
+                commands.try_recv().unwrap(),
+                UserCommand::Relay(crate::relay::Command::Stop(s.route.clone()))
+            );
+        }
+    }
+}
+
+#[test]
+fn relay_watch_directory_keeps_stop_and_has_one_return_for_the_current_owner() {
+    for listed_revision in [Some(4), None, Some(5)] {
+        let (mut app, mut commands) = fixture();
+        let mut snapshot = AppSnapshot::default();
+        let connection = snapshot
+            .relay
+            .lifecycle
+            .begin(crate::relay::Phase::Connected);
+        let selection = crate::relay::Selection {
+            generation: connection,
+            path: "screen/blue".into(),
+            revision: 4,
+        };
+        snapshot.view_generation = 7;
+        snapshot.route =
+            crate::relay::MediaRoute::Watching(selection.clone(), snapshot.view_generation);
+        let listed = listed_revision == Some(selection.revision);
+        snapshot.media = if listed {
+            MediaState::Viewing {
+                path: selection.path.clone(),
+            }
+        } else {
+            MediaState::EndedView {
+                path: selection.path.clone(),
+                reason: RemoteViewEnd::Withdrawn,
+            }
+        };
+        if let Some(revision) = listed_revision {
+            snapshot
+                .relay
+                .entries
+                .insert(selection.path.clone(), revision);
+        }
+        let ctx = egui::Context::default();
+        let size = egui::vec2(1040.0, 700.0);
+        for label in ["Return to player", "Stop"] {
+            app.page = Page::Relay;
+            let out = render(&ctx, &mut app, &snapshot, size, vec![]);
+            let count = out
+                .shapes
+                .iter()
+                .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == label))
+                .count();
+            assert_eq!(count, 1, "{label} for listed revision {listed_revision:?}");
+            let pos = painted(&out, label).center();
+            let in_directory = pos.y > painted(&out, "Shared broadcasts").bottom();
+            assert_eq!(in_directory, label == "Return to player" && listed);
+            for pressed in [true, false] {
+                render(
+                    &ctx,
+                    &mut app,
+                    &snapshot,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+            if label == "Return to player" {
+                assert_eq!(app.page, Page::Watch);
+            } else {
+                assert_eq!(app.page, Page::Relay);
+                assert_eq!(
+                    commands.try_recv().unwrap(),
+                    UserCommand::Relay(crate::relay::Command::Stop(snapshot.route.clone()))
+                );
+            }
+            assert!(commands.try_recv().is_err());
+        }
+    }
 }

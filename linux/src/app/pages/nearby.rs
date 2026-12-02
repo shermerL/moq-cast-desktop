@@ -6,7 +6,6 @@ use moqcast_ui::v2::{self, Palette, StatusTone};
 pub(in crate::app) enum NearbyAction {
     Details(String),
     Watch(UserCommand),
-    ReturnToPlayer,
 }
 fn owns_playback(snapshot: &AppSnapshot, id: &str) -> bool {
     if snapshot.route.is_relay() {
@@ -63,13 +62,20 @@ pub(in crate::app) fn show(
     ui.add_space(12.0);
     egui::ScrollArea::vertical()
         .id_salt("v2-nearby-list")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             if !snapshot.peers.values().any(|peer| peer.facts().visible()) {
                 ui.add_space(32.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(egui::RichText::new(locale.no_devices()).color(p.muted));
+                    let (_, rect) = ui.allocate_space(egui::vec2(32.0, 32.0));
+                    v2::monitor(ui, rect, p.muted);
+                    let label = if snapshot.discovery.is_active() {
+                        locale.no_devices()
+                    } else {
+                        locale.text("发现同一网络的设备", "Discover devices on the same network")
+                    };
+                    ui.label(egui::RichText::new(label).color(p.muted));
                 });
             }
             for (id, peer) in snapshot
@@ -88,12 +94,8 @@ pub(in crate::app) fn show(
                         status,
                         tone,
                         current: current && matches!(snapshot.media, MediaState::Viewing { .. }),
-                        watch_label: if current {
-                            locale.text("返回播放器", "Return")
-                        } else {
-                            locale.watch()
-                        },
-                        watch_enabled: current || (!stopping && can_watch(snapshot, id)),
+                        watch_label: locale.watch(),
+                        watch_enabled: !stopping && can_watch(snapshot, id),
                         details_label: locale.device_details(),
                         compact,
                     },
@@ -102,13 +104,9 @@ pub(in crate::app) fn show(
                     result = Some(NearbyAction::Details(id.clone()));
                 }
                 if response.watch {
-                    result = Some(if current {
-                        NearbyAction::ReturnToPlayer
-                    } else {
-                        NearbyAction::Watch(UserCommand::StartWatching {
-                            path: crate::screen_path::for_peer(id),
-                        })
-                    });
+                    result = Some(NearbyAction::Watch(UserCommand::StartWatching {
+                        path: crate::screen_path::for_peer(id),
+                    }));
                 }
                 ui.add_space(8.0);
             }

@@ -189,7 +189,7 @@ impl WatchChrome {
         }
         let mut command = None;
         let enabled = phase != WatchPhase::Stopping;
-        let compact = available.width() < 680.0;
+        let compact = available.width() <= 680.0;
         let mut active = false;
         ui.scope_builder(
             UiBuilder::new()
@@ -335,13 +335,16 @@ impl WatchChrome {
                                 self.info.open(),
                             );
                             active |= crate::components::player_info::player_info_from_button(
-                                ui,
                                 &mut self.info,
                                 locale,
                                 now,
                                 snapshot,
                                 button,
                                 Some(palette),
+                                Some(egui::Rect::from_min_max(
+                                    rects.stage.min,
+                                    egui::pos2(rects.stage.right(), bar.top()),
+                                )),
                             )
                             .active();
                             if snapshot.stats.is_some() {

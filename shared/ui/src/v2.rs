@@ -4,7 +4,8 @@ use egui::{Color32, Context, Frame, Margin, Response, RichText, Stroke, Ui, Vec2
 
 mod form;
 pub use form::{
-    TextField, disclosure, disclosure_with_badge, segmented, select, switch, switch_with_label,
+    TextField, disclosure, disclosure_with_badge, home_header, search_field, segmented, select,
+    switch, switch_with_label,
 };
 
 /// Semantic colors for the S2 desktop shell.
@@ -633,6 +634,85 @@ pub fn nearby_row(ui: &mut Ui, spec: NearbyRow<'_>) -> RowResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_card_fits_short_details_and_keeps_its_action_reachable() {
+        for detail in [
+            "This broadcast ended.".to_owned(),
+            "A long failure explanation. ".repeat(100),
+        ] {
+            let ctx = egui::Context::default();
+            install(&ctx);
+            let render = |events| {
+                let mut action = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(680.0, 320.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let button = canvas_message(
+                            ui,
+                            CanvasMessage {
+                                title: "Playback ended",
+                                detail: &detail,
+                                action: "Return to Relay",
+                            },
+                        );
+                        action = Some((button.rect, button.clicked()));
+                    },
+                );
+                out.textures_delta.clear();
+                (out, action.unwrap())
+            };
+            let (out, (button, _)) = render(vec![]);
+            let (glyphs, clip) = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == detail => {
+                        Some((t.visual_bounding_rect(), s.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect("detail is painted");
+            if detail.starts_with("This") {
+                assert!(clip.contains_rect(glyphs));
+                assert!(
+                    (0.0..22.0).contains(&(button.top() - glyphs.bottom())),
+                    "short detail and action should be adjacent: {glyphs:?} {button:?}"
+                );
+            } else {
+                assert!(glyphs.bottom() > clip.bottom() && clip.bottom() < button.top());
+                render(vec![
+                    egui::Event::PointerMoved(clip.intersect(glyphs).center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        phase: egui::TouchPhase::Move,
+                        delta: egui::vec2(0.0, -600.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                let (scrolled, (after, _)) = render(vec![]);
+                assert_eq!(after, button);
+                assert!(scrolled.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.text() == detail && t.visual_bounding_rect().top() < glyphs.top())));
+            }
+            let pos = button.center();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![egui::Event::PointerMoved(pos), click(true)]);
+            assert!(render(vec![click(false)]).1.1);
+        }
+    }
 
     #[test]
     fn player_workspace_fills_width_and_reserves_controls() {
@@ -1392,13 +1472,13 @@ pub fn player_info_control(
         })
         .inner;
     crate::components::player_info::player_info_from_button(
-        ui,
         state,
         locale,
         now,
         snapshot,
         button,
         Some(Palette::for_ui(ui)),
+        None,
     )
 }
 
@@ -1499,17 +1579,38 @@ pub fn canvas_message(ui: &mut Ui, message: CanvasMessage<'_>) -> Response {
     let available = ui.available_rect_before_wrap();
     let p = Palette::for_ui(ui);
     ui.painter().rect_filled(available, 0, Color32::BLACK);
-    let size = egui::vec2(
-        (available.width() - 32.0).clamp(1.0, 480.0),
-        (available.height() - 24.0).clamp(
-            1.0,
-            if message.detail.is_empty() {
-                150.0
-            } else {
-                250.0
-            },
-        ),
+    let width = (available.width() - 32.0).clamp(1.0, 420.0);
+    let text_width = (width - 32.0).max(1.0);
+    let title = egui::WidgetText::from(
+        RichText::new(message.title)
+            .size(18.0)
+            .variation(b"wght", 600.0)
+            .color(p.text),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Wrap),
+        text_width,
+        egui::FontSelection::Default,
     );
+    let detail = egui::WidgetText::from(RichText::new(message.detail).size(13.0).color(p.muted));
+    let details_height = if message.detail.is_empty() {
+        0.0
+    } else {
+        8.0 + detail
+            .clone()
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Wrap),
+                text_width,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .y
+            .min(160.0)
+    };
+    let height = 32.0 + title.size().y + details_height + 12.0 + 44.0;
+    let size = egui::vec2(width, height.min((available.height() - 24.0).max(1.0)));
     let card = egui::Rect::from_center_size(available.center(), size);
     ui.painter().rect(
         card,
@@ -1524,30 +1625,23 @@ pub fn canvas_message(ui: &mut Ui, message: CanvasMessage<'_>) -> Response {
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::Center)),
         |ui| {
-            ui.label(
-                RichText::new(message.title)
-                    .size(18.0)
-                    .variation(b"wght", 600.0)
-                    .color(p.text),
-            );
-            if !message.detail.is_empty() {
-                ui.add_space(8.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("canvas-message-detail")
-                    .max_height((inner.bottom() - ui.cursor().top() - 58.0).max(1.0))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(message.detail).size(13.0).color(p.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
-            }
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.label(title);
             let footer = egui::Rect::from_min_max(
                 egui::pos2(inner.left(), inner.bottom() - 44.0),
                 inner.max,
             );
+            if !message.detail.is_empty() {
+                ui.add_space(8.0);
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+                egui::ScrollArea::vertical()
+                    .id_salt("canvas-message-detail")
+                    .min_scrolled_height(0.0)
+                    .max_height((footer.top() - 12.0 - ui.cursor().top()).max(0.0))
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(detail).wrap());
+                    });
+            }
             ui.scope_builder(
                 egui::UiBuilder::new()
                     .max_rect(footer)

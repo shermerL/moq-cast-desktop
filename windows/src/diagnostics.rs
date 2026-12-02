@@ -82,6 +82,15 @@ impl DiagnosticsUi {
                 self.open_directory();
             }
         });
+        ui.label(
+            RichText::new(text(
+                locale,
+                "ZIP 包含日志、环境及媒体会话摘要。",
+                "The ZIP includes logs, environment and media session summaries.",
+            ))
+            .small()
+            .color(v2::Palette::for_ui(ui).muted),
+        );
         if !available {
             v2::notice(
                 ui,
@@ -135,11 +144,16 @@ impl DiagnosticsUi {
         }
         self.refresh_snapshot();
         let mut open = self.visible;
+        let palette = moqcast_ui::v2::Palette::new(context.global_style().visuals.dark_mode);
+        let max_size = (context.content_rect().size() - egui::vec2(104.0, 128.0))
+            .max(egui::vec2(160.0, 120.0));
         egui::Window::new(text(locale, "应用日志", "Application logs"))
+            .frame(palette.dialog().inner_margin(16))
             .id(egui::Id::new("diagnostics-log-window"))
             .open(&mut open)
-            .default_size(egui::vec2(860.0, 520.0))
-            .min_size(egui::vec2(520.0, 320.0))
+            .default_size(egui::vec2(860.0, 520.0).min(max_size))
+            .min_size(egui::vec2(460.0, 260.0).min(max_size))
+            .max_size(max_size)
             .show(context, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let level_label = ui.label(text(locale, "最低级别", "Minimum level"));
@@ -160,16 +174,15 @@ impl DiagnosticsUi {
                     )
                     .response
                     .labelled_by(level_label.id);
-                    ui.label(text(locale, "搜索", "Search"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .desired_width(220.0)
-                            .hint_text(text(
-                                locale,
-                                "目标、线程或事件",
-                                "Target, thread, or event",
-                            )),
-                    );
+                    let label = ui.label(text(locale, "搜索", "Search"));
+                    moqcast_ui::v2::search_field(
+                        ui,
+                        egui::Id::new("diagnostics-search"),
+                        text(locale, "目标、线程或事件", "Target, thread, or event"),
+                        &mut self.search,
+                        170.0,
+                    )
+                    .labelled_by(label.id);
                     moqcast_ui::v2::switch_with_label(
                         ui,
                         &mut self.pause_auto_scroll,

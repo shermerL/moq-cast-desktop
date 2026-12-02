@@ -9,7 +9,9 @@ use crate::{COLORS, Radius, Spacing, TypographyRole, typography};
 use super::button::{IconButtonSpec, player_icon_button};
 
 const PANEL_WIDTH: f32 = 300.0;
+#[cfg(test)]
 const PANEL_MIN_WIDTH: f32 = 180.0;
+const STAGE_GAP: f32 = 8.0;
 const SAMPLE_INTERVAL: f64 = 1.0;
 
 /// Locale used by the shared playback information control.
@@ -214,17 +216,17 @@ pub fn player_info_control(
         ui,
         IconButtonSpec::player("ⓘ", info_button_label(locale)).enabled(enabled),
     );
-    player_info_from_button(ui, state, locale, now, snapshot, button, None)
+    player_info_from_button(state, locale, now, snapshot, button, None, None)
 }
 
 pub(crate) fn player_info_from_button(
-    ui: &mut Ui,
     state: &mut PlayerInfoState,
     locale: PlayerInfoLocale,
     now: f64,
     snapshot: PlayerInfoSnapshot<'_>,
     button: egui::Response,
     palette: Option<crate::v2::Palette>,
+    stage_above_toolbar: Option<egui::Rect>,
 ) -> PlayerInfoResponse {
     state.sync_generation(snapshot.generation);
     if !button.enabled() && state.open {
@@ -238,43 +240,95 @@ pub(crate) fn player_info_from_button(
 
     if state.open {
         state.meter.observe(now, snapshot.frame);
-        ui.ctx()
+        button
+            .ctx
             .request_repaint_after(state.meter.repaint_after(now));
     }
 
     let was_open = state.open;
-    let available =
-        (ui.ctx().content_rect().width() - Spacing::MD * 2.0).clamp(PANEL_MIN_WIDTH, PANEL_WIDTH);
-    let popup_id = button.id.with("playback-information");
-    Popup::from_response(&button)
-        .id(popup_id)
+    let viewport = button.ctx.content_rect();
+    let bounds = stage_above_toolbar.unwrap_or(viewport);
+    let width = (bounds.width() - 2.0 * STAGE_GAP).min(PANEL_WIDTH).max(1.0);
+    let frame = egui::Frame::popup(&button.ctx.global_style())
+        .fill(palette.map_or(COLORS.player_bar.into(), |p| p.surface))
+        .stroke(Stroke::new(
+            1.0,
+            palette.map_or(
+                Color32::from(COLORS.player_muted).gamma_multiply(0.45),
+                |p| p.border,
+            ),
+        ))
+        .corner_radius(CornerRadius::same(Radius::MD as u8))
+        .inner_margin(Margin::symmetric(12, 8));
+    let margins = frame.total_margin().sum();
+    let mut popup = Popup::from_response(&button)
+        .id(button.id.with("playback-information"))
         .open_bool(&mut state.open)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .align(RectAlign::TOP_END)
-        .width(available)
-        .frame(
-            egui::Frame::popup(ui.style())
-                .fill(palette.map_or(COLORS.player_bar.into(), |p| p.surface))
-                .stroke(Stroke::new(
-                    1.0,
-                    palette.map_or(
-                        Color32::from(COLORS.player_muted).gamma_multiply(0.45),
-                        |p| p.border,
-                    ),
-                ))
-                .corner_radius(CornerRadius::same(Radius::MD as u8))
-                .inner_margin(Margin::same(Spacing::MD as i8)),
-        )
-        .show(|ui| {
-            ui.visuals_mut().override_text_color =
-                Some(palette.map_or(COLORS.player_text.into(), |p| p.text));
-            ui.visuals_mut().weak_text_color =
-                Some(palette.map_or(COLORS.player_muted.into(), |p| p.muted));
-            egui::ScrollArea::vertical()
-                .max_height((ui.ctx().content_rect().height() - 100.0).max(80.0))
-                .show(ui, |ui| {
-                    show_player_info(ui, locale, snapshot, state.meter.updates_per_second);
-                });
+        .width(width)
+        .frame(frame);
+    if let Some(stage) = stage_above_toolbar {
+        let right = if stage.width() <= 680.0 {
+            stage.right() - Spacing::MD
+        } else {
+            button.rect.right()
+        };
+        popup = popup
+            .anchor(egui::pos2(right, stage.bottom()))
+            .gap(STAGE_GAP)
+            .align_alternatives(&[]);
+    }
+    let panel = popup.show(|ui| {
+        ui.set_width((width - margins.x).max(1.0));
+        ui.set_max_height((bounds.height() - 2.0 * STAGE_GAP - margins.y).max(0.0));
+        ui.visuals_mut().override_text_color =
+            Some(palette.map_or(COLORS.player_text.into(), |p| p.text));
+        ui.visuals_mut().weak_text_color =
+            Some(palette.map_or(COLORS.player_muted.into(), |p| p.muted));
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.horizontal(|ui| {
+            ui.label(typography(
+                panel_title(locale),
+                TypographyRole::Section,
+                ui.visuals().text_color(),
+            ));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let palette = palette.unwrap_or_else(|| crate::v2::Palette::for_ui(ui));
+                let close = crate::v2::toolbar_icon_button(
+                    ui,
+                    crate::v2::Icon::Close,
+                    if locale == PlayerInfoLocale::Chinese {
+                        "关闭"
+                    } else {
+                        "Close"
+                    },
+                    26.0,
+                    palette,
+                    false,
+                );
+                if close.clicked() {
+                    ui.close();
+                }
+            });
         });
+        ui.add_space(3.0);
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::thin();
+        egui::ScrollArea::vertical()
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| {
+                show_player_info(ui, locale, snapshot, state.meter.updates_per_second);
+            });
+        frame.widget_rect(ui.min_rect())
+    });
+    // Area pivots use the previous measured size. Reposition changed content before painting.
+    if let (Some(stage), Some(panel)) = (stage_above_toolbar, panel)
+        && (stage.bottom() - STAGE_GAP - panel.inner.bottom()).abs() > 0.51
+    {
+        button
+            .ctx
+            .request_discard("playback information changed size");
+    }
     if was_open && !state.open {
         state.meter.reset();
     }
@@ -293,18 +347,10 @@ fn show_player_info(
     updates_per_second: Option<f64>,
 ) {
     ui.spacing_mut().interact_size.y = 20.0;
-    ui.spacing_mut().item_spacing.y = 3.0;
-    ui.label(typography(
-        panel_title(locale),
-        TypographyRole::Section,
-        ui.visuals().text_color(),
-    ));
-    ui.add_space(Spacing::XS);
+    ui.spacing_mut().item_spacing.y = 0.0;
     if let Some(source) = snapshot.source {
         info_row(ui, source_label(locale), source.to_owned());
-        ui.add_space(Spacing::SM);
-        ui.separator();
-        ui.add_space(Spacing::SM);
+        ui.add(egui::Separator::default().spacing(6.0));
     }
     info_section(ui, video_section_label(locale));
     info_row(
@@ -330,7 +376,6 @@ fn show_player_info(
     } else {
         text("未提供", "Unavailable")
     };
-    info_row(ui, text("角色", "Role"), text("观看", "Viewer").to_owned());
     info_row(
         ui,
         text("请求策略", "Requested policy"),
@@ -382,9 +427,7 @@ fn show_player_info(
         });
     info_row(ui, frame_rate_label(locale), update_rate);
 
-    ui.add_space(Spacing::SM);
-    ui.separator();
-    ui.add_space(Spacing::SM);
+    ui.add(egui::Separator::default().spacing(6.0));
     info_section(ui, audio_section_label(locale));
     info_row(
         ui,
@@ -412,12 +455,12 @@ fn info_section(ui: &mut Ui, label: &str) {
         TypographyRole::Meta,
         ui.visuals().text_color(),
     ));
-    ui.add_space(Spacing::XS);
+    ui.add_space(3.0);
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: String) {
     let (row, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 22.0), egui::Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), 20.0), egui::Sense::hover());
     let label_width = (row.width() * 0.38).min(104.0);
     let label_rect = egui::Rect::from_min_max(
         row.min,
@@ -427,21 +470,19 @@ fn info_row(ui: &mut Ui, label: &str, value: String) {
         egui::pos2((label_rect.right() + 8.0).min(row.right()), row.top()),
         row.max,
     );
-    ui.scope_builder(
+    ui.new_child(
         egui::UiBuilder::new()
             .max_rect(label_rect)
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        |ui| {
-            ui.add(
-                Label::new(typography(
-                    label,
-                    TypographyRole::Meta,
-                    ui.visuals().weak_text_color(),
-                ))
-                .halign(egui::Align::Min)
-                .truncate(),
-            );
-        },
+    )
+    .add(
+        Label::new(typography(
+            label,
+            TypographyRole::Meta,
+            ui.visuals().weak_text_color(),
+        ))
+        .halign(egui::Align::Min)
+        .truncate(),
     );
     let mut text = typography(
         value.as_str(),
@@ -451,14 +492,12 @@ fn info_row(ui: &mut Ui, label: &str, value: String) {
     if matches!(value.as_bytes().first(), Some(b'0'..=b'9')) {
         text = text.monospace();
     }
-    ui.scope_builder(
+    ui.new_child(
         egui::UiBuilder::new()
             .max_rect(value_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            ui.add(Label::new(text).halign(egui::Align::Max).truncate());
-        },
-    );
+    )
+    .add(Label::new(text).halign(egui::Align::Max).truncate());
     response.on_hover_text(value);
 }
 

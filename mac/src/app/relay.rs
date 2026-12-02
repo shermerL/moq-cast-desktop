@@ -96,7 +96,7 @@ fn active_banner(
     ui: &mut egui::Ui,
     source: &str,
     path: &str,
-    return_label: &str,
+    return_label: Option<&str>,
     stop_label: &str,
     stop_enabled: bool,
 ) -> (bool, bool) {
@@ -122,14 +122,16 @@ fn active_banner(
                     }
                     .show(ui)
                     .clicked();
-                    returned = Action {
-                        label: return_label,
-                        size: egui::vec2(88.0, 40.0),
-                        enabled: true,
-                        tone: ActionTone::Neutral,
+                    if let Some(label) = return_label {
+                        returned = Action {
+                            label,
+                            size: egui::vec2(88.0, 40.0),
+                            enabled: true,
+                            tone: ActionTone::Neutral,
+                        }
+                        .show(ui)
+                        .clicked();
                     }
-                    .show(ui)
-                    .clicked();
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (_, dot) = ui.allocate_space(egui::vec2(8.0, 8.0));
@@ -183,75 +185,56 @@ impl MoqCastApp {
         snapshot: &AppSnapshot,
         metrics: moqcast_ui::v2::Metrics,
     ) {
-        if matches!(self.page, Page::Watch | Page::RelayShare) {
+        if !matches!(self.page, Page::Relay | Page::Nearby)
+            || snapshot.media_owner.is_none()
+            || (snapshot.media_owner == Some(MediaOwner::Share)
+                && snapshot.relay_media() == (self.page == Page::Relay))
+        {
             return;
         }
-        let palette = Palette::for_ui(root);
-        egui::Panel::top("relay-navigation")
+        egui::Panel::top("active-media-navigation")
             .frame(
                 Frame::new()
-                    .fill(palette.canvas)
+                    .fill(Palette::for_ui(root).canvas)
                     .inner_margin(egui::Margin::symmetric(metrics.inset, 4)),
             )
             .show(root, |ui| {
-                ui.horizontal(|ui| {
-                    for (page, label) in [
-                        (Page::Nearby, self.text("附近设备", "Nearby")),
-                        (Page::Relay, "Relay"),
-                    ] {
-                        if (Action {
-                            label,
-                            size: egui::vec2(128.0, 40.0),
-                            enabled: true,
-                            tone: if self.page == page {
-                                ActionTone::Primary
-                            } else {
-                                ActionTone::Neutral
-                            },
-                        })
-                        .show(ui)
-                        .clicked()
-                        {
-                            self.page = page;
-                        }
-                    }
-                });
-                if snapshot.media_owner.is_some() {
-                    ui.add_space(6.0);
-                    let relay = snapshot.relay_media();
-                    let source = if relay {
-                        "Relay"
+                let relay = snapshot.relay_media();
+                let source = if relay {
+                    "Relay"
+                } else {
+                    self.text("附近设备", "Nearby")
+                };
+                let path = snapshot
+                    .media_path
+                    .as_deref()
+                    .unwrap_or(self.text("屏幕共享", "Screen share"));
+                let directory_has_return = self.page == Page::Relay
+                    && snapshot.media_owner == Some(MediaOwner::Watch)
+                    && matches!(&snapshot.media_source, MediaSource::Relay(selection) if snapshot.relay.contains(selection));
+                let (returned, stopped) = active_banner(
+                    ui,
+                    source,
+                    path,
+                    (!directory_has_return).then_some(self.text("返回", "Return")),
+                    self.text("停止", "Stop"),
+                    snapshot.media.phase() != MediaPhase::Stopping,
+                );
+                if returned {
+                    self.page = if snapshot.media_owner == Some(MediaOwner::Watch) {
+                        Page::Watch
+                    } else if relay {
+                        Page::RelayShare
                     } else {
-                        self.text("附近设备", "Nearby")
+                        Page::ScreenShare
                     };
-                    let path = snapshot
-                        .media_path
-                        .as_deref()
-                        .unwrap_or(self.text("屏幕共享", "Screen share"));
-                    let (returned, stopped) = active_banner(
-                        ui,
-                        source,
-                        path,
-                        self.text("返回", "Return"),
-                        self.text("停止", "Stop"),
-                        snapshot.media.phase() != MediaPhase::Stopping,
-                    );
-                    if returned {
-                        self.page = if snapshot.media_owner == Some(MediaOwner::Watch) {
-                            Page::Watch
-                        } else if relay {
-                            Page::RelayShare
-                        } else {
-                            Page::ScreenShare
-                        };
-                    }
-                    if stopped {
-                        self.command_error = !if snapshot.media_owner == Some(MediaOwner::Watch) {
-                            self.runtime.stop_watching(snapshot.media.generation())
-                        } else {
-                            self.runtime.stop_sharing(snapshot.media.generation())
-                        };
-                    }
+                }
+                if stopped {
+                    self.command_error = !if snapshot.media_owner == Some(MediaOwner::Watch) {
+                        self.runtime.stop_watching(snapshot.media.generation())
+                    } else {
+                        self.runtime.stop_sharing(snapshot.media.generation())
+                    };
                 }
             });
     }
@@ -269,77 +252,61 @@ impl MoqCastApp {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 if connected {
                     self.s2_command_notice(ui);
-                    Palette::for_ui(ui).card().inner_margin(16).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                self.connection_action(ui, snapshot, false);
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    ui.colored_label(
-                                        Palette::for_ui(ui).accent,
-                                        if snapshot.relay.lifecycle.phase() == Phase::Disconnecting
-                                        {
-                                            self.text("正在断开", "Disconnecting")
-                                        } else {
-                                            self.text("已连接", "Connected")
-                                        },
-                                    );
-                                    ui.add(egui::Label::new(&snapshot.relay.server).truncate())
+                    Frame::new()
+                        .fill(Palette::for_ui(ui).soft)
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    self.connection_action(ui, snapshot, false);
+                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                        StatusTone::Success.indicator(ui);
+                                        ui.colored_label(
+                                            Palette::for_ui(ui).text,
+                                            if snapshot.relay.lifecycle.phase()
+                                                == Phase::Disconnecting
+                                            {
+                                                self.text("正在断开", "Disconnecting")
+                                            } else {
+                                                self.text("已连接", "Connected")
+                                            },
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&snapshot.relay.server)
+                                                    .monospace()
+                                                    .color(Palette::for_ui(ui).muted),
+                                            )
+                                            .truncate(),
+                                        )
                                         .on_hover_text(&snapshot.relay.server);
+                                    });
                                 });
                             });
                         });
-                    });
                     if let Some(error) = &snapshot.relay.error {
                         notice(ui, StatusTone::Error, error);
                     }
                     if snapshot.relay.lifecycle.phase() == Phase::Connected {
                         ui.add_space(12.0);
-                        let owns = snapshot.media_owner == Some(MediaOwner::Share)
-                            && snapshot.relay_media();
-                        if moqcast_ui::v2::context_card_with_action(
-                            ui,
-                            moqcast_ui::v2::ContextCard {
-                                heading: self.text("本机", "This device"),
-                                name: snapshot
-                                    .local_device_name
-                                    .as_deref()
-                                    .unwrap_or(self.text("这台 Mac", "This Mac")),
-                                identity: "Relay",
-                                status: match snapshot.media.phase() {
-                                    MediaPhase::Idle => self.text("空闲", "Idle"),
-                                    MediaPhase::PreparingShare | MediaPhase::PreparingWatch => {
-                                        self.text("准备中", "Preparing")
-                                    }
-                                    MediaPhase::Sharing => self.text("正在共享", "Sharing"),
-                                    MediaPhase::Watching => self.text("正在观看", "Watching"),
-                                    MediaPhase::WatchEnded(_) => {
-                                        self.text("播放已结束", "Playback ended")
-                                    }
-                                    MediaPhase::Stopping => self.text("正在停止", "Stopping"),
-                                    MediaPhase::Failed => {
-                                        self.text("媒体任务需要处理", "Media needs attention")
-                                    }
-                                },
-                                tone: super::desktop::media_tone(snapshot.media.phase()),
-                                action: if owns {
-                                    self.text("管理共享", "Manage sharing")
-                                } else {
-                                    self.text("共享到 Relay…", "Share to Relay…")
-                                },
-                            },
-                            moqcast_ui::v2::Metrics::for_width(ui.available_width()),
-                            owns || (snapshot.media.phase() == MediaPhase::Idle
-                                && self.relay_ui.watch_pending.is_none()
-                                && self.relay_ui.publish_pending.is_none()
-                                && !self.picker_pending),
-                        )
-                        .clicked()
-                        {
-                            self.page = Page::RelayShare;
-                        }
+                        self.local_share_strip(ui, snapshot);
                         ui.add_space(12.0);
-                        Palette::for_ui(ui).card().inner_margin(20).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(self.text("共享列表", "Shared broadcasts"))
+                                    .size(16.0)
+                                    .strong(),
+                            );
+                            ui.label(
+                                RichText::new(snapshot.relay.entries.len().to_string())
+                                    .size(12.0)
+                                    .color(Palette::for_ui(ui).muted),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        Palette::for_ui(ui).card().inner_margin(12).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             self.directory(ui, snapshot);
                         });
@@ -458,12 +425,14 @@ impl MoqCastApp {
         if self.relay_ui.pin_cleared {
             notice(ui, StatusTone::Warning, self.text("服务器已更改，旧指纹已清除。请确认新服务器的证书设置后再连接。", "Server changed. The previous pin was cleared. Check certificate settings before connecting."));
         }
-        self.connection_action(ui, snapshot, editable);
+        ui.horizontal(|ui| {
+            self.connection_action(ui, snapshot, editable);
+            if snapshot.relay.lifecycle.phase() == Phase::Connecting {
+                notice(ui, StatusTone::Busy, self.text("正在连接…", "Connecting…"));
+            }
+        });
         if !ui.input(|i| i.pointer.any_down()) {
             self.relay_ui.suppress_connect_gesture = false;
-        }
-        if snapshot.relay.lifecycle.phase() == Phase::Connecting {
-            notice(ui, StatusTone::Busy, self.text("正在连接", "Connecting"));
         }
     }
 
@@ -471,18 +440,25 @@ impl MoqCastApp {
         let phase = snapshot.relay.lifecycle.phase();
         let label = match phase {
             Phase::Connecting => self.text("取消连接", "Cancel connection"),
-            Phase::Connected => self.text("断开 Relay", "Disconnect Relay"),
+            Phase::Connected => self.text("断开", "Disconnect"),
             Phase::Disconnecting => self.text("正在断开", "Disconnecting"),
             Phase::Disconnected | Phase::Failed => self.text("连接", "Connect"),
         };
         if (Action {
             label,
-            size: egui::vec2(180.0, 44.0),
+            size: if matches!(phase, Phase::Connected | Phase::Disconnecting) {
+                egui::vec2(96.0, 34.0)
+            } else {
+                egui::vec2(146.0, 40.0)
+            },
             enabled: phase != Phase::Disconnecting
                 && self.relay_ui.pending.is_none()
                 && snapshot.runtime.phase() == RuntimePhase::Ready,
-            tone: if phase == Phase::Connected {
-                ActionTone::Danger
+            tone: if matches!(
+                phase,
+                Phase::Connected | Phase::Connecting | Phase::Disconnecting
+            ) {
+                ActionTone::Neutral
             } else {
                 ActionTone::Primary
             },
@@ -583,12 +559,6 @@ impl MoqCastApp {
 
     fn directory(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
         let p = Palette::for_ui(ui);
-        ui.label(
-            RichText::new(self.text("共享列表", "Shared broadcasts"))
-                .size(15.0)
-                .variation(b"wght", 600.0)
-                .color(p.text),
-        );
         if snapshot.relay.entries.is_empty() {
             // The pinned SDK has no directory-complete signal. Silence is not an empty or refused directory.
             let empty_height = ui.available_height().clamp(120.0, 152.0);
@@ -613,15 +583,6 @@ impl MoqCastApp {
                         .variation(b"wght", 500.0)
                         .color(p.text),
                     );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(self.text(
-                            "有新的共享公告时会自动显示",
-                            "New shared broadcasts will appear automatically.",
-                        ))
-                        .size(13.0)
-                        .color(p.muted),
-                    );
                 },
             );
             return;
@@ -634,7 +595,10 @@ impl MoqCastApp {
             .auto_shrink([false, true])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
-                for (path, revision) in &snapshot.relay.entries {
+                for (index, (path, revision)) in snapshot.relay.entries.iter().enumerate() {
+                    if index > 0 {
+                        ui.separator();
+                    }
                     let selection = Selection {
                         generation: snapshot.relay.lifecycle.generation(),
                         path: path.clone(),
@@ -650,7 +614,7 @@ impl MoqCastApp {
                                 } else {
                                     self.text("观看", "Watch")
                                 },
-                                size: egui::vec2(144.0, 40.0),
+                                size: egui::vec2(112.0, 36.0),
                                 enabled: current
                                     || (self.relay_ui.pending.is_none()
                                         && self.relay_ui.watch_pending.is_none()
@@ -674,8 +638,12 @@ impl MoqCastApp {
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(egui::Label::new(path).truncate())
-                                    .on_hover_text(path);
+                                let (_, rect) = ui.allocate_space(egui::vec2(30.0, 32.0));
+                                moqcast_ui::v2::monitor(ui, rect, p.muted);
+                                ui.add(
+                                    egui::Label::new(RichText::new(path).monospace()).truncate(),
+                                )
+                                .on_hover_text(path);
                             });
                         });
                     });

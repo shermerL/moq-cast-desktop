@@ -26,6 +26,13 @@ impl MoqCastApp {
                     .inner_margin(egui::Margin::symmetric(metrics.inset, 0)),
             )
             .show(root, |ui| {
+                if matches!(self.page, Page::Nearby | Page::Relay) {
+                    let tabs = [(Page::Nearby, self.locale.nearby()), (Page::Relay, "Relay")];
+                    if v2::home_header(ui, &mut self.page, &tabs, self.locale.settings()) {
+                        self.settings_open = !self.settings_open;
+                    }
+                    return;
+                }
                 let title = match self.page {
                     Page::Nearby | Page::Relay => None,
                     Page::Watch => Some(
@@ -82,37 +89,84 @@ impl MoqCastApp {
         {
             self.page = Page::Watch;
         }
-        if matches!(self.page, Page::Nearby | Page::Relay) {
-            egui::Panel::top("transport-selector").show(root, |ui| {
-                ui.horizontal(|ui| {
-                    let nearby = self.text("附近设备", "Nearby");
-                    ui.selectable_value(&mut self.page, Page::Nearby, nearby);
-                    ui.selectable_value(&mut self.page, Page::Relay, "Relay");
-                    if active && snapshot.route.is_relay() {
-                        let watching =
-                            matches!(snapshot.route, crate::relay::MediaRoute::Watching(_, _));
-                        if ui
-                            .button(if watching {
+        let watching = matches!(
+            snapshot.media,
+            MediaState::PreparingView { .. }
+                | MediaState::Viewing { .. }
+                | MediaState::StoppingView { .. }
+                | MediaState::FailedView { .. }
+                | MediaState::EndedView { .. }
+        );
+        let (tone, status) = self.media_status(snapshot);
+        let share_controls_on_page = !watching
+            && matches!(
+                (&snapshot.route, self.page),
+                (crate::relay::MediaRoute::Publishing { .. }, Page::Relay)
+                    | (crate::relay::MediaRoute::Nearby, Page::Nearby)
+            );
+        if active && matches!(self.page, Page::Nearby | Page::Relay) && !share_controls_on_page {
+            egui::Panel::top("active-media")
+                .exact_size(48.0)
+                .frame(
+                    Frame::new()
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(metrics.inset, 0)),
+                )
+                .show(root, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if (Action {
+                                label: self.text("停止", "Stop"),
+                                size: vec2(72.0, 40.0),
+                                enabled: !matches!(
+                                    snapshot.media,
+                                    MediaState::StoppingView { .. } | MediaState::StoppingPublish
+                                ),
+                                tone: ActionTone::Danger,
+                            })
+                            .show(ui)
+                            .clicked()
+                            {
+                                self.send(if snapshot.route.is_relay() {
+                                    UserCommand::Relay(crate::relay::Command::Stop(
+                                        snapshot.route.clone(),
+                                    ))
+                                } else if watching {
+                                    UserCommand::StopWatching {
+                                        generation: snapshot.view_generation,
+                                    }
+                                } else {
+                                    UserCommand::StopScreenShare
+                                });
+                            }
+                            let label = if watching {
                                 self.text("返回播放器", "Return to player")
                             } else {
-                                self.text("管理 Relay 共享", "Manage Relay share")
-                            })
-                            .clicked()
-                        {
-                            self.page = if watching {
-                                Page::Watch
-                            } else {
-                                Page::RelayShare
+                                self.text("管理共享", "Manage sharing")
                             };
-                        }
-                        if ui.button(self.text("停止", "Stop")).clicked() {
-                            self.send(UserCommand::Relay(crate::relay::Command::Stop(
-                                snapshot.route.clone(),
-                            )));
-                        }
-                    }
+                            let return_in_directory = self.page == Page::Relay
+                                && matches!(&snapshot.route, crate::relay::MediaRoute::Watching(selection, _) if snapshot.relay.contains(selection));
+                            if !return_in_directory && v2::action(ui, label, vec2(128.0, 40.0), true).clicked() {
+                                self.page = if watching {
+                                    Page::Watch
+                                } else if snapshot.route.is_relay() {
+                                    Page::RelayShare
+                                } else {
+                                    Page::ScreenShare
+                                };
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                tone.indicator(ui);
+                                ui.strong(if snapshot.route.is_relay() {
+                                    "Relay"
+                                } else {
+                                    self.locale.nearby()
+                                });
+                                ui.add(egui::Label::new(status).truncate());
+                            });
+                        })
+                    })
                 });
-            });
         }
         if self.page == Page::Nearby {
             egui::Panel::bottom("v2-nearby-footer")
@@ -205,7 +259,11 @@ impl MoqCastApp {
                         self.locale == Locale::Chinese,
                         &snapshot.relay,
                         &snapshot.route,
-                        active,
+                        crate::relay::controls::LocalDevice {
+                            name: &self.local_device_name,
+                            active,
+                            status: (tone, status),
+                        },
                     ) {
                         Some(ActionRequest::Command(command)) => {
                             self.send(UserCommand::Relay(command.clone()));
@@ -216,7 +274,9 @@ impl MoqCastApp {
                         Some(ActionRequest::Player) => self.page = Page::Watch,
                         Some(ActionRequest::Share) => {
                             self.page = Page::RelayShare;
-                            self.send(UserCommand::RefreshCaptureSources);
+                            if !active {
+                                self.send(UserCommand::RefreshCaptureSources);
+                            }
                         }
                         None => {}
                     }
@@ -408,48 +468,56 @@ impl MoqCastApp {
         }
     }
 
-    fn nearby(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot, metrics: Metrics) {
-        let watching = matches!(
-            snapshot.media,
-            MediaState::PreparingView { .. }
-                | MediaState::Viewing { .. }
-                | MediaState::EndedView { .. }
-                | MediaState::FailedView { .. }
-                | MediaState::StoppingView { .. }
-        );
-        let (tone, status) = match snapshot.media {
+    fn media_status(&self, snapshot: &AppSnapshot) -> (StatusTone, &'static str) {
+        match snapshot.media {
             MediaState::Publishing => (StatusTone::Active, self.locale.sharing_screen()),
             MediaState::PreparingPublish => (StatusTone::Busy, self.locale.preparing_share()),
             MediaState::StoppingPublish => (StatusTone::Busy, self.locale.stopping_share()),
             MediaState::Viewing { .. } => (StatusTone::Active, self.locale.viewing_screen()),
             MediaState::PreparingView { .. } => (StatusTone::Busy, self.locale.preparing_view()),
             MediaState::StoppingView { .. } => (StatusTone::Busy, self.locale.stopping_view()),
-            MediaState::EndedView { .. } | MediaState::FailedView { .. } => (
+            MediaState::EndedView {
+                reason: RemoteViewEnd::CatalogEof,
+                ..
+            } => (
                 StatusTone::Neutral,
-                self.text("观看已结束", "Playback ended"),
+                self.text("共享已结束", "Sharing ended"),
             ),
+            MediaState::EndedView { .. } => (
+                StatusTone::Neutral,
+                self.text("共享已不可用", "Sharing is no longer available"),
+            ),
+            MediaState::FailedView { .. } => {
+                (StatusTone::Error, self.text("播放失败", "Playback failed"))
+            }
             MediaState::Idle => (StatusTone::Neutral, self.locale.media_idle()),
-        };
+        }
+    }
+
+    fn nearby(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot, metrics: Metrics) {
+        let (tone, status) = self.media_status(snapshot);
+        let lan_share = !snapshot.route.is_relay()
+            && matches!(
+                snapshot.media,
+                MediaState::PreparingPublish | MediaState::Publishing | MediaState::StoppingPublish
+            );
         let card = v2::ContextCard {
             heading: self.text("本机", "This computer"),
             name: &self.local_device_name,
             identity: snapshot.local_peer_id.as_deref().unwrap_or(""),
             status,
             tone,
-            action: if watching {
-                self.text("返回播放器", "Return to player")
+            action: if lan_share {
+                self.text("管理共享", "Manage sharing")
             } else {
-                self.text("共享设置", "Sharing settings")
+                self.text("开始共享…", "Start sharing…")
             },
         };
-        if v2::context_card(ui, card, metrics).clicked() {
-            self.page = if watching {
-                Page::Watch
-            } else if snapshot.media != MediaState::Idle && snapshot.route.is_relay() {
-                Page::RelayShare
-            } else {
-                Page::ScreenShare
-            };
+        let available = snapshot.media == MediaState::Idle
+            && self.relay_ui.publish_pending.is_none()
+            && self.relay_ui.watch_pending.is_none();
+        if v2::context_card_with_action(ui, card, metrics, lan_share || available).clicked() {
+            self.page = Page::ScreenShare;
         }
         ui.add_space(metrics.gap);
         if self.command_error.is_some() || snapshot.last_error.is_some() {
@@ -468,7 +536,6 @@ impl MoqCastApp {
                     self.page = Page::Watch;
                     self.send(command);
                 }
-                pages::nearby::NearbyAction::ReturnToPlayer => self.page = Page::Watch,
             }
         }
     }

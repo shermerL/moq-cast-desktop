@@ -35,7 +35,6 @@ use std::{net::SocketAddr, path::PathBuf};
 use anyhow::Result;
 use clap::Parser;
 use moqcast_diagnostics::{Config, Paths};
-use moqcast_ui::Size;
 use runtime::{RuntimeConfig, RuntimeOwner};
 use url::Url;
 
@@ -88,10 +87,7 @@ fn main() -> Result<()> {
     };
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_icon(app_icon())
-            .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size(Size::MIN_VIEWPORT),
+        viewport: desktop_viewport(),
         ..Default::default()
     };
 
@@ -118,6 +114,23 @@ fn main() -> Result<()> {
     };
     drop(diagnostics);
     result
+}
+
+fn desktop_viewport() -> eframe::egui::ViewportBuilder {
+    eframe::egui::ViewportBuilder::default()
+        .with_icon(app_icon())
+        .with_inner_size([1120.0, 760.0])
+        .with_min_inner_size([680.0, 520.0])
+}
+
+#[test]
+fn desktop_viewport_accepts_short_publication_and_minimum_windows() {
+    use eframe::egui::vec2;
+    let viewport = desktop_viewport();
+    let minimum = viewport.min_inner_size.unwrap();
+    assert_eq!(minimum, vec2(680.0, 520.0));
+    assert!(minimum.x <= 960.0 && minimum.y <= 560.0);
+    assert_eq!(viewport.inner_size, Some(vec2(1120.0, 760.0)));
 }
 
 fn app_icon() -> eframe::egui::IconData {

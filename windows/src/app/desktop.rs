@@ -24,11 +24,25 @@ impl MoqCastApp {
                     .inner_margin(egui::Margin::symmetric(metrics.inset, 0)),
             )
             .show(root, |ui| {
+                if matches!(self.page, Page::Nearby | Page::Relay) {
+                    let options = [
+                        (Page::Nearby, self.text("附近设备", "Nearby")),
+                        (Page::Relay, "Relay"),
+                    ];
+                    if v2::home_header(ui, &mut self.page, &options, self.locale.settings()) {
+                        self.settings_open = !self.settings_open;
+                    }
+                    return;
+                }
                 let source = self.watch_source();
                 let title = match self.page {
                     Page::Nearby | Page::Relay => None,
                     Page::ScreenShare | Page::RelayShare => {
-                        Some(self.text("共享设置", "Sharing settings"))
+                        Some(if self.page == Page::RelayShare {
+                            self.text("Relay 共享", "Relay sharing")
+                        } else {
+                            self.text("附近共享", "Nearby sharing")
+                        })
                     }
                     Page::Watch => Some(source.as_deref().unwrap_or(self.text("播放器", "Player"))),
                 };
@@ -70,39 +84,97 @@ impl MoqCastApp {
         {
             self.page = Page::Watch;
         }
-        if matches!(self.page, Page::Nearby | Page::Relay) {
-            egui::Panel::top("transport-selector").show(root, |ui| {
-                ui.horizontal(|ui| {
-                    let nearby = self.text("附近设备", "Nearby");
-                    ui.selectable_value(&mut self.page, Page::Nearby, nearby);
-                    ui.selectable_value(&mut self.page, Page::Relay, "Relay");
-                    if active && self.snapshot.route.is_relay() {
-                        let watching = matches!(
-                            self.snapshot.route,
-                            crate::relay::MediaRoute::Watching(_, _)
-                        );
-                        if ui
-                            .button(if watching {
-                                self.text("返回播放器", "Return to player")
-                            } else {
-                                self.text("管理 Relay 共享", "Manage Relay share")
+        let watching = self.snapshot.view.path.is_some();
+        let publishing = matches!(
+            self.snapshot.media.phase,
+            MediaPhase::Preparing | MediaPhase::Sharing | MediaPhase::Stopping
+        );
+        let relay = self.snapshot.route.is_relay();
+        if matches!(self.page, Page::Nearby | Page::Relay)
+            && (watching || publishing && (self.page == Page::Relay) != relay)
+        {
+            egui::Panel::top("active-media-banner")
+                .exact_size(48.0)
+                .frame(
+                    Frame::new()
+                        .fill(p.surface)
+                        .inner_margin(egui::Margin::symmetric(metrics.inset, 0)),
+                )
+                .show(root, |ui| {
+                    let route = if relay {
+                        "Relay"
+                    } else {
+                        self.text("附近设备", "Nearby")
+                    };
+                    let (tone, activity) = local_media_status(self.locale, &self.snapshot);
+                    let name = if watching {
+                        self.watch_source()
+                            .or_else(|| self.snapshot.view.path.clone())
+                    } else {
+                        self.snapshot.media.path.clone()
+                    };
+                    ui.horizontal_centered(|ui| {
+                        tone.indicator(ui);
+                        egui::Frame::new()
+                            .fill(p.soft)
+                            .corner_radius(6)
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| ui.label(RichText::new(route).color(p.accent)));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if (Action {
+                                label: self.text("停止", "Stop"),
+                                size: vec2(72.0, 34.0),
+                                enabled: !matches!(self.snapshot.media.phase, MediaPhase::Stopping)
+                                    && self.snapshot.view.phase != ViewPhase::Stopping,
+                                tone: ActionTone::Danger,
                             })
+                            .show(ui)
                             .clicked()
-                        {
-                            self.page = if watching {
-                                Page::Watch
-                            } else {
-                                Page::RelayShare
-                            };
-                        }
-                        if ui.button(self.text("停止", "Stop")).clicked() {
-                            self.send(RuntimeCommand::Relay(crate::relay::Command::Stop(
-                                self.snapshot.route.clone(),
-                            )));
-                        }
-                    }
+                            {
+                                self.send(if relay {
+                                    RuntimeCommand::Relay(crate::relay::Command::Stop(
+                                        self.snapshot.route.clone(),
+                                    ))
+                                } else if watching {
+                                    RuntimeCommand::StopWatching(self.snapshot.view.generation)
+                                } else {
+                                    RuntimeCommand::StopSharing(self.snapshot.media.generation)
+                                });
+                            }
+                            let return_in_directory = self.page == Page::Relay
+                                && matches!(&self.snapshot.route, crate::relay::MediaRoute::Watching(selection, _) if self.snapshot.relay.contains(selection));
+                            if !return_in_directory && (Action {
+                                label: if watching {
+                                    self.text("返回播放器", "Return to player")
+                                } else {
+                                    self.text("管理共享", "Manage sharing")
+                                },
+                                size: vec2(108.0, 34.0),
+                                enabled: true,
+                                tone: ActionTone::Neutral,
+                            })
+                            .show(ui)
+                            .clicked()
+                            {
+                                self.page = if watching {
+                                    Page::Watch
+                                } else if relay {
+                                    Page::RelayShare
+                                } else {
+                                    Page::ScreenShare
+                                };
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let message = name.map_or_else(
+                                    || activity.to_owned(),
+                                    |name| format!("{activity} · {name}"),
+                                );
+                                ui.add(egui::Label::new(&message).truncate())
+                                    .on_hover_text(message);
+                            });
+                        });
+                    });
                 });
-            });
         }
         if self.page == Page::Nearby {
             egui::Panel::bottom("v2-nearby-footer")
@@ -202,7 +274,11 @@ impl MoqCastApp {
                         self.locale == Locale::Chinese,
                         &self.snapshot.relay,
                         &self.snapshot.route,
-                        active,
+                        crate::relay::controls::LocalDevice {
+                            name: &self.snapshot.local_device_name,
+                            active,
+                            status: local_media_status(self.locale, &self.snapshot),
+                        },
                     ) {
                         Some(ActionRequest::Command(command)) => {
                             self.send(RuntimeCommand::Relay(command.clone()));
@@ -214,16 +290,16 @@ impl MoqCastApp {
                         Some(ActionRequest::Share) => {
                             if !active {
                                 self.relay_audio_opt_in = None;
+                                self.send(RuntimeCommand::RefreshCaptureSources);
                             }
                             self.page = Page::RelayShare;
-                            self.send(RuntimeCommand::RefreshCaptureSources);
                         }
                         None => {}
                     }
                     return;
                 }
                 let width = ui.available_width().min(if self.page == Page::Nearby {
-                    1240.0
+                    1040.0
                 } else {
                     792.0
                 });
@@ -267,9 +343,13 @@ impl MoqCastApp {
         self.modals(root.ctx(), p);
     }
     fn nearby(&mut self, ui: &mut egui::Ui, metrics: Metrics) {
-        let watching = self.snapshot.view.path.is_some();
+        let lan_sharing = !self.snapshot.route.is_relay()
+            && matches!(
+                self.snapshot.media.phase,
+                MediaPhase::Preparing | MediaPhase::Sharing | MediaPhase::Stopping
+            );
         let (tone, status) = local_media_status(self.locale, &self.snapshot);
-        if v2::context_card(
+        if v2::context_card_with_action(
             ui,
             v2::ContextCard {
                 heading: self.text("本机", "This computer"),
@@ -277,23 +357,21 @@ impl MoqCastApp {
                 identity: self.snapshot.local_id.as_deref().unwrap_or(""),
                 tone,
                 status,
-                action: if watching {
-                    self.text("返回播放器", "Return to player")
+                action: if lan_sharing {
+                    self.text("管理共享", "Manage sharing")
                 } else {
-                    self.text("共享设置", "Sharing settings")
+                    self.text("开始共享…", "Start sharing…")
                 },
             },
             metrics,
+            lan_sharing
+                || (self.snapshot.access().media_idle
+                    && self.relay_ui.publish_pending.is_none()
+                    && self.relay_ui.watch_pending.is_none()),
         )
         .clicked()
         {
-            self.page = if watching {
-                Page::Watch
-            } else if !self.snapshot.access().media_idle && self.snapshot.route.is_relay() {
-                Page::RelayShare
-            } else {
-                Page::ScreenShare
-            };
+            self.page = Page::ScreenShare;
         }
         ui.add_space(metrics.gap);
         if self.command_error.is_some() || self.snapshot.last_error.is_some() {
@@ -303,65 +381,75 @@ impl MoqCastApp {
                 self.text("操作失败，请重试。", "The operation failed. Retry."),
             );
         }
-        ui.label(
-            RichText::new(self.locale.nearby())
-                .size(16.0)
-                .variation(b"wght", 600.0),
-        );
-        ui.add_space(12.0);
-        egui::ScrollArea::vertical()
-            .id_salt("v2-nearby-peers")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let peers = visible_peers(&self.snapshot);
-                if peers.is_empty() {
-                    ui.add_space(32.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(self.text("尚未发现设备", "No devices found"));
-                    });
-                }
-                for (index, peer) in peers.iter().enumerate() {
-                    let current = owns_playback(&self.snapshot, peer);
-                    let (tone, status) = row_status(self.locale, &self.snapshot, peer);
-                    let response = v2::nearby_row(
-                        ui,
-                        v2::NearbyRow {
-                            id: egui::Id::new(("peer", &peer.id)),
-                            name: &peer_display_name(self.locale, index + 1),
-                            subtitle: &format!(
-                                "{}: {}",
-                                remote_device_id_label(self.locale),
-                                peer.id
-                            ),
-                            status,
-                            tone,
-                            current: current && self.snapshot.view.phase == ViewPhase::Viewing,
-                            watch_label: if current {
-                                self.text("返回播放器", "Return")
-                            } else {
-                                self.locale.watch()
-                            },
-                            watch_enabled: current
-                                || can_watch(&self.snapshot, peer, self.nearby_turn_off_pending),
-                            details_label: self.text("设备详情", "Device details"),
-                            compact: metrics.compact,
-                        },
-                    );
-                    if response.details {
-                        self.selected_peer = Some(peer.id.clone());
-                    }
-                    if response.watch
-                        && (current
-                            || self.send(RuntimeCommand::WatchScreen {
-                                path: crate::screen_path::for_peer(&peer.id),
-                            }))
-                    {
-                        self.page = Page::Watch;
-                    }
-                    ui.add_space(8.0);
+        let peers = visible_peers(&self.snapshot);
+        let off = self.snapshot.discovery == DiscoveryState::Stopped;
+        Palette::for_ui(ui).card().inner_margin(16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(self.locale.nearby()).size(16.0).strong());
+                if !off {
+                    ui.weak(peers.len().to_string());
                 }
             });
+            if off || peers.is_empty() {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    let (icon, _) = ui.allocate_exact_size(vec2(42.0, 34.0), egui::Sense::hover());
+                    v2::monitor(ui, icon, Palette::for_ui(ui).muted);
+                    ui.label(if off {
+                        self.text("发现同一网络的设备", "Discover devices on the same network")
+                    } else {
+                        self.text("暂无附近设备", "No nearby devices")
+                    });
+                });
+                ui.add_space(16.0);
+                return;
+            }
+            egui::ScrollArea::vertical()
+                .id_salt("v2-nearby-peers")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (index, peer) in peers.iter().enumerate() {
+                        let current = owns_playback(&self.snapshot, peer);
+                        let (tone, status) = row_status(self.locale, &self.snapshot, peer);
+                        let response = v2::nearby_row(
+                            ui,
+                            v2::NearbyRow {
+                                id: egui::Id::new(("peer", &peer.id)),
+                                name: &peer_display_name(self.locale, index + 1),
+                                subtitle: &format!(
+                                    "{}: {}",
+                                    remote_device_id_label(self.locale),
+                                    peer.id
+                                ),
+                                status,
+                                tone,
+                                current: current && self.snapshot.view.phase == ViewPhase::Viewing,
+                                watch_label: self.locale.watch(),
+                                watch_enabled: !current
+                                    && can_watch(
+                                        &self.snapshot,
+                                        peer,
+                                        self.nearby_turn_off_pending,
+                                    ),
+                                details_label: self.text("设备详情", "Device details"),
+                                compact: metrics.compact,
+                            },
+                        );
+                        if response.details {
+                            self.selected_peer = Some(peer.id.clone());
+                        }
+                        if response.watch
+                            && self.send(RuntimeCommand::WatchScreen {
+                                path: crate::screen_path::for_peer(&peer.id),
+                            })
+                        {
+                            self.page = Page::Watch;
+                        }
+                        ui.add_space(8.0);
+                    }
+                });
+        });
     }
     fn screen_share(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
@@ -372,29 +460,52 @@ impl MoqCastApp {
             self.snapshot.relay.publish_request,
         );
         let opted_in = self.relay_audio_opt_in == Some(draft);
-        let prefix = if relay {
-            self.relay_ui
-                .prefix_input(ui, self.locale == Locale::Chinese, !active)
-        } else {
-            None
-        };
-        if relay && self.snapshot.media.phase == MediaPhase::Sharing {
-            ui.label(self.text(
-                "本机正在共享 · Relay 可见性未确认",
-                "Sharing locally · Relay visibility unconfirmed",
-            ));
-        }
+        let editing = matches!(
+            self.snapshot.media.phase,
+            MediaPhase::Idle | MediaPhase::Failed
+        );
+        let pending = relay && self.relay_ui.publish_pending.is_some();
+        let editable = editing && !active && !pending;
+        let mut prefix = None;
         let outer = ui.available_rect_before_wrap();
         let action_rect = egui::Rect::from_min_max(
             egui::pos2(outer.left(), (outer.bottom() - 56.0).max(outer.top())),
             outer.right_bottom(),
         );
-        let editable = matches!(
-            self.snapshot.media.phase,
-            MediaPhase::Idle | MediaPhase::Failed
+        let content = egui::Rect::from_min_max(
+            outer.min,
+            egui::pos2(outer.right(), (action_rect.top() - 12.0).max(outer.top())),
         );
+        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            if !editing {
+                egui::ScrollArea::vertical()
+                    .id_salt("publication-summary")
+                    .show(ui, |ui| self.publication_summary(ui, relay));
+                return;
+            }
+            if relay {
+                p.card().inner_margin(12).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    prefix =
+                        self.relay_ui
+                            .prefix_input(ui, self.locale == Locale::Chinese, editable);
+                });
+                ui.add_space(8.0);
+            }
+            let remaining = content.bottom() - ui.cursor().top();
+            self.share_source_card(ui, editable, (remaining - 290.0).clamp(44.0, 240.0));
+            ui.add_space(8.0);
+            // Keep the source list and the options as separate wheel targets.
+            egui::ScrollArea::vertical()
+                .id_salt("sharing-options")
+                .max_height((content.bottom() - ui.cursor().top()).max(0.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.share_options_card(ui, editable));
+        });
         ui.scope_builder(UiBuilder::new().max_rect(action_rect), |ui| {
-            ui.horizontal_centered(|ui| {
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, enabled, tone) = match self.snapshot.media.phase {
                     MediaPhase::Sharing => (
                         self.text("停止共享", "Stop sharing"),
@@ -479,78 +590,19 @@ impl MoqCastApp {
                 }
             });
         });
-        let content = egui::Rect::from_min_max(
-            outer.min,
-            egui::pos2(outer.right(), (action_rect.top() - 12.0).max(outer.top())),
-        );
-        ui.scope_builder(UiBuilder::new().max_rect(content), |ui| {
-            ui.scope(|ui| {
-                p.card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add_enabled_ui(editable, |ui| {
-                        let kinds = [
-                            (CaptureSourceKind::Display, self.text("屏幕", "Screen")),
-                            (CaptureSourceKind::Window, self.text("窗口", "Window")),
-                        ];
-                        v2::segmented(ui, &mut self.capture_kind, &kinds);
-                        ui.add_space(12.0);
-                        let catalog = self.snapshot.media.capture_sources.clone();
-                        // Leave room for the tabs, refresh action and encoding/audio settings.
-                        v2::source_list(ui, (content.height() - 320.0).clamp(48.0, 240.0), |ui| {
-                            match catalog.phase {
-                                CaptureSourceCatalogPhase::Loading => {
-                                    ui.spinner();
-                                }
-                                CaptureSourceCatalogPhase::Empty => {
-                                    ui.label(
-                                        self.text(
-                                            "没有可共享的来源",
-                                            "No capture sources available",
-                                        ),
-                                    );
-                                }
-                                CaptureSourceCatalogPhase::Failed => v2::notice(
-                                    ui,
-                                    StatusTone::Error,
-                                    self.text(
-                                        "来源不可用，请刷新后重试。",
-                                        "Sources unavailable. Refresh and retry.",
-                                    ),
-                                ),
-                                CaptureSourceCatalogPhase::Ready => {
-                                    let mut count = 0;
-                                    let kind = self.capture_kind;
-                                    for choice in
-                                        catalog.choices.iter().filter(|choice| choice.kind == kind)
-                                    {
-                                        count += 1;
-                                        let selected = catalog.selected.as_ref().is_some_and(|s| {
-                                            s.kind == choice.kind && s.id == choice.id
-                                        });
-                                        let label = format!(
-                                            "{} · {}",
-                                            choice.name,
-                                            capture_source_subtitle(self.locale, choice)
-                                        );
-                                        if v2::source_row(ui, &label, selected, editable).clicked()
-                                        {
-                                            self.send(RuntimeCommand::SelectCaptureSource {
-                                                choice: choice.clone(),
-                                            });
-                                        }
-                                    }
-                                    if count == 0 {
-                                        ui.label(self.text(
-                                            "没有可用来源，请刷新。",
-                                            "No sources available. Refresh to retry.",
-                                        ));
-                                    }
-                                }
-                            }
-                        });
+    }
+
+    fn share_source_card(&mut self, ui: &mut egui::Ui, editable: bool, list_height: f32) {
+        Palette::for_ui(ui).card().inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_enabled_ui(editable, |ui| {
+                let catalog = self.snapshot.media.capture_sources.clone();
+                ui.horizontal(|ui| {
+                    ui.strong(self.text("共享来源", "Share source"));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if (Action {
                             label: self.text("刷新来源", "Refresh sources"),
-                            size: vec2(124.0, 40.0),
+                            size: vec2(112.0, 32.0),
                             enabled: catalog.phase != CaptureSourceCatalogPhase::Loading,
                             tone: ActionTone::Neutral,
                         })
@@ -561,127 +613,261 @@ impl MoqCastApp {
                         }
                     });
                 });
-                ui.add_space(16.0);
-                // This sibling viewport cannot consume wheel events from the source list.
-                egui::ScrollArea::vertical()
-                    .id_salt("sharing-options")
-                    .max_height((content.bottom() - ui.cursor().top()).max(0.0))
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        crate::app::media_diagnostics::sharing(ui, self.locale == Locale::Chinese);
-                        v2::settings_row(ui, self.text("视频编码", "Video encoding"), |ui| {
-                            let mut policy = self.snapshot.media.video_encoding;
-                            ui.add_enabled_ui(editable, |ui| {
-                                v2::select(
-                                    ui,
-                                    egui::ComboBox::from_id_salt("video-policy")
-                                        .selected_text(video_encoding_label(self.locale, policy)),
-                                    |ui| {
-                                        for candidate in [
-                                            VideoEncodingPolicy::Compatible,
-                                            VideoEncodingPolicy::NativeQhdHardware,
-                                        ] {
-                                            ui.selectable_value(
-                                                &mut policy,
-                                                candidate,
-                                                video_encoding_label(self.locale, candidate),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                            if policy != self.snapshot.media.video_encoding {
-                                self.send(RuntimeCommand::SetVideoEncodingPolicy(policy));
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                if self.snapshot.media.video_encoding
-                                    == VideoEncodingPolicy::Compatible
-                                {
-                                    self.text(
-                                        "原生尺寸，最长边不超过 1920。",
-                                        "Native size, longest edge at most 1920.",
-                                    )
-                                } else {
-                                    self.text(
-                                        "原生横屏 2560×1440，要求硬件 H.264。",
-                                        "Native landscape 2560×1440; hardware H.264 required.",
-                                    )
-                                },
-                            )
-                            .small()
-                            .color(p.muted),
-                        );
-                        ui.add_space(12.0);
-                        if relay {
-                            let label = self.text("共享系统声音", "Share system audio");
-                            let media = &self.snapshot.media;
-                            let managing = !editable
-                                && matches!(self.snapshot.route, crate::relay::MediaRoute::Publishing { .. });
-                            // Only a publication that requested audio starts its audio generation.
-                            let mut checked = if managing {
-                                media.audio.generation == media.generation
-                            } else {
-                                opted_in
-                            };
-                            let enabled = !active && self.relay_ui.publish_pending.is_none();
-                            let switch = ui.add_enabled_ui(enabled, |ui| {
-                                v2::switch_with_label(ui, &mut checked, label)
-                            });
-                            if switch.inner.changed() {
-                                self.relay_audio_opt_in = checked.then_some(draft);
+                let kinds = [
+                    (CaptureSourceKind::Display, self.text("屏幕", "Screen")),
+                    (CaptureSourceKind::Window, self.text("窗口", "Window")),
+                ];
+                v2::segmented(ui, &mut self.capture_kind, &kinds);
+                ui.add_space(12.0);
+                v2::source_list(ui, list_height, |ui| match catalog.phase {
+                    CaptureSourceCatalogPhase::Loading => {
+                        ui.spinner();
+                    }
+                    CaptureSourceCatalogPhase::Empty => {
+                        ui.label(self.text("没有可共享的来源", "No capture sources available"));
+                    }
+                    CaptureSourceCatalogPhase::Failed => v2::notice(
+                        ui,
+                        StatusTone::Error,
+                        self.text(
+                            "来源不可用，请刷新后重试。",
+                            "Sources unavailable. Refresh and retry.",
+                        ),
+                    ),
+                    CaptureSourceCatalogPhase::Ready => {
+                        let mut count = 0;
+                        let kind = self.capture_kind;
+                        for choice in catalog.choices.iter().filter(|choice| choice.kind == kind) {
+                            count += 1;
+                            let selected = catalog
+                                .selected
+                                .as_ref()
+                                .is_some_and(|s| s.kind == choice.kind && s.id == choice.id);
+                            let label = format!(
+                                "{} · {}",
+                                choice.name,
+                                capture_source_subtitle(self.locale, choice)
+                            );
+                            if v2::source_row(ui, &label, selected, editable).clicked() {
+                                self.send(RuntimeCommand::SelectCaptureSource {
+                                    choice: choice.clone(),
+                                });
                             }
                         }
-                        ui.label(self.text(
-                            "系统声音来自整机默认输出，包含所选窗口以外的声音。",
-                            "System audio uses the computer’s default output, including sounds from other windows.",
-                        ));
-                        if self.capture_kind == CaptureSourceKind::Window {
-                            ui.label(
-                                RichText::new(self.text(
-                                    "最小化会暂停画面；关闭窗口会结束共享。",
-                                    "Minimizing pauses video; closing the window ends sharing.",
-                                ))
-                                .small()
-                                .color(p.muted),
-                            );
+                        if count == 0 {
+                            ui.label(self.text(
+                                "没有可用来源，请刷新。",
+                                "No sources available. Refresh to retry.",
+                            ));
                         }
-                        if self.snapshot.view.phase != ViewPhase::Idle {
-                            v2::notice(
-                                ui,
-                                StatusTone::Neutral,
-                                self.text(
-                                    "停止观看后可开始共享。",
-                                    "Stop watching before sharing.",
-                                ),
-                            );
-                        }
-                        if self.snapshot.media.audio.phase == AudioPhase::Failed {
-                            v2::notice(
-                                ui,
-                                StatusTone::Warning,
-                                self.text(
-                                    "系统声音不可用，画面共享继续。",
-                                    "System sound unavailable; video sharing continues.",
-                                ),
-                            );
-                        }
-                        if let Some(warning) = self.snapshot.media.capture_sources.warning {
-                            v2::notice(ui, StatusTone::Warning, warning);
-                        }
-                        if let Some(error) = self
-                            .snapshot
-                            .media
-                            .capture_sources
-                            .last_error
-                            .or(self.snapshot.media.last_error)
-                        {
-                            v2::notice(ui, StatusTone::Error, error);
-                        }
-                    });
+                    }
+                });
             });
         });
+    }
+
+    fn share_options_card(&mut self, ui: &mut egui::Ui, editable: bool) {
+        let p = Palette::for_ui(ui);
+        p.card().inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(self.text("编码与声音", "Encoding and sound"));
+            v2::settings_row(ui, self.text("视频编码", "Video encoding"), |ui| {
+                let mut policy = self.snapshot.media.video_encoding;
+                ui.add_enabled_ui(editable, |ui| {
+                    v2::select(
+                        ui,
+                        egui::ComboBox::from_id_salt("video-policy")
+                            .selected_text(video_encoding_label(self.locale, policy)),
+                        |ui| {
+                            for candidate in [
+                                VideoEncodingPolicy::Compatible,
+                                VideoEncodingPolicy::NativeQhdHardware,
+                            ] {
+                                ui.selectable_value(
+                                    &mut policy,
+                                    candidate,
+                                    video_encoding_label(self.locale, candidate),
+                                );
+                            }
+                        },
+                    );
+                });
+                if policy != self.snapshot.media.video_encoding {
+                    self.send(RuntimeCommand::SetVideoEncodingPolicy(policy));
+                }
+            });
+            ui.label(
+                RichText::new(
+                    if self.snapshot.media.video_encoding
+                        == VideoEncodingPolicy::Compatible
+                    {
+                        self.text(
+                            "原生尺寸，最长边不超过 1920。",
+                            "Native size, longest edge at most 1920.",
+                        )
+                    } else {
+                        self.text(
+                            "原生横屏 2560×1440，要求硬件 H.264。",
+                            "Native landscape 2560×1440; hardware H.264 required.",
+                        )
+                    },
+                )
+                .small()
+                .color(p.muted),
+            );
+            ui.add_space(12.0);
+            if self.page == Page::RelayShare {
+                let draft = (self.snapshot.relay.lifecycle.generation(), self.snapshot.relay.publish_request);
+                let label = self.text("共享系统声音", "Share system audio");
+                let mut checked = self.relay_audio_opt_in == Some(draft);
+                let switch = ui.add_enabled_ui(editable, |ui| {
+                    v2::switch_with_label(ui, &mut checked, label)
+                });
+                if switch.inner.changed() {
+                    self.relay_audio_opt_in = checked.then_some(draft);
+                }
+            }
+            ui.label(self.text(
+                "系统声音来自整机默认输出，包含所选窗口以外的声音。",
+                "System audio uses the computer’s default output, including sounds from other windows.",
+            ));
+            if self.capture_kind == CaptureSourceKind::Window {
+                ui.label(
+                    RichText::new(self.text(
+                        "最小化会暂停画面；关闭窗口会结束共享。",
+                        "Minimizing pauses video; closing the window ends sharing.",
+                    ))
+                    .small()
+                    .color(p.muted),
+                );
+            }
+            if self.snapshot.view.phase != ViewPhase::Idle {
+                v2::notice(
+                    ui,
+                    StatusTone::Neutral,
+                    self.text(
+                        "停止观看后可开始共享。",
+                        "Stop watching before sharing.",
+                    ),
+                );
+            }
+            self.publication_notices(ui);
+        });
+    }
+
+    fn publication_summary(&self, ui: &mut egui::Ui, relay: bool) {
+        let p = Palette::for_ui(ui);
+        // Rows contain observations, while the disclosure keeps its full-size interaction target.
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.spacing_mut().item_spacing.y = 4.0;
+        let media = &self.snapshot.media;
+        let (tone, status) = match media.phase {
+            MediaPhase::Sharing if relay => (
+                StatusTone::Success,
+                self.text(
+                    "本机正在共享 · Relay 可见性未确认",
+                    "Sharing locally · Relay visibility unconfirmed",
+                ),
+            ),
+            MediaPhase::Sharing => (
+                StatusTone::Success,
+                self.text("本机正在共享", "Sharing locally"),
+            ),
+            MediaPhase::Stopping => (
+                StatusTone::Busy,
+                self.text("正在停止共享", "Stopping sharing"),
+            ),
+            _ => (
+                StatusTone::Busy,
+                self.text("正在准备共享", "Preparing to share"),
+            ),
+        };
+        v2::notice(ui, tone, status);
+        ui.add_space(8.0);
+        p.card().inner_margin(12).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let source = media.capture_sources.selected.as_ref();
+            ui.horizontal(|ui| {
+                let prefix = match &self.snapshot.route {
+                    crate::relay::MediaRoute::Publishing { path, .. } => {
+                        path.rsplit_once('/').map(|(prefix, _)| prefix)
+                    }
+                    _ => None,
+                };
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(prefix) = prefix {
+                        let width = ui.available_width() * 0.32;
+                        let label = format!("{} · {prefix}", self.text("前缀", "Prefix"));
+                        ui.add_sized(
+                            vec2(width.min(172.0), 20.0),
+                            egui::Label::new(&label).truncate(),
+                        )
+                        .on_hover_text(label);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(self.text("当前共享来源", "Current source"))
+                                .color(p.muted),
+                        );
+                        if let Some(source) = source {
+                            ui.add(
+                                egui::Label::new(RichText::new(&source.name).strong()).truncate(),
+                            )
+                            .on_hover_text(&source.name);
+                        }
+                    });
+                });
+            });
+            let sound = if media.audio.phase == AudioPhase::Failed {
+                self.text("系统声音不可用", "System audio unavailable")
+            } else if media.audio.generation == media.generation {
+                self.text("系统声音已开启", "System audio on")
+            } else {
+                self.text("系统声音已关闭", "System audio off")
+            };
+            let policy = video_encoding_label(self.locale, media.video_encoding);
+            let summary = match source {
+                Some(source) => format!(
+                    "{} · {policy} · {sound}",
+                    capture_source_subtitle(self.locale, source)
+                ),
+                None => format!("{policy} · {sound}"),
+            };
+            ui.add(egui::Label::new(RichText::new(&summary).color(p.muted)).wrap());
+        });
+        ui.add_space(8.0);
+        if moqcast_diagnostics::media::publication().is_some() {
+            p.card().inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                crate::app::media_diagnostics::sharing(ui, self.locale == Locale::Chinese, true);
+            });
+        }
+        self.publication_notices(ui);
+    }
+
+    fn publication_notices(&self, ui: &mut egui::Ui) {
+        if self.snapshot.media.audio.phase == AudioPhase::Failed {
+            v2::notice(
+                ui,
+                StatusTone::Warning,
+                self.text(
+                    "系统声音不可用，画面共享继续。",
+                    "System sound unavailable; video sharing continues.",
+                ),
+            );
+        }
+        if let Some(warning) = self.snapshot.media.capture_sources.warning {
+            v2::notice(ui, StatusTone::Warning, warning);
+        }
+        if let Some(error) = self
+            .snapshot
+            .media
+            .capture_sources
+            .last_error
+            .or(self.snapshot.media.last_error)
+        {
+            v2::notice(ui, StatusTone::Error, error);
+        }
     }
     fn watch(&mut self, ui: &mut egui::Ui) {
         if watch_projection(self.snapshot.view.phase) == WatchProjection::Player {
@@ -713,12 +899,18 @@ impl MoqCastApp {
                         self.snapshot.view.generation,
                         self.locale == Locale::Chinese,
                     )
-                    .or(self.snapshot.view.last_error.as_deref())
-                    .unwrap_or(self.text("请返回附近设备后重试。", "Return to Nearby and retry."))
+                    .unwrap_or(self.text(
+                        "请返回后重新选择共享。",
+                        "Go back and select the share again.",
+                    ))
+                } else if connection_error.is_some() {
+                    self.text("请返回后重新连接。", "Go back and reconnect.")
                 } else {
-                    connection_error.unwrap_or("")
+                    ""
                 },
-                action: if self.snapshot.view.path.is_some() {
+                action: if self.snapshot.view.path.is_some()
+                    && self.snapshot.view.phase == ViewPhase::Failed
+                {
                     self.text("停止并返回", "Stop and return")
                 } else if self.snapshot.route.is_relay() {
                     self.text("返回 Relay", "Back to Relay")
@@ -760,17 +952,17 @@ impl MoqCastApp {
                     .clicked();
                     egui::ScrollArea::vertical()
                         .id_salt("settings-body")
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .max_height(
-                            (ctx.content_rect().height() - 160.0)
-                                .clamp(120.0, if self.developer_mode { 456.0 } else { 344.0 }),
-                        )
-                        .auto_shrink([false, false])
+                        .max_height((ctx.content_rect().height() - 128.0).max(96.0))
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            // settings_row lays out controls right to left: Light stays visually first.
                             let theme_options = [
+                                (
+                                    egui::ThemePreference::System,
+                                    self.text("跟随系统", "System"),
+                                ),
                                 (egui::ThemePreference::Dark, self.text("深色", "Dark")),
                                 (egui::ThemePreference::Light, self.text("浅色", "Light")),
-                                (egui::ThemePreference::System, self.text("系统", "System")),
                             ];
                             v2::settings_row(ui, self.text("外观", "Appearance"), |ui| {
                                 if v2::segmented(ui, &mut self.theme_preference, &theme_options) {
@@ -1168,7 +1360,14 @@ mod tests {
                 }
                 let output = render(&ctx, &mut app, size, vec![]);
                 assert!(painted(&output, heading).is_positive());
-                let pos = painted(&output, "Stop and return").center();
+                let action = if phase == ViewPhase::Failed {
+                    "Stop and return"
+                } else if relay {
+                    "Back to Relay"
+                } else {
+                    "Back to Nearby"
+                };
+                let pos = painted(&output, action).center();
                 while app
                     .runtime
                     .try_send(RuntimeCommand::RefreshCaptureSources)
@@ -1219,7 +1418,7 @@ mod tests {
         let size = vec2(1040.0, 700.0);
         let output = render(&ctx, &mut app, size, vec![]);
         assert!(painted(&output, "Relay connection lost").is_positive());
-        assert!(painted(&output, "fixture connection failed").is_positive());
+        assert!(painted(&output, "Go back and reconnect.").is_positive());
         click(
             &ctx,
             &mut app,
@@ -1373,13 +1572,11 @@ mod tests {
                 path,
             };
             click_share_control(&ctx, &mut app, "Relay");
-            click_share_control(&ctx, &mut app, "Share to Relay…");
-            assert_eq!(
-                commands.try_recv().unwrap(),
-                RuntimeCommand::RefreshCaptureSources
-            );
-            click_share_control(&ctx, &mut app, "Share system audio");
-            assert_share_audio_checkbox(&ctx, &mut app, true, false);
+            click_share_control(&ctx, &mut app, "Manage sharing");
+            assert!(commands.try_recv().is_err());
+            let managed = render(&ctx, &mut app, size, vec![]);
+            assert!(painted(&managed, "Current source").is_positive());
+            assert!(managed.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.ends_with("System audio on"))));
             click_share_control(&ctx, &mut app, "Stop sharing");
             assert_eq!(
                 commands.try_recv().unwrap(),
@@ -1434,6 +1631,7 @@ mod tests {
         ] {
             let (mut app, mut commands) = fixture();
             app.nearby_turn_off_pending = true;
+            app.snapshot.discovery = DiscoveryState::Ready;
             app.snapshot.peers.insert(
                 "peer".into(),
                 PeerView {
@@ -1462,7 +1660,12 @@ mod tests {
             assert_eq!(highlighted, phase == ViewPhase::Viewing, "{phase:?}");
             let size = vec2(1040.0, 700.0);
             let out = render(&ctx, &mut app, size, vec![]);
-            click(&ctx, &mut app, size, painted(&out, "Return").center());
+            click(
+                &ctx,
+                &mut app,
+                size,
+                painted(&out, "Return to player").center(),
+            );
             assert_eq!(app.page, Page::Watch);
             assert!(
                 commands.try_recv().is_err(),
@@ -1531,8 +1734,127 @@ mod tests {
     }
 
     #[test]
+    fn short_publication_window_fits_sharing_information_above_the_stop_action() {
+        // A separate process owns the diagnostics singleton while these production controls read it.
+        let probe = "MOQCAST_SHARING_INFORMATION_WINDOW_TEST";
+        if std::env::var_os(probe).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","app::desktop::tests::short_publication_window_fits_sharing_information_above_the_stop_action"])
+                .env(probe,"1").status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (mut app, _commands) = relay_share_fixture();
+        app.page = Page::RelayShare;
+        let path = "cards/short".to_owned();
+        let generation = app.snapshot.media.begin_path(path.clone(), false).unwrap();
+        assert!(app.snapshot.media.started(
+            generation,
+            crate::media::PublicationInfo {
+                width: 640,
+                height: 360
+            }
+        ));
+        app.snapshot.route = crate::relay::MediaRoute::Publishing {
+            connection: app.snapshot.relay.lifecycle.generation(),
+            path,
+        };
+        let record = moqcast_diagnostics::media::Session::publish(
+            generation,
+            moqcast_diagnostics::media::Source::Display,
+            false,
+        );
+        record.format("H.264", Some((640, 360)));
+        let ctx = egui::Context::default();
+        v2::install(&ctx);
+        install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        let size = vec2(960., 560.);
+        let out = render(&ctx, &mut app, size, vec![]);
+        let stop = painted(&out, "Stop sharing");
+        click(
+            &ctx,
+            &mut app,
+            size,
+            painted(&out, "Sharing information").center(),
+        );
+        render(&ctx, &mut app, size, vec![]);
+        let expanded = render(&ctx, &mut app, size, vec![]);
+        for label in [
+            "Role",
+            "Source type",
+            "Codec",
+            "Source size",
+            "Requested policy",
+            "Actual encoder",
+            "Execution",
+        ] {
+            let rect = painted(&expanded, label);
+            assert!(
+                rect.height() >= 14.0 && rect.bottom() < stop.top(),
+                "{label} clipped: {rect:?}"
+            );
+        }
+        assert_eq!(painted(&expanded, "Stop sharing"), stop);
+        record.finish(false);
+    }
+
+    #[test]
+    fn other_transport_publication_keeps_nearby_discovery_and_its_actions_independent() {
+        let (mut app, mut commands) = relay_share_fixture();
+        let connection = app.snapshot.relay.lifecycle.generation();
+        let path = "cards/active".to_string();
+        app.snapshot.route = crate::relay::MediaRoute::Publishing {
+            connection,
+            path: path.clone(),
+        };
+        let generation = app.snapshot.media.begin_path(path, false).unwrap();
+        app.snapshot.media.started(
+            generation,
+            crate::media::PublicationInfo {
+                width: 640,
+                height: 360,
+            },
+        );
+        app.page = Page::Nearby;
+        let ctx = egui::Context::default();
+        v2::install(&ctx);
+        let size = vec2(680.0, 520.0);
+        let out = render(&ctx, &mut app, size, vec![]);
+        assert!(painted(&out, "Discover devices on the same network").is_positive());
+        click(
+            &ctx,
+            &mut app,
+            size,
+            painted(&out, "Start sharing…").center(),
+        );
+        assert_eq!(app.page, Page::Nearby);
+        assert!(commands.try_recv().is_err());
+        app.snapshot.discovery = DiscoveryState::Empty;
+        let out = render(&ctx, &mut app, size, vec![]);
+        assert!(painted(&out, "No nearby devices").is_positive());
+        click(
+            &ctx,
+            &mut app,
+            size,
+            painted(&out, "Turn off Nearby").center(),
+        );
+        assert!(matches!(
+            commands.try_recv().unwrap(),
+            RuntimeCommand::StopScan
+        ));
+        assert!(!app.confirm_turn_off_nearby);
+        click(&ctx, &mut app, size, painted(&out, "Stop").center());
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            RuntimeCommand::Relay(crate::relay::Command::Stop(app.snapshot.route.clone()))
+        );
+    }
+
+    #[test]
     fn nearby_identity_is_visible_without_opening_details() {
         let (mut app, _commands) = fixture();
+        app.snapshot.discovery = DiscoveryState::Ready;
         app.snapshot.peers.insert(
             "remote-peer".into(),
             PeerView {
@@ -1583,6 +1905,8 @@ mod tests {
                 render(&ctx, &mut app, size, vec![]);
                 let out = render(&ctx, &mut app, size, vec![]);
                 assert!(painted(&out, "Export logs").is_positive());
+                assert!(painted(&out, "Light").center().x < painted(&out, "Dark").center().x);
+                assert!(painted(&out, "Dark").center().x < painted(&out, "System").center().x);
                 assert!(!app.developer_mode);
             }
         }
