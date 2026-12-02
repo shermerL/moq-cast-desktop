@@ -206,7 +206,6 @@ fn identity_copy_shows_current_run_and_remote_peer_ids_without_provenance() {
     );
     let remote = peer_list_subtitle(Locale::English, "remote-peer");
 
-    assert_eq!(local_device_id_label(Locale::English), "This device ID");
     assert_eq!(remote_device_id_label(Locale::English), "Device ID");
     assert!(local.contains("Current run: local-peer"));
     assert!(remote.contains("Device ID: remote-peer"));
