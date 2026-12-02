@@ -16,9 +16,9 @@ pub(crate) struct WatchSession {
 }
 
 impl WatchSession {
-    pub(crate) fn new(generation: u64, stats: &PlaybackStats) -> Self {
+    pub(crate) fn new(generation: u64, source: media::WatchSource, stats: &PlaybackStats) -> Self {
         Self {
-            media: media::Session::watch(generation),
+            media: media::Session::watch(generation, source),
             stats: stats.begin(generation),
         }
     }

@@ -2,6 +2,7 @@
 use super::*;
 use moq_tokio::moq_net;
 use moq_video::encode;
+use moqcast_diagnostics::media::WatchSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sequence {
@@ -120,7 +121,8 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     let (frames, mut received) = watch::channel(None);
     let (stop, cancel) = watch::channel(None);
     let (_volume, volume) = watch::channel(50);
-    let session = crate::watch_session::WatchSession::new(1, &Default::default());
+    let session =
+        crate::watch_session::WatchSession::new(1, WatchSource::Nearby, &Default::default());
     let subscriber = tokio::spawn(run(
         session,
         "fixture".into(),
@@ -309,7 +311,7 @@ async fn disabled_only_catalog_at_startup_reports_no_supported_video() -> anyhow
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(10),
         run(
-            crate::watch_session::WatchSession::new(1, &Default::default()),
+            crate::watch_session::WatchSession::new(1, WatchSource::Nearby, &Default::default()),
             "fixture".into(),
             broadcast.consume(),
             events,
