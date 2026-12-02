@@ -508,9 +508,9 @@ pub(crate) struct PublicationInfo {
 }
 
 pub(crate) struct Publication {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     broadcast: moq_net::broadcast::Producer,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", test))]
     catalog: moq_mux::catalog::Producer,
     #[cfg(target_os = "windows")]
     clock: moq_mux::Clock,
@@ -547,6 +547,7 @@ impl ReadyPublication {
         system_audio: bool,
         audio_updates: tokio::sync::watch::Sender<Option<AudioStatusUpdate>>,
         ready: Option<impl std::future::Future<Output = ()>>,
+        stop: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<(), PublicationFailure> {
         #[cfg(target_os = "windows")]
         {
@@ -568,27 +569,10 @@ impl ReadyPublication {
                 "screen publication requested"
             );
 
-            let clock = self.publication.clock;
-            let audio = || {
-                crate::audio::publish(
-                    self.publication.broadcast.clone(),
-                    self.publication.catalog.clone(),
-                    clock,
-                    generation,
-                    audio_updates,
-                )
-            };
             let mut options = moq_video::encode::Capture::default();
             options.capture = capture;
             options.encode = encode;
-            let video = moq_video::encode::publish_capture(
-                self.publication.broadcast.clone(),
-                self.publication.catalog.clone(),
-                options,
-            );
-            let video = local_video::run(video, &self.publication.catalog, ready);
-            let result = local_video::with_audio(video, system_audio, audio).await;
-            result.map_err(|error| {
+            let video_error = |error: moq_video::Error| {
                 tracing::warn!(
                     video_policy = self.plan.policy.name(),
                     source_width = self.plan.info.width,
@@ -605,18 +589,86 @@ impl ReadyPublication {
                     _ => PublicationErrorKind::Other,
                 };
                 classify_publication_failure(self.plan.policy, error)
-            })
+            };
+            let (control, driver) = moq_video::encode::Control::new(
+                self.publication.broadcast.clone(),
+                self.publication.catalog.clone(),
+                options,
+            )
+            .map_err(&video_error)?;
+            let broadcast = self.publication.broadcast.clone();
+            let catalog = self.publication.catalog.clone();
+            let clock = self.publication.clock;
+            let ready_catalog = catalog.clone();
+            let video = async {
+                local_video::run(driver.run(), &ready_catalog, ready)
+                    .await
+                    .map_err(video_error)
+            };
+            let audio = async move |stop| {
+                crate::audio::publish(broadcast, catalog, clock, generation, audio_updates, stop)
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(stage = "audio-publish", %error, "could not finish Opus audio");
+                        PublicationFailure::Unexpected
+                    })
+            };
+            self.publication
+                .run_tracks(stop, move || drop(control), video, system_audio, audio)
+                .await
         }
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (generation, system_audio, audio_updates, ready);
+            let _ = (generation, system_audio, audio_updates, ready, stop);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }
 }
 
 impl Publication {
+    #[cfg(any(target_os = "windows", test))]
+    async fn run_tracks(
+        mut self,
+        stop: tokio::sync::oneshot::Receiver<()>,
+        stop_video: impl FnOnce(),
+        video: impl Future<Output = Result<(), PublicationFailure>>,
+        system_audio: bool,
+        audio: impl AsyncFnOnce(tokio::sync::oneshot::Receiver<()>) -> Result<(), PublicationFailure>,
+    ) -> Result<(), PublicationFailure> {
+        let (stop_audio, audio_request) = tokio::sync::oneshot::channel();
+        let video = async move {
+            tokio::pin!(video);
+            tokio::select! {
+                biased;
+                result = &mut video => (false, result),
+                Ok(()) = stop => {
+                    stop_video();
+                    let _ = stop_audio.send(());
+                    (true, video.await)
+                }
+            }
+        };
+        let audio = async {
+            if system_audio {
+                audio(audio_request).await
+            } else {
+                Ok(())
+            }
+        };
+        let ((stopping, video), audio) = tokio::join!(video, audio);
+        let tracks = video.and(audio);
+        if stopping {
+            let catalog = self.catalog.finish().map_err(|error| {
+                tracing::warn!(%error, "could not finish screen catalog");
+                PublicationFailure::Unexpected
+            });
+            self.broadcast.close();
+            return tracks.and(catalog);
+        }
+        tracks
+    }
+
     pub(crate) async fn enumerate_capture_sources()
     -> Result<CaptureSourceEnumeration, PublicationFailure> {
         #[cfg(target_os = "windows")]
@@ -665,7 +717,7 @@ impl Publication {
     }
 
     pub(crate) fn prepare(origin: &moq_net::origin::Producer, path: &str) -> anyhow::Result<Self> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", test))]
         {
             let mut broadcast = origin.create_broadcast(path)?;
             let clock = moq_mux::Clock::new();
@@ -677,11 +729,12 @@ impl Publication {
             Ok(Self {
                 broadcast,
                 catalog,
+                #[cfg(target_os = "windows")]
                 clock,
             })
         }
 
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", test)))]
         {
             let _ = (origin, path);
             anyhow::bail!("Windows screen capture is unavailable on this host")
@@ -761,12 +814,17 @@ impl Publication {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 impl Drop for Publication {
     fn drop(&mut self) {
+        // Task cancellation and startup failure can bypass the normal track drain.
         self.broadcast.close();
     }
 }
+
+#[cfg(test)]
+#[path = "media/shutdown_tests.rs"]
+pub(crate) mod shutdown_tests;
 
 #[cfg(test)]
 mod tests {

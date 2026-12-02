@@ -2,6 +2,14 @@
 use moqcast_diagnostics::media;
 use moqcast_playback_stats::PlaybackStats;
 
+/// The reason the runtime interrupted a watch that still owned its media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchStop {
+    User,
+    Withdrawn,
+    ConnectionLost,
+}
+
 pub(crate) struct WatchSession {
     pub(crate) media: media::Session,
     pub(crate) stats: moqcast_playback_stats::WatchSession,
@@ -16,11 +24,11 @@ impl WatchSession {
     }
 
     /// Close both records before waiting to deliver the terminal UI event.
-    pub(crate) fn finish(self, result: &Result<(), String>, stop_requested: bool) {
-        if stop_requested && result.is_ok() {
-            self.media.stopped();
-        } else {
-            self.media.finish(result.is_err());
+    pub(crate) fn finish(self, result: &Result<(), String>, stop: Option<WatchStop>) {
+        match (result, stop) {
+            (Err(_), _) | (_, Some(WatchStop::ConnectionLost)) => self.media.finish(true),
+            (Ok(()), Some(WatchStop::User)) => self.media.stopped(),
+            (Ok(()), None | Some(WatchStop::Withdrawn)) => self.media.finish(false),
         }
     }
 }

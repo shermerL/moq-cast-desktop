@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::watch_session::WatchSession;
+use crate::watch_session::{WatchSession, WatchStop};
 use moq_tokio::moq_net;
 use moqcast_playback_stats::PlaybackStats;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
@@ -155,6 +155,7 @@ enum OperationEvent {
         error: Option<String>,
     },
     ScreenAnnouncement {
+        epoch: Option<moq_net::Epoch>,
         path: String,
         broadcast: Option<moq_net::broadcast::Consumer>,
     },
@@ -418,8 +419,8 @@ impl PublishCompletion {
 
 #[derive(Default)]
 struct ViewResources {
-    task: Option<JoinHandle<()>>,
-    cancel: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<Result<Option<WatchStop>, String>>>,
+    cancel: Option<watch::Sender<Option<WatchStop>>>,
     volume: Option<watch::Sender<u8>>,
     generation: u64,
 }
@@ -441,17 +442,20 @@ impl ViewResources {
         true
     }
 
-    async fn stop(&mut self) -> Result<(), String> {
-        self.advance();
+    async fn stop_as(&mut self, reason: WatchStop) -> Result<Option<WatchStop>, String> {
+        if reason != WatchStop::Withdrawn {
+            self.advance();
+        }
         self.volume = None;
         if let Some(cancel) = self.cancel.take() {
-            cancel.send_replace(true);
+            cancel.send_replace(Some(reason));
         }
         if let Some(task) = self.task.take() {
-            task.await
+            return task
+                .await
                 .map_err(|error| format!("playback shutdown task failed: {error}"))?;
         }
-        Ok(())
+        Ok(Some(reason))
     }
 }
 
@@ -622,7 +626,7 @@ impl Supervisor {
             task.abort();
             let _ = task.await;
         }
-        self.end_relay_media().await;
+        self.end_relay_media(WatchStop::User).await;
         self.relay.close(&mut self.state.relay, None).await;
         self.stop_lan().await;
         tracing::info!(stage = "runtime", "desktop runtime stopped");
@@ -663,7 +667,7 @@ impl Supervisor {
                 system_audio,
                 source,
             } => self.start_publish(system_audio, source),
-            UserCommand::StopScreenShare | UserCommand::StopWatching
+            UserCommand::StopScreenShare | UserCommand::StopWatching { .. }
                 if self.state.route.is_relay() =>
             {
                 LoopAction::Unchanged
@@ -689,7 +693,10 @@ impl Supervisor {
                 }
                 LoopAction::Unchanged
             }
-            UserCommand::StopWatching => self.stop_view().await,
+            UserCommand::StopWatching { generation } if generation == self.view.generation => {
+                self.stop_view().await
+            }
+            UserCommand::StopWatching { .. } => LoopAction::Unchanged,
             UserCommand::Shutdown => LoopAction::Shutdown,
         }
     }
@@ -700,7 +707,7 @@ impl Supervisor {
             relay::Command::Disconnect(generation)
                 if generation == self.state.relay.lifecycle.generation() =>
             {
-                self.end_relay_media().await;
+                self.end_relay_media(WatchStop::User).await;
                 self.relay.close(&mut self.state.relay, None).await;
             }
             relay::Command::Watch(selection) => {
@@ -714,21 +721,21 @@ impl Supervisor {
                 }
             }
             relay::Command::Stop(route) if self.state.route == route && route.is_relay() => {
-                self.end_relay_media().await
+                self.end_relay_media(WatchStop::User).await
             }
             _ => {}
         }
         LoopAction::Changed
     }
 
-    async fn end_relay_media(&mut self) {
+    async fn end_relay_media(&mut self, reason: WatchStop) {
         self.relay.cancel_request();
         if self.state.media == MediaState::Idle {
             return;
         }
         match self.state.route {
             MediaRoute::Watching(_, _) => {
-                self.stop_view().await;
+                self.stop_view_as(reason).await;
             }
             MediaRoute::Publishing { .. } => {
                 self.stop_publish().await;
@@ -747,8 +754,7 @@ impl Supervisor {
                     )
                     && !self.state.relay.contains(s)
                 {
-                    self.terminate_view("The Relay broadcast was withdrawn.")
-                        .await;
+                    self.withdrawn_view().await;
                 }
             }
             relay::Update::Broadcast(result) => {
@@ -769,7 +775,7 @@ impl Supervisor {
             relay::Update::Closed(error) => {
                 let watching = matches!(self.state.route, MediaRoute::Watching(_, _))
                     && self.state.media != MediaState::Idle;
-                self.end_relay_media().await;
+                self.end_relay_media(WatchStop::ConnectionLost).await;
                 if watching {
                     self.state.watch_error = Some(error.clone());
                 }
@@ -826,7 +832,7 @@ impl Supervisor {
         let view_result = if relay_active {
             Ok(())
         } else {
-            self.view.stop().await
+            self.view.stop_as(WatchStop::User).await.map(drop)
         };
         tracing::debug!(
             stage = "lan_shutdown",
@@ -1294,7 +1300,7 @@ impl Supervisor {
         self.state.view_generation = generation;
         let events = self.operation_tx.clone();
         let frames = self.playback_tx.clone();
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(None);
         let (volume, volume_rx) = watch::channel(DEFAULT_PLAYER_VOLUME_PERCENT);
         self.view.cancel = Some(cancel);
         self.view.volume = Some(volume);
@@ -1304,23 +1310,34 @@ impl Supervisor {
         LoopAction::Changed
     }
 
-    async fn terminate_view(&mut self, message: &str) {
+    async fn withdrawn_view(&mut self) {
         self.relay.cancel_request();
-        let result = self.view.stop().await;
+        let result = self.view.stop_as(WatchStop::Withdrawn).await;
         self.playback_tx.send_replace(None);
-        self.state.fail_view(message).expect("active watch");
-        if let Err(error) = result {
-            self.state.last_error = Some(error);
+        match result {
+            Ok(stop) => self
+                .state
+                .end_view(if stop == Some(WatchStop::Withdrawn) {
+                    crate::app::RemoteViewEnd::Withdrawn
+                } else {
+                    crate::app::RemoteViewEnd::CatalogEof
+                })
+                .expect("active watch"),
+            Err(error) => self.state.fail_view(error).expect("active watch"),
         }
     }
 
     async fn stop_view(&mut self) -> LoopAction {
+        self.stop_view_as(WatchStop::User).await
+    }
+
+    async fn stop_view_as(&mut self, reason: WatchStop) -> LoopAction {
         self.relay.cancel_request();
         if let Err(error) = self.state.begin_stop_view() {
             self.state.last_error = Some(error.to_string());
             return LoopAction::Changed;
         }
-        let result = self.view.stop().await;
+        let result = self.view.stop_as(reason).await;
         self.playback_tx.send_replace(None);
         self.state
             .finish_stop_view()
@@ -1549,7 +1566,11 @@ impl Supervisor {
                 generation,
                 error,
             } => self.session_closed(key, generation, error),
-            OperationEvent::ScreenAnnouncement { path, broadcast } => {
+            OperationEvent::ScreenAnnouncement {
+                path,
+                epoch,
+                broadcast,
+            } => {
                 let available = broadcast.is_some();
                 let Some(peer_id) = crate::screen_path::peer_id(&path) else {
                     return LoopAction::Unchanged;
@@ -1557,18 +1578,23 @@ impl Supervisor {
                 if self.state.local_peer_id.as_deref() == Some(peer_id) {
                     return LoopAction::Unchanged;
                 }
+                let current = self.remote_screens.get(&path);
+                let same_epoch = current.is_some_and(|previous| previous.info().epoch == epoch);
+                if !available && !same_epoch {
+                    return LoopAction::Unchanged;
+                }
+                let replaced = available && current.is_some() && !same_epoch;
                 let changed = self.state.update_remote_screen(path.clone(), available);
                 if let Some(broadcast) = broadcast {
                     self.remote_screens.insert(path.clone(), broadcast);
                 } else {
                     self.remote_screens.remove(&path);
                 }
-                if !available
+                if (!available || replaced)
                     && !self.state.route.is_relay()
                     && matches!(&self.state.media, MediaState::PreparingView { path: current } | MediaState::Viewing { path: current } if current == &path)
                 {
-                    self.terminate_view("The Nearby broadcast was withdrawn.")
-                        .await;
+                    self.withdrawn_view().await;
                     return LoopAction::Changed;
                 }
                 if changed {
@@ -1673,13 +1699,18 @@ impl Supervisor {
                     return LoopAction::Unchanged;
                 }
                 if let Some(task) = self.view.task.take() {
-                    self.cleanup.join("ended playback", task.await, false);
+                    if let Err(error) = task.await {
+                        self.cleanup.join("ended playback", Err(error), false);
+                    }
                 }
                 self.view.volume = None;
                 self.view.cancel = None;
                 self.playback_tx.send_replace(None);
                 match result {
-                    Ok(()) => self.state.end_view().expect("remote playback ended"),
+                    Ok(()) => self
+                        .state
+                        .end_view(crate::app::RemoteViewEnd::CatalogEof)
+                        .expect("remote playback ended"),
                     Err(error) => {
                         tracing::warn!(stage = "playback", error, "remote screen playback ended");
                         self.state.fail_view(error).expect("remote playback failed");
@@ -2032,7 +2063,11 @@ fn watch_announcements(
                 None
             };
             if events
-                .send(OperationEvent::ScreenAnnouncement { path, broadcast })
+                .send(OperationEvent::ScreenAnnouncement {
+                    epoch: update.route.epoch,
+                    path,
+                    broadcast,
+                })
                 .await
                 .is_err()
             {
@@ -2047,13 +2082,13 @@ async fn run_view(
     session: WatchSession,
     path: String,
     broadcast: moq_net::broadcast::Consumer,
-    mut cancelled: watch::Receiver<bool>,
+    mut cancelled: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<OperationEvent>,
     frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     volume: watch::Receiver<u8>,
-) {
+) -> Result<Option<WatchStop>, String> {
     let generation = session.media.generation();
-    let mut cancelling = *cancelled.borrow_and_update();
+    let mut cancelling = cancelled.borrow_and_update().is_some();
     let result = {
         let (playback_tx, mut playback_rx) = mpsc::channel(8);
         let playback = super::playback::run(
@@ -2071,7 +2106,7 @@ async fn run_view(
                 biased;
                 result = &mut playback => break result,
                 changed = cancelled.changed(), if !cancelling => {
-                    if changed.is_err() || *cancelled.borrow_and_update() {
+                    if changed.is_err() || cancelled.borrow_and_update().is_some() {
                         cancelling = true;
                     }
                 }
@@ -2096,7 +2131,7 @@ async fn run_view(
                                     }
                                 }
                                 changed = cancelled.changed() => {
-                                    if changed.is_err() || *cancelled.borrow_and_update() {
+                                    if changed.is_err() || cancelled.borrow_and_update().is_some() {
                                         cancelling = true;
                                     }
                                 }
@@ -2119,7 +2154,7 @@ async fn run_view(
                                     }
                                 }
                                 changed = cancelled.changed() => {
-                                    if changed.is_err() || *cancelled.borrow_and_update() {
+                                    if changed.is_err() || cancelled.borrow_and_update().is_some() {
                                         cancelling = true;
                                     }
                                 }
@@ -2141,7 +2176,7 @@ async fn run_view(
                                     }
                                 }
                                 changed = cancelled.changed() => {
-                                    if changed.is_err() || *cancelled.borrow_and_update() {
+                                    if changed.is_err() || cancelled.borrow_and_update().is_some() {
                                         cancelling = true;
                                     }
                                 }
@@ -2154,14 +2189,18 @@ async fn run_view(
     }
     .map_err(|error| error.to_string());
 
-    let stopping = cancelling || *cancelled.borrow();
-    session.finish(&result, stopping);
-    if !stopping {
+    // Capture the actual branch chosen by the playback loop before async cleanup.
+    // A later Stop cannot reclassify a clean EOF that is waiting for UI delivery.
+    let stop = result.as_ref().ok().copied().flatten();
+    let completion = result.as_ref().map(|_| ()).map_err(Clone::clone);
+    session.finish(&completion, stop);
+    if !cancelling && cancelled.borrow().is_none() {
         tokio::select! {
-            _ = events.send(OperationEvent::ViewEnded { generation, result }) => {}
+            _ = events.send(OperationEvent::ViewEnded { generation, result: completion }) => {}
             _ = cancelled.changed() => {}
         }
     }
+    result
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -2169,17 +2208,21 @@ async fn run_view(
     session: WatchSession,
     _path: String,
     _broadcast: moq_net::broadcast::Consumer,
-    _cancelled: watch::Receiver<bool>,
+    _cancelled: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<OperationEvent>,
     _frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     _volume: watch::Receiver<u8>,
-) {
+) -> Result<Option<WatchStop>, String> {
     let generation = session.stats.generation();
     let result = Err("remote screen playback is available only on Linux".into());
-    session.finish(&result, false);
+    session.finish(&result, None);
     let _ = events
-        .send(OperationEvent::ViewEnded { generation, result })
+        .send(OperationEvent::ViewEnded {
+            generation,
+            result: result.clone(),
+        })
         .await;
+    result.map(|()| None)
 }
 
 async fn reap_retired(tasks: &mut Vec<JoinHandle<()>>, errors: &mut crate::cleanup::Errors) {
@@ -2196,9 +2239,13 @@ async fn reap_retired(tasks: &mut Vec<JoinHandle<()>>, errors: &mut crate::clean
 #[cfg(test)]
 mod publication_diagnostics_tests;
 
+#[cfg(all(test, target_os = "linux"))]
+mod view_end_tests;
+
 #[cfg(test)]
 mod tests {
     use super::{PeerResources, PeerSession};
+    use crate::watch_session::WatchStop;
     use moqcast_diagnostics::media::{Session, Source};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::Arc;
@@ -2538,8 +2585,14 @@ mod tests {
                     Ok(())
                 }));
             } else {
-                supervisor.view.cancel = Some(cancel);
-                supervisor.view.task = Some(task);
+                let (stop, mut reason) = watch::channel(None::<WatchStop>);
+                supervisor.view.cancel = Some(stop);
+                supervisor.view.task = Some(tokio::spawn(async move {
+                    reason.wait_for(Option::is_some).await.unwrap();
+                    cancel.send_replace(true);
+                    task.await.unwrap();
+                    Ok(*reason.borrow())
+                }));
             }
             let pending_released = Arc::new(AtomicBool::new(false));
             let guard = Released(pending_released.clone());
@@ -2657,6 +2710,7 @@ mod tests {
         supervisor
             .operation_tx
             .try_send(OperationEvent::ScreenAnnouncement {
+                epoch: None,
                 path: "moqcast.screen/old".into(),
                 broadcast: Some(broadcast.consume()),
             })
@@ -2862,15 +2916,16 @@ mod tests {
         }
 
         let stopped = Arc::new(AtomicBool::new(false));
-        let (cancel, mut cancelled) = watch::channel(false);
+        let (cancel, mut cancelled) = watch::channel(None::<WatchStop>);
         let task_stopped = stopped.clone();
         let task = tokio::spawn(async move {
             let _teardown = Teardown(task_stopped);
             while cancelled.changed().await.is_ok() {
-                if *cancelled.borrow_and_update() {
-                    return;
+                if cancelled.borrow_and_update().is_some() {
+                    break;
                 }
             }
+            Ok(*cancelled.borrow())
         });
         let mut resources = ViewResources {
             task: Some(task),
@@ -2879,7 +2934,7 @@ mod tests {
             generation: 4,
         };
 
-        resources.stop().await.unwrap();
+        resources.stop_as(WatchStop::User).await.unwrap();
 
         assert_eq!(resources.generation, 5);
         assert!(resources.task.is_none());

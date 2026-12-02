@@ -37,7 +37,7 @@ pub(in crate::app) fn show(
                 },
                 playback,
             )
-            .map(player_action),
+            .map(|action| player_action(action, snapshot.view_generation)),
         MediaState::Viewing { path } | MediaState::StoppingView { path } => player
             .show(
                 ui,
@@ -55,9 +55,13 @@ pub(in crate::app) fn show(
                 },
                 playback,
             )
-            .map(player_action),
+            .map(|action| player_action(action, snapshot.view_generation)),
         _ => {
             let failed = snapshot.watch_error.is_some();
+            let owns_watch = matches!(
+                snapshot.media,
+                MediaState::FailedView { .. } | MediaState::EndedView { .. }
+            );
             v2::canvas_message(
                 ui,
                 v2::CanvasMessage {
@@ -73,10 +77,21 @@ pub(in crate::app) fn show(
                         )
                         .or(snapshot.watch_error.as_deref())
                         .unwrap_or(locale.operation_failed())
+                    } else if matches!(
+                        snapshot.media,
+                        MediaState::EndedView {
+                            reason: crate::app::RemoteViewEnd::Withdrawn,
+                            ..
+                        }
+                    ) {
+                        locale.text(
+                            "当前共享已不可用。",
+                            "This broadcast is no longer available.",
+                        )
                     } else {
                         ""
                     },
-                    action: if matches!(snapshot.media, MediaState::FailedView { .. }) {
+                    action: if owns_watch {
                         locale.text("停止并返回", "Stop and return")
                     } else if snapshot.route.is_relay() {
                         locale.text("返回 Relay", "Back to Relay")
@@ -86,16 +101,14 @@ pub(in crate::app) fn show(
                 },
             )
             .clicked()
-            .then_some(WatchAction::Return {
-                stop: matches!(snapshot.media, MediaState::FailedView { .. }),
-            })
+            .then_some(WatchAction::Return { stop: owns_watch })
         }
     }
 }
 
-fn player_action(action: PlayerAction) -> WatchAction {
+fn player_action(action: PlayerAction, generation: u64) -> WatchAction {
     WatchAction::Command(match action {
-        PlayerAction::StopWatching => UserCommand::StopWatching,
+        PlayerAction::StopWatching => UserCommand::StopWatching { generation },
         PlayerAction::SetVolume {
             generation,
             percent,

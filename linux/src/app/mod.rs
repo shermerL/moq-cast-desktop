@@ -19,7 +19,7 @@ use moqcast_ui::PlayerFrameSample;
 pub use snapshot::{
     AppSnapshot, DialRole, DiscoveredPeer, DiscoveryState, MediaState, PeerDiscoveryState,
     PeerSnapshot, RemoteAudioPhase, RemoteAudioSnapshot, RemoteScreenSnapshot, RemoteVideoSnapshot,
-    ScreenAvailability, StateError, TransportState,
+    RemoteViewEnd, ScreenAvailability, StateError, TransportState,
 };
 const STORAGE_LOCALE: &str = "moqcast.locale";
 const STORAGE_THEME: &str = "moqcast.theme";
@@ -139,55 +139,18 @@ impl MoqCastApp {
     fn text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         self.locale.text(zh, en)
     }
-    fn watch(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
-        match pages::watch::show(
-            ui,
-            self.locale,
-            snapshot,
-            playback_frame_sample(self.playback_identity),
-            self.playback_texture.as_ref(),
-            &self.runtime.stats,
-            &mut self.player,
-        ) {
-            Some(pages::watch::WatchAction::Command(UserCommand::StopWatching))
-                if snapshot.route.is_relay() =>
-            {
-                self.send(UserCommand::Relay(crate::relay::Command::Stop(
-                    snapshot.route.clone(),
-                )))
-            }
-            Some(pages::watch::WatchAction::Command(command)) => self.send(command),
-            Some(pages::watch::WatchAction::Return { stop }) => {
-                if stop {
-                    self.send(if snapshot.route.is_relay() {
-                        UserCommand::Relay(crate::relay::Command::Stop(snapshot.route.clone()))
-                    } else {
-                        UserCommand::StopWatching
-                    });
-                    if self.command_error.is_some() {
-                        return;
-                    }
-                }
-                self.page = if snapshot.route.is_relay() {
-                    Page::Relay
-                } else {
-                    Page::Nearby
-                }
-            }
-            None => {}
-        }
-    }
-}
-impl eframe::App for MoqCastApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let context = ui.ctx().clone();
-        let snapshot = self.runtime.snapshot();
+    fn sync_playback_frame(
+        &mut self,
+        context: &egui::Context,
+        snapshot: &AppSnapshot,
+        frame: Option<&crate::runtime::PlaybackFrame>,
+    ) {
         let accepts_frames = matches!(
             snapshot.media,
             MediaState::Viewing { .. } | MediaState::PreparingView { .. }
         );
         if accepts_frames
-            && let Some(frame) = self.runtime.playback_frame()
+            && let Some(frame) = frame
             && frame
                 .identity
                 .is_new_for(snapshot.view_generation, self.playback_identity)
@@ -211,6 +174,7 @@ impl eframe::App for MoqCastApp {
             );
         }
         if !accepts_frames
+            || frame.is_none()
             || self
                 .playback_identity
                 .is_some_and(|id| id.view_generation != snapshot.view_generation)
@@ -218,6 +182,55 @@ impl eframe::App for MoqCastApp {
             self.playback_texture = None;
             self.playback_identity = None;
         }
+    }
+
+    fn watch(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
+        match pages::watch::show(
+            ui,
+            self.locale,
+            snapshot,
+            playback_frame_sample(self.playback_identity),
+            self.playback_texture.as_ref(),
+            &self.runtime.stats,
+            &mut self.player,
+        ) {
+            Some(pages::watch::WatchAction::Command(UserCommand::StopWatching { .. }))
+                if snapshot.route.is_relay() =>
+            {
+                self.send(UserCommand::Relay(crate::relay::Command::Stop(
+                    snapshot.route.clone(),
+                )))
+            }
+            Some(pages::watch::WatchAction::Command(command)) => self.send(command),
+            Some(pages::watch::WatchAction::Return { stop }) => {
+                if stop {
+                    self.send(if snapshot.route.is_relay() {
+                        UserCommand::Relay(crate::relay::Command::Stop(snapshot.route.clone()))
+                    } else {
+                        UserCommand::StopWatching {
+                            generation: snapshot.view_generation,
+                        }
+                    });
+                    if self.command_error.is_some() {
+                        return;
+                    }
+                }
+                self.page = if snapshot.route.is_relay() {
+                    Page::Relay
+                } else {
+                    Page::Nearby
+                }
+            }
+            None => {}
+        }
+    }
+}
+impl eframe::App for MoqCastApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let context = ui.ctx().clone();
+        let snapshot = self.runtime.snapshot();
+        let frame = self.runtime.playback_frame();
+        self.sync_playback_frame(&context, &snapshot, frame.as_deref());
 
         let viewing = matches!(snapshot.media, MediaState::Viewing { .. });
         let player_visible = self.page == Page::Watch

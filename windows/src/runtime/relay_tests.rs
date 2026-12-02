@@ -99,12 +99,14 @@ async fn exercise() {
     // Release physical work on withdrawal but retain the logical slot and generation.
     let active = snapshot.route.clone();
     let active_generation = snapshot.view.generation;
-    let (cancel, mut cancelled) = watch::channel(false);
+    let (cancel, mut cancelled) = watch::channel(None);
     let (released, was_released) = oneshot::channel();
     view.cancel = Some(cancel);
     view.task = Some(tokio::spawn(async move {
         cancelled.changed().await.unwrap();
+        assert_eq!(*cancelled.borrow(), Some(WatchStop::Withdrawn));
         released.send(()).unwrap();
+        Ok(())
     }));
     source.close();
     while snapshot.relay.entries.contains_key("fixture") {
@@ -122,7 +124,16 @@ async fn exercise() {
     }
     was_released.await.unwrap();
     assert!(view.task.is_none());
-    assert_eq!(snapshot.view.phase, ViewPhase::Failed);
+    apply_view_event(
+        &mut snapshot,
+        &mut view,
+        &playback,
+        ViewEvent::Ended {
+            generation: active_generation,
+            result: Ok(()),
+        },
+    );
+    assert_eq!(snapshot.view.phase, ViewPhase::Unavailable);
     assert_eq!(snapshot.view.path.as_deref(), Some("fixture"));
     assert_eq!(snapshot.route, active);
     assert_eq!(snapshot.view.generation, active_generation);
@@ -157,6 +168,16 @@ async fn exercise() {
     assert_eq!(snapshot.view.phase, ViewPhase::Preparing);
     send!(RuntimeCommand::Relay(relay::Command::Stop(active)));
     assert_eq!(snapshot.view.phase, ViewPhase::Preparing);
+    apply_view_event(
+        &mut snapshot,
+        &mut view,
+        &playback,
+        ViewEvent::Ended {
+            generation: active_generation,
+            result: Err("old subscription failed".into()),
+        },
+    );
+    assert_eq!(snapshot.view.phase, ViewPhase::Preparing);
     server.close_connections();
     while snapshot.relay.lifecycle.phase() == relay::Phase::Connected {
         let update = link.next(&mut snapshot.relay).await;
@@ -174,6 +195,8 @@ async fn exercise() {
     assert_eq!(snapshot.view.phase, ViewPhase::Idle);
     assert!(snapshot.view.path.is_none());
     assert_eq!(snapshot.relay.lifecycle.phase(), relay::Phase::Failed);
+    assert!(snapshot.view.last_error.is_some());
+    assert_eq!(snapshot.view.last_error, snapshot.relay.error);
     send!(RuntimeCommand::Relay(relay::Command::Connect(config)));
     while snapshot.relay.lifecycle.phase() != relay::Phase::Connected {
         let update = link.next(&mut snapshot.relay).await;
@@ -191,7 +214,7 @@ async fn exercise() {
     // Relay disconnect must not cancel a Nearby watch, even with the same path.
     snapshot.route = MediaRoute::Nearby;
     let nearby = snapshot.view.begin("fixture").unwrap();
-    let (cancel, cancelled) = watch::channel(false);
+    let (cancel, cancelled) = watch::channel(None);
     view.cancel = Some(cancel);
     let connection = snapshot.relay.lifecycle.generation();
     send!(RuntimeCommand::Relay(relay::Command::Disconnect(
@@ -199,9 +222,9 @@ async fn exercise() {
     )));
     send!(RuntimeCommand::StopWatching(active_generation));
     assert_eq!(snapshot.view.phase, ViewPhase::Preparing);
-    assert!(!*cancelled.borrow());
+    assert!(cancelled.borrow().is_none());
     send!(RuntimeCommand::StopWatching(nearby));
-    assert!(*cancelled.borrow());
+    assert_eq!(*cancelled.borrow(), Some(WatchStop::User));
     let old_share = snapshot.media.begin("local").unwrap();
     send!(RuntimeCommand::StopSharing(old_share));
     let new_share = snapshot.media.begin("local").unwrap();

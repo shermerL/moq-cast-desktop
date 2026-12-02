@@ -293,7 +293,6 @@ async fn verify_video(
         video.publish(&encoder.encode(&frame).unwrap()).unwrap();
     }
     video.publish(&encoder.finish().unwrap()).unwrap();
-    video.finish().unwrap();
     loop {
         tokio::select! {
             result = frame_rx.changed() => {
@@ -312,6 +311,8 @@ async fn verify_video(
             }
         }
     }
+    // Track EOF clears the latest frame, so keep the track live until we observe it.
+    video.finish().unwrap();
     playback.stop().await.unwrap();
     drop(frame_rx);
     broadcast.close();

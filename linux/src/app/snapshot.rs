@@ -74,6 +74,13 @@ pub enum ScreenAvailability {
     Withdrawn,
 }
 
+/// Source-side evidence that an accepted watch has ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteViewEnd {
+    CatalogEof,
+    Withdrawn,
+}
+
 /// Screen media lifecycle. Publishing and viewing share this single state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MediaState {
@@ -90,7 +97,9 @@ pub enum MediaState {
     PreparingView { path: String },
     /// One remote screen is being viewed.
     Viewing { path: String },
-    /// Playback resources have ended; the user still owns the recovery action.
+    /// A remote source ended cleanly or withdrew. The watch still owns the return action.
+    EndedView { path: String, reason: RemoteViewEnd },
+    /// Playback resources have failed; the user still owns the recovery action.
     FailedView { path: String },
     /// The remote screen subscription is stopping.
     StoppingView { path: String },
@@ -556,6 +565,11 @@ impl AppSnapshot {
         if current != path {
             return false;
         }
+        if video.decoder.is_none() && matches!(self.media, MediaState::Viewing { .. }) {
+            self.media = MediaState::PreparingView {
+                path: path.to_owned(),
+            };
+        }
         self.remote_video = video;
         true
     }
@@ -584,16 +598,19 @@ impl AppSnapshot {
         Ok(())
     }
 
-    pub fn end_view(&mut self) -> Result<(), StateError> {
-        if !matches!(
-            self.media,
-            MediaState::PreparingView { .. } | MediaState::Viewing { .. }
-        ) {
+    /// Keep the watch route reserved after EOF or withdrawal, until explicit return.
+    pub fn end_view(&mut self, reason: RemoteViewEnd) -> Result<(), StateError> {
+        let (MediaState::PreparingView { path } | MediaState::Viewing { path }) = &self.media
+        else {
             return Err(StateError::UnexpectedCompletion);
-        }
-        self.media = MediaState::Idle;
+        };
+        self.media = MediaState::EndedView {
+            path: path.clone(),
+            reason,
+        };
         self.remote_audio = RemoteAudioSnapshot::default();
         self.remote_video = RemoteVideoSnapshot::default();
+        self.watch_error = None;
         Ok(())
     }
 
@@ -602,7 +619,8 @@ impl AppSnapshot {
         let path = match &self.media {
             MediaState::PreparingView { path }
             | MediaState::Viewing { path }
-            | MediaState::FailedView { path } => path.clone(),
+            | MediaState::FailedView { path }
+            | MediaState::EndedView { path, .. } => path.clone(),
             _ => return Err(StateError::ViewNotActive),
         };
         self.media = MediaState::StoppingView { path };

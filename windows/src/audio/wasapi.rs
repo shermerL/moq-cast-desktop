@@ -38,47 +38,12 @@ use windows::{
     core::{Error as WindowsError, PCWSTR},
 };
 
-use super::{AudioIssue, MixFormat, SampleEncoding};
+use super::capture_event::{CaptureEvent, CapturedPacket, Failure, FailureKind};
+use super::{MixFormat, SampleEncoding};
 
 const EVENT_TIMEOUT_MS: u32 = 100;
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const CAPTURE_QUEUE_CAPACITY: usize = 8;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FailureKind {
-    NoDefaultOutput,
-    DefaultOutputChanged,
-    DeviceInvalidated,
-    UnsupportedMixFormat,
-    Backend,
-}
-
-impl FailureKind {
-    pub(super) fn recovery_issue(self) -> Option<AudioIssue> {
-        match self {
-            Self::NoDefaultOutput => Some(AudioIssue::NoDefaultOutput),
-            Self::DefaultOutputChanged => Some(AudioIssue::DefaultOutputChanged),
-            Self::DeviceInvalidated => Some(AudioIssue::DeviceInvalidated),
-            Self::UnsupportedMixFormat | Self::Backend => None,
-        }
-    }
-
-    pub(super) fn issue(self) -> AudioIssue {
-        match self {
-            Self::NoDefaultOutput => AudioIssue::NoDefaultOutput,
-            Self::DefaultOutputChanged => AudioIssue::DefaultOutputChanged,
-            Self::DeviceInvalidated => AudioIssue::DeviceInvalidated,
-            Self::UnsupportedMixFormat => AudioIssue::UnsupportedMixFormat,
-            Self::Backend => AudioIssue::CaptureBackend,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct Failure {
-    pub(super) kind: FailureKind,
-    pub(super) detail: String,
-}
 
 impl Failure {
     fn windows(stage: &'static str, error: WindowsError) -> Self {
@@ -108,19 +73,6 @@ impl Failure {
     }
 }
 
-pub(super) struct CapturedPacket {
-    pub(super) timestamp_us: u64,
-    pub(super) samples: Vec<f32>,
-    pub(super) silent: bool,
-    pub(super) discontinuity: bool,
-}
-
-pub(super) enum CaptureEvent {
-    Ready(MixFormat),
-    Packet(CapturedPacket),
-    Stopped(Failure),
-}
-
 pub(super) struct Capture {
     receiver: mpsc::Receiver<CaptureEvent>,
     stop: Arc<AtomicBool>,
@@ -128,15 +80,16 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn start(clock: moq_mux::Clock) -> io::Result<Self> {
+    pub(super) fn start(clock: moq_mux::Clock, generation: u64) -> io::Result<Self> {
         let (sender, receiver) = mpsc::channel(CAPTURE_QUEUE_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        let publication = tracing::Span::current();
         let thread = thread::Builder::new()
             .name("moqcast-wasapi-loopback".to_owned())
             .spawn(move || {
                 if let Err(failure) = run(sender.clone(), thread_stop, clock) {
-                    let _ = sender.try_send(CaptureEvent::Stopped(failure));
+                    failure.notify(&sender, &publication, generation);
                 }
             })?;
         Ok(Self {

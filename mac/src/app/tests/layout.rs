@@ -105,7 +105,9 @@ fn relay_closed_after_media_cleanup_keeps_error_and_return_action_visible() {
         path: "withdrawn".into(),
         revision: 1,
     });
-    s.relay.error = Some("Relay disconnected".into());
+    s.media_error = Some("Relay disconnected".into());
+    s.relay.lifecycle.begin(crate::relay::Phase::Failed);
+    s.relay.error = Some("A different connection failed".into());
     assert!(s.media_owner.is_none());
     let ctx = egui::Context::default();
     moqcast_ui::v2::install(&ctx);
@@ -117,6 +119,52 @@ fn relay_closed_after_media_cleanup_keeps_error_and_return_action_visible() {
     assert!(painted(&output, "Relay disconnected").is_positive());
     assert!(painted(&output, "Return to Relay").is_positive());
     assert_eq!(app.watch_return_page(&s), Page::Relay);
+}
+
+#[test]
+fn ended_watch_keeps_the_stop_action_and_renders_a_neutral_title() {
+    for reason in [
+        crate::runtime::WatchEnd::CatalogEnded,
+        crate::runtime::WatchEnd::Withdrawn,
+    ] {
+        let (mut app, mut commands) = app();
+        app.page = Page::Watch;
+        let mut s = snapshot(0);
+        s.media_owner = Some(MediaOwner::Watch);
+        s.media.begin(MediaPhase::WatchEnded(reason));
+        let ctx = egui::Context::default();
+        moqcast_ui::v2::install(&ctx);
+        let size = egui::vec2(1040.0, 700.0);
+        for _ in 0..3 {
+            render(&ctx, &mut app, &s, size, vec![]);
+        }
+        let output = render(&ctx, &mut app, &s, size, vec![]);
+        assert!(painted(&output, "Playback ended").is_positive());
+        if reason == crate::runtime::WatchEnd::Withdrawn {
+            assert!(painted(&output, "This broadcast is no longer available.").is_positive());
+        }
+        let pos = painted(&output, "Stop and return").center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut app,
+                &s,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.page, Page::Nearby);
+        assert!(commands());
+        assert!(!commands());
+    }
 }
 
 #[test]
@@ -761,7 +809,7 @@ fn nearby_off_acknowledgement_allows_reopening_without_clearing_early() {
 
 #[test]
 fn presentation_failure_reaches_its_session_when_commands_are_full() {
-    let (mut failed_app, _commands) = app();
+    let (failed_app, _commands) = app();
     while failed_app
         .runtime
         .stop_watching(AppSnapshot::default().media.generation())
@@ -785,16 +833,19 @@ fn presentation_failure_reaches_its_session_when_commands_are_full() {
     )
     .unwrap();
     frame.presentation_error = Some(failure);
-    failed_app.fail_video(&frame, &anyhow::anyhow!("injected renderer failure"));
+    MoqCastApp::fail_video(&frame, &anyhow::anyhow!("injected renderer failure"));
     assert_eq!(
         receiver.borrow().as_deref(),
         Some("injected renderer failure")
     );
-    assert!(failed_app.command_error);
+    assert!(
+        !failed_app.command_error,
+        "a reported renderer failure is not a rejected command"
+    );
     // A retained frame's callback must not enqueue an unscoped stop for a new watch.
     drop(receiver);
-    let (mut next_app, mut next_commands) = app();
-    next_app.fail_video(&frame, &anyhow::anyhow!("late renderer failure"));
+    let (_next_app, mut next_commands) = app();
+    MoqCastApp::fail_video(&frame, &anyhow::anyhow!("late renderer failure"));
     assert!(!next_commands(), "old frame must not stop the new playback");
 }
 

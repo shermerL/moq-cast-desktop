@@ -267,10 +267,7 @@ impl MoqCastApp {
         self.modals(root.ctx(), p);
     }
     fn nearby(&mut self, ui: &mut egui::Ui, metrics: Metrics) {
-        let watching = matches!(
-            self.snapshot.view.phase,
-            ViewPhase::Preparing | ViewPhase::Viewing | ViewPhase::Stopping | ViewPhase::Failed
-        );
+        let watching = self.snapshot.view.path.is_some();
         let (tone, status) = local_media_status(self.locale, &self.snapshot);
         if v2::context_card(
             ui,
@@ -689,13 +686,27 @@ impl MoqCastApp {
     fn watch(&mut self, ui: &mut egui::Ui) {
         if watch_projection(self.snapshot.view.phase) == WatchProjection::Player {
             self.show_player(ui);
-        } else if v2::canvas_message(
+            return;
+        }
+        let connection_error = (self.snapshot.view.phase == ViewPhase::Idle)
+            .then_some(self.snapshot.view.last_error.as_deref())
+            .flatten();
+        if v2::canvas_message(
             ui,
             v2::CanvasMessage {
-                title: if self.snapshot.view.phase == ViewPhase::Failed {
-                    self.text("播放失败", "Playback failed")
-                } else {
-                    self.text("播放已结束", "Playback ended")
+                title: match self.snapshot.view.phase {
+                    ViewPhase::Failed => self.text("播放失败", "Playback failed"),
+                    ViewPhase::Ended => self.text("共享已结束", "Sharing ended"),
+                    ViewPhase::Unavailable => {
+                        self.text("共享已不可用", "Sharing is no longer available")
+                    }
+                    _ if connection_error.is_some() && self.snapshot.route.is_relay() => {
+                        self.text("Relay 连接已断开", "Relay connection lost")
+                    }
+                    _ if connection_error.is_some() => {
+                        self.text("附近设备连接已断开", "Nearby connection lost")
+                    }
+                    _ => self.text("播放已结束", "Playback ended"),
                 },
                 detail: if self.snapshot.view.phase == ViewPhase::Failed {
                     super::media_diagnostics::software_failure(
@@ -705,7 +716,7 @@ impl MoqCastApp {
                     .or(self.snapshot.view.last_error.as_deref())
                     .unwrap_or(self.text("请返回附近设备后重试。", "Return to Nearby and retry."))
                 } else {
-                    ""
+                    connection_error.unwrap_or("")
                 },
                 action: if self.snapshot.view.path.is_some() {
                     self.text("停止并返回", "Stop and return")
@@ -928,6 +939,13 @@ fn local_media_status(locale: Locale, s: &RuntimeSnapshot) -> (StatusTone, &'sta
         ViewPhase::Stopping => {
             return (StatusTone::Busy, text("正在停止观看", "Stopping playback"));
         }
+        ViewPhase::Ended => return (StatusTone::Neutral, text("共享已结束", "Sharing ended")),
+        ViewPhase::Unavailable => {
+            return (
+                StatusTone::Neutral,
+                text("共享已不可用", "Sharing is no longer available"),
+            );
+        }
         _ => {}
     }
     match s.media.phase {
@@ -1112,53 +1130,104 @@ mod tests {
     }
     #[test]
     fn terminal_action_retries_the_current_owner_and_returns_to_its_source() {
-        for relay in [false, true] {
-            let (mut app, mut commands) = fixture();
-            let ctx = egui::Context::default();
-            let size = vec2(1040.0, 700.0);
-            app.page = Page::Watch;
-            let generation = app.snapshot.view.begin("screen").unwrap();
-            app.snapshot
-                .view
-                .ended(generation, Err("fixture ended".into()));
-            if relay {
-                let connection = app
-                    .snapshot
-                    .relay
-                    .lifecycle
-                    .begin(crate::relay::Phase::Connected);
-                app.snapshot.route = crate::relay::MediaRoute::Watching(
-                    crate::relay::Selection {
-                        generation: connection,
-                        path: "screen".into(),
-                        revision: 2,
-                    },
-                    generation,
-                );
-            }
-            let output = render(&ctx, &mut app, size, vec![]);
-            let pos = painted(&output, "Stop and return").center();
-            while app
-                .runtime
-                .try_send(RuntimeCommand::RefreshCaptureSources)
-                .is_ok()
-            {}
-            click(&ctx, &mut app, size, pos);
-            assert_eq!(app.page, Page::Watch);
-            while commands.try_recv().is_ok() {}
-            click(&ctx, &mut app, size, pos);
-            let command = commands.try_recv().unwrap();
-            if relay {
-                assert_eq!(
-                    command,
-                    RuntimeCommand::Relay(crate::relay::Command::Stop(app.snapshot.route.clone()))
-                );
-                assert_eq!(app.page, Page::Relay);
-            } else {
-                assert_eq!(command, RuntimeCommand::StopWatching(generation));
-                assert_eq!(app.page, Page::Nearby);
+        for (phase, heading) in [
+            (ViewPhase::Ended, "Sharing ended"),
+            (ViewPhase::Unavailable, "Sharing is no longer available"),
+            (ViewPhase::Failed, "Playback failed"),
+        ] {
+            for relay in [false, true] {
+                let (mut app, mut commands) = fixture();
+                let ctx = egui::Context::default();
+                let size = vec2(1040.0, 700.0);
+                app.page = Page::Watch;
+                let generation = app.snapshot.view.begin("screen").unwrap();
+                match phase {
+                    ViewPhase::Ended => assert!(app.snapshot.view.ended(generation, Ok(()))),
+                    ViewPhase::Unavailable => assert!(app.snapshot.view.withdrawn(generation)),
+                    ViewPhase::Failed => assert!(
+                        app.snapshot
+                            .view
+                            .ended(generation, Err("fixture failure".into()))
+                    ),
+                    _ => unreachable!(),
+                }
+                if relay {
+                    let connection = app
+                        .snapshot
+                        .relay
+                        .lifecycle
+                        .begin(crate::relay::Phase::Connected);
+                    app.snapshot.route = crate::relay::MediaRoute::Watching(
+                        crate::relay::Selection {
+                            generation: connection,
+                            path: "screen".into(),
+                            revision: 2,
+                        },
+                        generation,
+                    );
+                }
+                let output = render(&ctx, &mut app, size, vec![]);
+                assert!(painted(&output, heading).is_positive());
+                let pos = painted(&output, "Stop and return").center();
+                while app
+                    .runtime
+                    .try_send(RuntimeCommand::RefreshCaptureSources)
+                    .is_ok()
+                {}
+                click(&ctx, &mut app, size, pos);
+                assert_eq!(app.page, Page::Watch);
+                while commands.try_recv().is_ok() {}
+                click(&ctx, &mut app, size, pos);
+                let command = commands.try_recv().unwrap();
+                if relay {
+                    assert_eq!(
+                        command,
+                        RuntimeCommand::Relay(crate::relay::Command::Stop(
+                            app.snapshot.route.clone()
+                        ))
+                    );
+                    assert_eq!(app.page, Page::Relay);
+                } else {
+                    assert_eq!(command, RuntimeCommand::StopWatching(generation));
+                    assert_eq!(app.page, Page::Nearby);
+                }
             }
         }
+    }
+    #[test]
+    fn a_released_relay_watch_shows_its_connection_failure_and_only_returns() {
+        let (mut app, mut commands) = fixture();
+        app.page = Page::Watch;
+        let generation = app.snapshot.view.begin("screen").unwrap();
+        assert_eq!(app.snapshot.view.begin_stop(), Some(generation));
+        app.snapshot.view.stopped(generation);
+        let connection = app
+            .snapshot
+            .relay
+            .lifecycle
+            .begin(crate::relay::Phase::Failed);
+        app.snapshot.route = crate::relay::MediaRoute::Watching(
+            crate::relay::Selection {
+                generation: connection,
+                path: "screen".into(),
+                revision: 1,
+            },
+            generation,
+        );
+        app.snapshot.view.last_error = Some("fixture connection failed".into());
+        let ctx = egui::Context::default();
+        let size = vec2(1040.0, 700.0);
+        let output = render(&ctx, &mut app, size, vec![]);
+        assert!(painted(&output, "Relay connection lost").is_positive());
+        assert!(painted(&output, "fixture connection failed").is_positive());
+        click(
+            &ctx,
+            &mut app,
+            size,
+            painted(&output, "Back to Relay").center(),
+        );
+        assert_eq!(app.page, Page::Relay);
+        assert!(commands.try_recv().is_err());
     }
 
     fn relay_share_fixture() -> (MoqCastApp, tokio::sync::mpsc::Receiver<RuntimeCommand>) {

@@ -99,7 +99,7 @@ fn native_relay_window_publish_watch_stop_and_restart() -> anyhow::Result<()> {
                 anyhow::ensure!(publisher.disconnect_relay(connection));
                 wait_for(&publisher, |s| s.media_owner.is_none() && s.relay.lifecycle.phase() == relay::Phase::Disconnected).await?;
             }
-            let ended = wait_for(&viewer, |s| !s.relay.entries.contains_key(path) && (s.media.phase() == MediaPhase::Failed || s.media_owner.is_none())).await?;
+            let ended = wait_for(&viewer, |s| !s.relay.entries.contains_key(path) && (matches!(s.media.phase(), MediaPhase::WatchEnded(_)) || s.media_owner.is_none())).await?;
             if ended.media_owner == Some(MediaOwner::Watch) {
                 anyhow::ensure!(viewer.stop_watching(ended.media.generation()));
             }

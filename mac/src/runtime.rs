@@ -63,10 +63,17 @@ pub(crate) enum MediaPhase {
     Idle,
     PreparingWatch,
     Watching,
+    WatchEnded(WatchEnd),
     PreparingShare,
     Sharing,
     Stopping,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchEnd {
+    CatalogEnded,
+    Withdrawn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,7 +276,7 @@ impl AppSnapshot {
         true
     }
 
-    fn playback_ended(&mut self, generation: Generation, result: Result<(), String>) -> bool {
+    fn playback_ended(&mut self, generation: Generation, result: Result<WatchEnd, String>) -> bool {
         if self.media_owner != Some(MediaOwner::Watch)
             || self.media.generation() != generation
             || !matches!(
@@ -279,18 +286,17 @@ impl AppSnapshot {
         {
             return false;
         }
-        match result {
-            Ok(()) => self.clear_media(MediaPhase::Idle, None),
-            Err(error) => {
-                self.media.apply(generation, MediaPhase::Failed);
-                self.media_decoder = None;
-                self.media_video_codec = None;
-                self.media_width = None;
-                self.media_height = None;
-                self.media_error = Some(error);
-                self.watch_audio = playback::AudioSnapshot::default();
-            }
-        }
+        let phase = match &result {
+            Ok(end) => MediaPhase::WatchEnded(*end),
+            Err(_) => MediaPhase::Failed,
+        };
+        self.media.apply(generation, phase);
+        self.media_decoder = None;
+        self.media_video_codec = None;
+        self.media_width = None;
+        self.media_height = None;
+        self.media_error = result.err();
+        self.watch_audio = playback::AudioSnapshot::default();
         true
     }
 
@@ -318,6 +324,7 @@ impl AppSnapshot {
                 self.media.phase(),
                 MediaPhase::PreparingWatch
                     | MediaPhase::Watching
+                    | MediaPhase::WatchEnded(_)
                     | MediaPhase::Failed
                     | MediaPhase::Stopping
             )
@@ -947,12 +954,8 @@ async fn run(
             }
             RuntimeInput::System(SystemEvent::Resume) => {}
             RuntimeInput::Network(Some(event)) => {
-                apply_network_event(
-                    &mut snapshot,
-                    generations.discovery,
-                    generations.session,
-                    event,
-                );
+                handle_nearby_event(&mut snapshot, generations, event, &mut playback, &frames)
+                    .await;
                 refresh_discovery_result(&mut snapshot, generations.discovery, scan_finished);
             }
             RuntimeInput::Network(None) => {
@@ -1030,24 +1033,26 @@ async fn run(
                     .apply(&mut snapshot.relay, event);
                 if let MediaSource::Relay(selection) = &snapshot.media_source
                     && snapshot.media_owner == Some(MediaOwner::Watch)
-                    && snapshot.media.phase() != MediaPhase::Failed
+                    && matches!(
+                        snapshot.media.phase(),
+                        MediaPhase::PreparingWatch | MediaPhase::Watching
+                    )
                     && !snapshot.relay.contains(selection)
                 {
                     relay_request = None;
-                    end_relay_watch(
-                        &mut snapshot,
-                        &mut playback,
-                        &frames,
-                        "The shared broadcast was withdrawn",
-                    )
-                    .await;
+                    end_withdrawn_watch(&mut snapshot, &mut playback, &frames).await;
                 }
             }
             RuntimeInput::Relay(relay::Event::Closed(error)) => {
+                let lost_watch = snapshot.media_owner == Some(MediaOwner::Watch)
+                    && matches!(&snapshot.media_source, MediaSource::Relay(selection)
+                        if selection.generation == snapshot.relay.lifecycle.generation());
                 if matches!(snapshot.media_source, MediaSource::RelayShare(_))
                     && snapshot.media_owner == Some(MediaOwner::Share)
                 {
                     publication.connection_lost();
+                } else if lost_watch {
+                    playback.connection_lost();
                 }
                 drop(relay_request.take());
                 close_relay(
@@ -1061,10 +1066,14 @@ async fn run(
                 )
                 .await;
                 snapshot.relay.lifecycle.begin(relay::Phase::Failed);
-                snapshot.relay.error = Some(match snapshot.relay.error.take() {
+                let error = match snapshot.relay.error.take() {
                     Some(cleanup) => format!("{error}; {cleanup}"),
                     None => error,
-                });
+                };
+                if lost_watch {
+                    snapshot.media_error = Some(error.clone());
+                }
+                snapshot.relay.error = Some(error);
             }
             RuntimeInput::Command(Some(RuntimeCommand::WatchRelay(selection))) => {
                 if selection.generation != snapshot.relay.lifecycle.generation() {
@@ -1216,25 +1225,23 @@ async fn run(
     }
 }
 
-async fn end_relay_watch(
+async fn end_withdrawn_watch(
     snapshot: &mut AppSnapshot,
     playback: &mut playback::Owner,
     frames: &watch::Sender<Option<Arc<PlaybackFrame>>>,
-    reason: &str,
 ) {
-    if !snapshot.relay_media() {
-        return;
+    let generation = snapshot.media.generation();
+    let result = playback.withdrawn().await.map(|()| WatchEnd::Withdrawn);
+    if let Err(error) = &result {
+        tracing::warn!(view_generation = generation.value(), %error, "withdrawn watch reported a playback failure");
+    } else {
+        tracing::info!(
+            view_generation = generation.value(),
+            "current watch announcement withdrawn"
+        );
     }
-    let result = playback.stop().await;
     frames.send_replace(None);
-    // Withdrawal ends delivery but the same watch still owns the recovery action.
-    snapshot.playback_ended(
-        snapshot.media.generation(),
-        Err(match result {
-            Ok(()) => reason.to_owned(),
-            Err(error) => format!("{reason}; {error}"),
-        }),
-    );
+    snapshot.playback_ended(generation, result);
 }
 
 async fn close_relay(
@@ -1669,7 +1676,8 @@ fn apply_playback_event(
         PlaybackEvent::Ended { generation, result } => {
             let generation = Generation(generation);
             let failed = result.is_err();
-            if snapshot.playback_ended(generation, result.clone()) {
+            if snapshot.playback_ended(generation, result.clone().map(|()| WatchEnd::CatalogEnded))
+            {
                 frames.send_replace(None);
                 if let Err(error) = result {
                     tracing::warn!(
@@ -1688,18 +1696,32 @@ fn apply_playback_event(
     }
 }
 
+async fn handle_nearby_event(
+    snapshot: &mut AppSnapshot,
+    generations: NetworkGenerations,
+    event: NetworkEvent,
+    playback: &mut playback::Owner,
+    frames: &watch::Sender<Option<Arc<PlaybackFrame>>>,
+) {
+    if apply_network_event(snapshot, generations.discovery, generations.session, event) {
+        end_withdrawn_watch(snapshot, playback, frames).await;
+    }
+}
+
+/// Returns whether this update withdrew the current Nearby watch.
 fn apply_network_event(
     snapshot: &mut AppSnapshot,
     discovery_generation: Generation,
     session_generation: Generation,
     event: NetworkEvent,
-) {
+) -> bool {
     if snapshot.discovery.generation() != discovery_generation
         || snapshot.session.generation() != session_generation
     {
-        return;
+        return false;
     }
 
+    let mut watch_withdrawn = false;
     match event {
         NetworkEvent::Peer(peer) => {
             let view = PeerSnapshot {
@@ -1734,6 +1756,15 @@ fn apply_network_event(
             snapshot.nearby_issue = Some(NearbyIssue::DeviceRejected);
         }
         NetworkEvent::Screen(update) => {
+            watch_withdrawn = (update.view.availability == ScreenAvailability::Withdrawn
+                || update.replaced)
+                && snapshot.media_owner == Some(MediaOwner::Watch)
+                && snapshot.media_source == MediaSource::Nearby
+                && snapshot.media_path.as_deref() == Some(update.path.as_str())
+                && matches!(
+                    snapshot.media.phase(),
+                    MediaPhase::PreparingWatch | MediaPhase::Watching
+                );
             let peer_id = update.view.peer_id.clone();
             let available = update.view.availability == ScreenAvailability::Available;
             snapshot.remote_screens.insert(update.path, update.view);
@@ -1782,6 +1813,7 @@ fn apply_network_event(
             snapshot.nearby_issue = Some(NearbyIssue::ListenerStopped);
         }
     }
+    watch_withdrawn
 }
 
 fn has_available_screen(snapshot: &AppSnapshot, peer_id: &str) -> bool {
@@ -2555,7 +2587,7 @@ mod tests {
         assert_eq!(snapshot.media_owner, Some(MediaOwner::Watch));
         assert_eq!(snapshot.media_path.as_deref(), Some("moqcast.screen/peer"));
         assert!(!snapshot.access().publish());
-        assert!(!snapshot.playback_ended(old, Ok(())));
+        assert!(!snapshot.playback_ended(old, Ok(WatchEnd::CatalogEnded)));
         stop_watch(&mut snapshot, &mut playback, &frames).await;
         assert_eq!(snapshot.media.phase(), MediaPhase::Idle);
         assert!(snapshot.media_error.is_none());
@@ -2710,6 +2742,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Screen(crate::remote::Update {
+                replaced: false,
                 path: crate::contract::screen_path("internal-peer"),
                 view: ScreenView {
                     peer_id: "internal-peer".to_owned(),
@@ -2752,6 +2785,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Screen(crate::remote::Update {
+                replaced: false,
                 path: path.clone(),
                 view: ScreenView {
                     peer_id: "passive-peer".to_owned(),
@@ -2774,6 +2808,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Screen(crate::remote::Update {
+                replaced: false,
                 path,
                 view: ScreenView {
                     peer_id: "passive-peer".to_owned(),
@@ -2805,6 +2840,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Screen(crate::remote::Update {
+                replaced: false,
                 path: crate::contract::screen_path("passive-peer"),
                 view: ScreenView {
                     peer_id: "passive-peer".to_owned(),
@@ -2858,6 +2894,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Screen(crate::remote::Update {
+                replaced: false,
                 path: path.clone(),
                 view: ScreenView {
                     peer_id: "peer".into(),
@@ -3686,7 +3723,7 @@ mod relay_lifecycle_tests {
             let (dropped, dropped_rx) = tokio::sync::oneshot::channel::<()>();
             let mut playback = playback::Owner::with_task_for_test(tokio::spawn(async move {
                 let _guard = dropped;
-                std::future::pending::<()>().await;
+                std::future::pending().await
             }));
             let mut publication = publication::Owner::default();
             let (frames, _) = watch::channel(None);
@@ -3718,16 +3755,19 @@ mod relay_lifecycle_tests {
     }
 
     #[tokio::test]
-    async fn withdrawn_relay_stops_only_its_media_and_keeps_failed_watch_recoverable() {
+    async fn withdrawn_relay_stops_only_its_media_and_keeps_watch_recoverable() {
         let mut snapshot = watching_relay();
         snapshot.session.begin(SessionPhase::Listening);
         let lan = snapshot.session;
         let generation = snapshot.media.generation();
         let mut playback = playback::Owner::default();
         let (frames, _) = watch::channel(None);
-        end_relay_watch(&mut snapshot, &mut playback, &frames, "withdrawn").await;
+        end_withdrawn_watch(&mut snapshot, &mut playback, &frames).await;
         assert_eq!(snapshot.session, lan);
-        assert_eq!(snapshot.media.phase(), MediaPhase::Failed);
+        assert_eq!(
+            snapshot.media.phase(),
+            MediaPhase::WatchEnded(WatchEnd::Withdrawn)
+        );
         assert_eq!(generation, snapshot.media.generation());
         assert!(!snapshot.playback_started(generation, "late decoder".into(), 2, 2));
         assert!(!snapshot.access().publish());
@@ -3767,3 +3807,6 @@ mod relay_lifecycle_tests {
 #[cfg(test)]
 #[path = "runtime/relay_publish_tests.rs"]
 mod relay_publish_tests;
+
+#[cfg(test)]
+mod watch_end_tests;

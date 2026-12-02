@@ -34,7 +34,7 @@ pub enum UserCommand {
     /// Set the volume of the matching active remote playback session.
     SetPlaybackVolume { generation: u64, percent: u8 },
     /// Stop the current remote screen playback while keeping the mesh connected.
-    StopWatching,
+    StopWatching { generation: u64 },
     /// Stop every runtime-owned task and exit.
     Shutdown,
 }

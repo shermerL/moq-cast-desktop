@@ -238,6 +238,14 @@ async fn gpu_presentation_preserves_orientation_color_resize_and_restart() {
     );
     let old = p.texture().unwrap().id;
     p.update(None, None).unwrap();
+    assert!(p.texture().is_none() && p.identity().is_none());
+    assert!(
+        state.renderer.read().texture(&old).is_none(),
+        "a removed rendition clears its image within the same watch"
+    );
+    p.update(Some(1), Some(&frame(4, 4, 1, 3, 1))).unwrap();
+    let old = p.texture().unwrap().id;
+    p.update(None, None).unwrap();
     assert!(p.texture().is_none() && p.renderer.is_none() && p.identity().is_none());
     assert!(
         state.renderer.read().texture(&old).is_none(),
