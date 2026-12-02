@@ -524,13 +524,14 @@ fn terminal_watch_returns_only_after_its_stop_is_queued() {
     state.route = route.clone();
     state.view_generation = 7;
     state.prepare_view("fixture");
-    state.fail_view("withdrawn").unwrap();
+    state
+        .end_view(crate::app::RemoteViewEnd::Withdrawn)
+        .unwrap();
     app.page = Page::Watch;
-    let pos = painted(
-        &render(&ctx, &mut app, &state, size, vec![]),
-        "Stop and return",
-    )
-    .center();
+    let output = render(&ctx, &mut app, &state, size, vec![]);
+    painted(&output, "Playback ended");
+    painted(&output, "This broadcast is no longer available.");
+    let pos = painted(&output, "Stop and return").center();
     let click = |app: &mut MoqCastApp, state: &AppSnapshot, pos| {
         for pressed in [true, false] {
             render(
@@ -575,4 +576,30 @@ fn terminal_watch_returns_only_after_its_stop_is_queued() {
     click(&mut app, &state, pos);
     assert!(commands.try_recv().is_err());
     assert_eq!(app.page, Page::Relay);
+}
+
+#[test]
+fn waiting_for_another_video_track_clears_the_uploaded_texture() {
+    let (mut app, _commands) = fixture();
+    let ctx = egui::Context::default();
+    let mut state = AppSnapshot::default();
+    state.prepare_view("fixture");
+    state.view_generation = 7;
+    state.finish_view().unwrap();
+    let frame = crate::runtime::PlaybackFrame {
+        identity: PlaybackFrameIdentity {
+            view_generation: 7,
+            decoder_generation: 1,
+            sequence: 1,
+        },
+        width: 1,
+        height: 1,
+        rgba: vec![64, 64, 64, 255],
+    };
+    app.sync_playback_frame(&ctx, &state, Some(&frame));
+    assert!(app.playback_texture.is_some());
+    assert_eq!(app.playback_identity, Some(frame.identity));
+    state.set_remote_video("fixture", Default::default());
+    app.sync_playback_frame(&ctx, &state, None);
+    assert!(app.playback_texture.is_none() && app.playback_identity.is_none());
 }

@@ -282,6 +282,7 @@ impl MoqCastApp {
             MediaPhase::Sharing => self.text("正在共享", "Sharing"),
             MediaPhase::PreparingWatch => self.text("正在连接画面", "Opening stream"),
             MediaPhase::Watching => self.text("正在观看", "Watching"),
+            MediaPhase::WatchEnded(_) => self.text("播放已结束", "Playback ended"),
             MediaPhase::Stopping => self.text("正在停止", "Stopping"),
             MediaPhase::Failed => self.text("媒体任务需要处理", "Media needs attention"),
         };
@@ -767,17 +768,17 @@ impl MoqCastApp {
     }
 
     fn s2_watch_empty(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
-        let relay_error = matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_))
-            .then_some(snapshot.relay.error.as_deref())
-            .flatten();
-        let failed = snapshot.media_owner == Some(MediaOwner::Watch);
+        let owns_watch = snapshot.media_owner == Some(MediaOwner::Watch);
+        let relay_error = (!owns_watch
+            && matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_)))
+        .then_some(snapshot.media_error.as_deref())
+        .flatten();
+        let failed = owns_watch && snapshot.media.phase() == MediaPhase::Failed;
         let detail = if self.command_error {
             self.text(
                 "操作未能发送，请稍后重试。",
                 "The action could not be sent. Try again.",
             )
-        } else if let Some(error) = relay_error {
-            error
         } else if failed {
             super::media_diagnostics::software_failure(
                 snapshot.media.generation().value(),
@@ -788,6 +789,15 @@ impl MoqCastApp {
                 "停止当前观看后，可重新选择共享。",
                 "Stop this playback, then choose another broadcast.",
             ))
+        } else if snapshot.media.phase()
+            == MediaPhase::WatchEnded(crate::runtime::WatchEnd::Withdrawn)
+        {
+            self.text(
+                "当前共享已不可用。",
+                "This broadcast is no longer available.",
+            )
+        } else if let Some(error) = relay_error {
+            error
         } else if matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_)) {
             self.text(
                 "返回 Relay 选择共享。",
@@ -802,13 +812,13 @@ impl MoqCastApp {
         if moqcast_ui::v2::canvas_message(
             ui,
             moqcast_ui::v2::CanvasMessage {
-                title: if failed {
+                title: if failed || relay_error.is_some() {
                     self.text("无法继续播放", "Playback unavailable")
                 } else {
                     self.text("播放已结束", "Playback ended")
                 },
                 detail,
-                action: if failed {
+                action: if owns_watch {
                     self.text("停止并返回", "Stop and return")
                 } else if matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_)) {
                     self.text("返回 Relay", "Return to Relay")
@@ -819,7 +829,7 @@ impl MoqCastApp {
         )
         .clicked()
         {
-            if !failed || self.runtime.stop_watching(snapshot.media.generation()) {
+            if !owns_watch || self.runtime.stop_watching(snapshot.media.generation()) {
                 self.page = self.watch_return_page(snapshot);
                 self.command_error = false;
             } else {
@@ -914,7 +924,7 @@ fn discovery_status(
 
 pub(super) fn media_tone(phase: MediaPhase) -> StatusTone {
     match phase {
-        MediaPhase::Idle => StatusTone::Neutral,
+        MediaPhase::Idle | MediaPhase::WatchEnded(_) => StatusTone::Neutral,
         MediaPhase::PreparingWatch | MediaPhase::PreparingShare | MediaPhase::Stopping => {
             StatusTone::Busy
         }
@@ -934,6 +944,7 @@ fn peer_status(
             MediaPhase::PreparingWatch => Some(text(locale, "正在连接画面", "Opening stream")),
             MediaPhase::Stopping => Some(text(locale, "正在停止", "Stopping")),
             MediaPhase::Failed => Some(text(locale, "播放失败", "Playback failed")),
+            MediaPhase::WatchEnded(_) => Some(text(locale, "播放已结束", "Playback ended")),
             _ => None,
         };
         if let Some(label) = label {

@@ -11,6 +11,7 @@ use std::{
 };
 
 use crate::relay::{self, MediaRoute};
+use crate::watch_session::WatchStop;
 use moq_tokio::{mdns, moq_net};
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
 use thiserror::Error;
@@ -452,8 +453,8 @@ struct PublicationOwner {
 struct ViewOwner {
     stats: moqcast_playback_stats::PlaybackStats,
     generation: u64,
-    task: Option<tokio::task::JoinHandle<()>>,
-    cancel: Option<watch::Sender<bool>>,
+    task: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    cancel: Option<watch::Sender<Option<WatchStop>>>,
     volume: Option<watch::Sender<u8>>,
 }
 
@@ -467,7 +468,7 @@ impl ViewOwner {
         frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     ) {
         self.generation = generation;
-        let (cancel, cancel_rx) = watch::channel(false);
+        let (cancel, cancel_rx) = watch::channel(None);
         let (volume, volume_rx) = watch::channel(DEFAULT_PLAYER_VOLUME_PERCENT);
         self.cancel = Some(cancel);
         self.volume = Some(volume);
@@ -501,16 +502,18 @@ impl ViewOwner {
         }
     }
 
-    async fn stop(&mut self) -> Result<(), String> {
+    // Joining can fail independently of a playback error already observed by the reader.
+    async fn stop(&mut self, reason: WatchStop) -> Result<Result<(), String>, String> {
         self.volume = None;
         if let Some(cancel) = self.cancel.take() {
-            cancel.send_replace(true);
+            cancel.send_replace(Some(reason));
         }
-        if let Some(task) = self.task.take() {
-            task.await
-                .map_err(|error| format!("playback shutdown task failed: {error}"))?;
+        match self.task.take() {
+            Some(task) => task
+                .await
+                .map_err(|error| format!("playback shutdown task failed: {error}")),
+            None => Ok(Ok(())),
         }
-        Ok(())
     }
 }
 
@@ -1006,6 +1009,7 @@ async fn run(
                             &mut view,
                             &playback,
                             PublicationShutdown::Cancel,
+                            WatchStop::ConnectionLost,
                         )
                         .await;
                     }
@@ -1079,6 +1083,7 @@ async fn run(
                             &mut view,
                             &playback,
                             PublicationShutdown::Cancel,
+                            WatchStop::ConnectionLost,
                         )
                         .await;
                     }
@@ -1115,6 +1120,7 @@ async fn run(
                             &mut view,
                             &playback,
                             PublicationShutdown::Cancel,
+                            WatchStop::ConnectionLost,
                         )
                         .await;
                     }
@@ -1135,13 +1141,7 @@ async fn run(
                         ViewPhase::Preparing | ViewPhase::Viewing
                     )
                 {
-                    fail_active_watch(
-                        &mut snapshot,
-                        &mut view,
-                        &playback,
-                        "The Nearby broadcast was withdrawn.",
-                    )
-                    .await;
+                    withdraw_active_watch(&mut snapshot, &mut view, &playback).await;
                 }
                 snapshot.update_remote_screen(update);
             }
@@ -1172,6 +1172,7 @@ async fn run(
         &mut view,
         &playback,
         PublicationShutdown::Cancel,
+        WatchStop::User,
     )
     .await;
     relay.close(&mut snapshot.relay, None).await;
@@ -1323,6 +1324,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                             view,
                             playback,
                             PublicationShutdown::StopSharing,
+                            WatchStop::User,
                         )
                         .await
                     } else {
@@ -1363,6 +1365,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                         view,
                         playback,
                         PublicationShutdown::StopSharing,
+                        WatchStop::User,
                     )
                     .await;
                 }
@@ -1420,6 +1423,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     view,
                     playback,
                     PublicationShutdown::Cancel,
+                    WatchStop::User,
                 )
                 .await;
             }
@@ -1532,7 +1536,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             let Some(generation) = snapshot.view.begin_stop() else {
                 return false;
             };
-            let result = view.stop().await;
+            let result = view.stop(WatchStop::User).await;
             playback.send_replace(None);
             snapshot.view.stopped(generation);
             if let Err(error) = result {
@@ -1564,13 +1568,7 @@ async fn handle_relay_update(
                 && !snapshot.relay.contains(s)
             {
                 relay.cancel_request();
-                fail_active_watch(
-                    snapshot,
-                    view,
-                    playback,
-                    "The Relay broadcast was withdrawn.",
-                )
-                .await;
+                withdraw_active_watch(snapshot, view, playback).await;
             }
         }
         relay::Update::Broadcast(result) => {
@@ -1593,6 +1591,7 @@ async fn handle_relay_update(
             }
         }
         relay::Update::Closed(error) => {
+            let watched = snapshot.route.is_relay() && snapshot.view.path.is_some();
             if snapshot.route.is_relay() {
                 stop_active_media(
                     snapshot,
@@ -1600,28 +1599,44 @@ async fn handle_relay_update(
                     view,
                     playback,
                     PublicationShutdown::Cancel,
+                    WatchStop::ConnectionLost,
                 )
                 .await;
             }
             relay.close(&mut snapshot.relay, Some(error)).await;
+            if watched {
+                snapshot.view.last_error.clone_from(&snapshot.relay.error);
+            }
         }
     }
 }
 
-async fn fail_active_watch(
+async fn withdraw_active_watch(
     snapshot: &mut RuntimeSnapshot,
     view: &mut ViewOwner,
     playback: &watch::Sender<Option<Arc<PlaybackFrame>>>,
-    reason: &str,
 ) {
-    let result = view.stop().await;
+    let generation = snapshot.view.generation;
+    let result = view.stop(WatchStop::Withdrawn).await;
     playback.send_replace(None);
-    snapshot
-        .view
-        .ended(snapshot.view.generation, Err(reason.to_owned()));
-    if let Err(error) = result {
-        tracing::error!(stage = "playback", %error, "playback shutdown failed");
-        snapshot.last_error = Some("Playback shutdown failed. Check the logs.");
+    match result {
+        Ok(Ok(())) => {
+            tracing::info!(
+                view_generation = generation,
+                "watched broadcast was withdrawn"
+            );
+            snapshot.view.withdrawn(generation);
+        }
+        // The reader may have observed a real failure before withdrawal won the
+        // runtime select. Its terminal notification can still be queued.
+        Ok(Err(error)) => {
+            snapshot.view.ended(generation, Err(error));
+        }
+        Err(error) => {
+            tracing::error!(stage = "playback", %error, "playback shutdown failed");
+            snapshot.last_error = Some("Playback shutdown failed. Check the logs.");
+            snapshot.view.ended(generation, Err(error));
+        }
     }
 }
 
@@ -1632,12 +1647,16 @@ async fn stop_active_media(
     view: &mut ViewOwner,
     playback: &watch::Sender<Option<Arc<PlaybackFrame>>>,
     reason: PublicationShutdown,
+    watch_stop: WatchStop,
 ) -> Option<u64> {
     let generation = snapshot.view.begin_stop();
-    let view_result = view.stop().await;
+    let view_result = view.stop(watch_stop).await.map(|_| ());
     playback.send_replace(None);
     if let Some(generation) = generation {
         snapshot.view.stopped(generation);
+        if watch_stop == WatchStop::ConnectionLost && !snapshot.route.is_relay() {
+            snapshot.view.last_error = Some("The Nearby service stopped unexpectedly.".to_owned());
+        }
     }
     let publication_generation = snapshot.media.begin_stop();
     let relay_publication = if let MediaRoute::Publishing { connection, .. } = &snapshot.route
@@ -1878,6 +1897,15 @@ fn apply_view_event(
     event: ViewEvent,
 ) {
     match event {
+        ViewEvent::WaitingForVideo { generation } => {
+            if snapshot.view.generation == generation && snapshot.view.phase == ViewPhase::Viewing {
+                snapshot.view.phase = ViewPhase::Preparing;
+                snapshot.view.decoder = None;
+                snapshot.view.video_codec = None;
+                snapshot.view.width = None;
+                snapshot.view.height = None;
+            }
+        }
         ViewEvent::DecoderReady {
             generation,
             path,
@@ -1907,16 +1935,11 @@ fn apply_view_event(
             snapshot.view.audio_changed(generation, &path, audio);
         }
         ViewEvent::Ended { generation, result } => {
-            match &result {
-                Ok(()) => tracing::info!(
+            if result.is_ok() && snapshot.view.generation == generation {
+                tracing::info!(
                     view_generation = generation,
                     "remote screen subscription ended"
-                ),
-                Err(error) => tracing::warn!(
-                    view_generation = generation,
-                    error = %error,
-                    "remote screen subscription failed"
-                ),
+                );
             }
             if snapshot.view.ended(generation, result) {
                 view.finished(generation);
@@ -2024,6 +2047,7 @@ mod tests {
             &mut view,
             &frames,
             PublicationShutdown::Cancel,
+            WatchStop::User,
         )
         .await;
         assert!(
@@ -2048,6 +2072,7 @@ mod tests {
             &mut view,
             &frames,
             PublicationShutdown::Cancel,
+            WatchStop::User,
         )
         .await;
         assert!(
@@ -2079,10 +2104,10 @@ mod tests {
             let mut services = ServiceOwner::default();
             let released = Arc::new(AtomicBool::new(false));
             let guard = Released(released.clone());
-            let (cancel, mut cancelled) = watch::channel(false);
+            let (cancel, mut cancelled) = watch::channel(None);
             let run = async move {
                 let _guard = guard;
-                while !*cancelled.borrow_and_update() {
+                while cancelled.borrow_and_update().is_none() {
                     if cancelled.changed().await.is_err() {
                         break;
                     }
@@ -2097,7 +2122,10 @@ mod tests {
             } else {
                 snapshot.view.begin("moqcast.screen/remote").unwrap();
                 view.cancel = Some(cancel);
-                view.task = Some(tokio::spawn(run));
+                view.task = Some(tokio::spawn(async move {
+                    run.await;
+                    Ok(())
+                }));
             }
             let config = RuntimeConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
@@ -2435,7 +2463,89 @@ mod tests {
             },
         );
         assert!(shown.borrow().is_none());
-        assert_eq!(snapshot.view.phase, ViewPhase::Idle);
+        assert_eq!(snapshot.view.phase, ViewPhase::Ended);
+    }
+
+    #[tokio::test]
+    async fn catalog_eof_after_presentation_clears_media_and_keeps_the_stop_owner() {
+        let mut snapshot = RuntimeSnapshot::default();
+        let path = "fixture";
+        let generation = snapshot.view.begin(path).unwrap();
+        let mut view = ViewOwner::default();
+        let (frames, _) = watch::channel(None);
+        apply_view_event(
+            &mut snapshot,
+            &mut view,
+            &frames,
+            ViewEvent::DecoderReady {
+                generation,
+                path: path.into(),
+                decoder: "fixture".into(),
+                video_codec: "avc1".into(),
+                width: 160,
+                height: 96,
+            },
+        );
+        assert_eq!(snapshot.view.phase, ViewPhase::Viewing);
+        apply_view_event(
+            &mut snapshot,
+            &mut view,
+            &frames,
+            ViewEvent::Ended {
+                generation,
+                result: Ok(()),
+            },
+        );
+        assert_eq!(
+            snapshot.view.path.as_deref(),
+            Some(path),
+            "only the explicit stop releases the watch"
+        );
+        let connection = snapshot.relay.lifecycle.begin(relay::Phase::Connected);
+        snapshot.route = MediaRoute::Watching(
+            relay::Selection {
+                generation: connection,
+                path: path.into(),
+                revision: 1,
+            },
+            generation,
+        );
+        handle_relay_update(
+            relay::Update::Directory,
+            &mut snapshot,
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut view,
+            &frames,
+            &mpsc::channel(1).0,
+        )
+        .await;
+        assert_eq!(snapshot.view.phase, ViewPhase::Ended);
+        assert!(snapshot.view.last_error.is_none());
+        assert!(!snapshot.access().media_idle);
+        assert!(snapshot.view.begin(path).is_none());
+        assert_eq!(snapshot.view.begin_stop(), Some(generation));
+        assert!(snapshot.view.stopped(generation));
+        assert!(snapshot.access().media_idle);
+    }
+
+    #[tokio::test]
+    async fn a_known_reader_failure_survives_an_overlapping_withdrawal() {
+        let mut snapshot = RuntimeSnapshot::default();
+        let generation = snapshot.view.begin("fixture").unwrap();
+        let mut view = ViewOwner {
+            task: Some(tokio::spawn(async {
+                Err("controlled decoder failure".into())
+            })),
+            ..Default::default()
+        };
+        withdraw_active_watch(&mut snapshot, &mut view, &watch::channel(None).0).await;
+        assert_eq!(snapshot.view.phase, ViewPhase::Failed);
+        assert_eq!(
+            snapshot.view.last_error.as_deref(),
+            Some("controlled decoder failure")
+        );
+        assert_eq!(snapshot.view.begin_stop(), Some(generation));
     }
 
     #[tokio::test]
@@ -2871,15 +2981,16 @@ mod tests {
 
     #[tokio::test]
     async fn stopping_view_signals_cancellation_and_awaits_teardown() {
-        let (cancel, mut canceled) = watch::channel(false);
+        let (cancel, mut canceled) = watch::channel(None);
         let stopped = Arc::new(AtomicBool::new(false));
         let observed = stopped.clone();
         let task = tokio::spawn(async move {
             canceled
-                .wait_for(|cancelled| *cancelled)
+                .wait_for(Option::is_some)
                 .await
                 .expect("view cancellation sender retained");
             observed.store(true, Ordering::SeqCst);
+            Ok(())
         });
         let mut owner = ViewOwner {
             generation: 7,
@@ -2888,7 +2999,7 @@ mod tests {
             ..Default::default()
         };
 
-        owner.stop().await.unwrap();
+        owner.stop(WatchStop::User).await.unwrap().unwrap();
 
         assert!(stopped.load(Ordering::SeqCst));
         assert!(owner.task.is_none());

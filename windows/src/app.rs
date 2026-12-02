@@ -254,7 +254,9 @@ impl MoqCastApp {
     }
 
     fn update_playback_texture(&mut self, context: &egui::Context) {
-        if let Some(frame) = self.runtime.playback_frame() {
+        let current_frame = self.runtime.playback_frame();
+        let empty = current_frame.is_none();
+        if let Some(frame) = current_frame {
             if should_commit_playback_frame(
                 self.snapshot.view.generation,
                 self.playback_identity,
@@ -340,12 +342,14 @@ impl MoqCastApp {
                 );
             }
         }
-        if matches!(
-            self.snapshot.view.phase,
-            ViewPhase::Idle | ViewPhase::Failed
-        ) || self
-            .playback_identity
-            .is_some_and(|id| id.view_generation != self.snapshot.view.generation)
+        if empty
+            || matches!(
+                self.snapshot.view.phase,
+                ViewPhase::Idle | ViewPhase::Ended | ViewPhase::Unavailable | ViewPhase::Failed
+            )
+            || self
+                .playback_identity
+                .is_some_and(|id| id.view_generation != self.snapshot.view.generation)
         {
             self.playback_texture = None;
             self.playback_identity = None;
@@ -580,7 +584,7 @@ fn capture_source_subtitle(locale: Locale, source: &CaptureSourceChoice) -> Stri
 
 fn watch_projection(phase: ViewPhase) -> WatchProjection {
     match phase {
-        ViewPhase::Idle => WatchProjection::Empty,
+        ViewPhase::Idle | ViewPhase::Ended | ViewPhase::Unavailable => WatchProjection::Empty,
         ViewPhase::Failed => WatchProjection::Failed,
         ViewPhase::Preparing | ViewPhase::Viewing | ViewPhase::Stopping => WatchProjection::Player,
     }

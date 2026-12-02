@@ -7,7 +7,7 @@ use moqcast_diagnostics::{
 use std::{fs::File, path::PathBuf, process::Command};
 use tokio::sync::watch;
 
-fn run_isolated(test: &str) -> tempfile::TempDir {
+pub(super) fn run_isolated(test: &str) -> tempfile::TempDir {
     // Session history and the diagnostics log writer are process-wide.
     let root = tempfile::tempdir().unwrap();
     let child = Command::new(std::env::current_exe().unwrap())
@@ -160,7 +160,9 @@ async fn exercise_watch_reopen() {
     stats.set_sampling(first, true);
     stats.mark(first);
     assert!(!stats.snapshot(first).unwrap().marks.is_empty());
-    supervisor.handle_command(UserCommand::StopWatching).await;
+    supervisor
+        .handle_command(UserCommand::StopWatching { generation: first })
+        .await;
     assert!(stats.snapshot(first).is_none());
     diagnostics
         .handle()
@@ -207,7 +209,9 @@ async fn exercise_watch_reopen() {
     assert_eq!(supervisor.state.view_generation, second);
     assert!(supervisor.view.task.is_none());
     assert!(stats.snapshot(second).is_none());
-    supervisor.handle_command(UserCommand::StopWatching).await;
+    supervisor
+        .handle_command(UserCommand::StopWatching { generation: second })
+        .await;
     assert_eq!(supervisor.state.media, MediaState::Idle);
     diagnostics.handle().prepare_export(root.join("failed.zip"))().unwrap();
 }

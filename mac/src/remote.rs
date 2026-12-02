@@ -23,11 +23,13 @@ pub(crate) struct ScreenView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Update {
+    pub(crate) replaced: bool,
     pub(crate) path: String,
     pub(crate) view: ScreenView,
 }
 
 struct Event {
+    epoch: Option<moq_net::Epoch>,
     path: String,
     peer_id: String,
     broadcast: Option<moq_net::broadcast::Consumer>,
@@ -72,6 +74,7 @@ impl Directory {
                 };
                 if events_tx
                     .send(Event {
+                        epoch: update.route.epoch,
                         path,
                         peer_id,
                         broadcast,
@@ -91,15 +94,31 @@ impl Directory {
     }
 
     pub(crate) async fn recv(&mut self) -> Option<Update> {
-        let event = self.events.recv().await?;
-        let availability = if let Some(broadcast) = event.broadcast {
+        loop {
+            let event = self.events.recv().await?;
+            if let Some(update) = self.apply(event) {
+                return Some(update);
+            }
+        }
+    }
+
+    fn apply(&mut self, event: Event) -> Option<Update> {
+        let previous = self.broadcasts.get(&event.path);
+        let same_epoch = previous.is_some_and(|old| old.info().epoch == event.epoch);
+        let (availability, replaced) = if let Some(broadcast) = event.broadcast {
+            let replaced = previous.is_some() && !same_epoch;
             self.broadcasts.insert(event.path.clone(), broadcast);
-            ScreenAvailability::Available
+            (ScreenAvailability::Available, replaced)
         } else {
+            // A late withdrawal from A cannot remove a newer B at the same path.
+            if !same_epoch {
+                return None;
+            }
             self.broadcasts.remove(&event.path);
-            ScreenAvailability::Withdrawn
+            (ScreenAvailability::Withdrawn, false)
         };
         Some(Update {
+            replaced,
             path: event.path,
             view: ScreenView {
                 peer_id: event.peer_id,
@@ -142,6 +161,57 @@ mod tests {
             None
         );
         assert_eq!(announcement_peer("other/peer", "local"), None);
+    }
+
+    #[tokio::test]
+    async fn replacing_the_same_path_ignores_the_old_epoch_withdrawal() {
+        use super::Event;
+        use moq_tokio::moq_net as net;
+
+        let mut directory = Directory::start(moq_tokio::origin::spawn(), "local".into());
+        let path = "moqcast.screen/peer";
+        let first = net::Epoch::mint();
+        let second = net::Epoch::mint();
+        let producer = |epoch: &net::Epoch| {
+            let mut info = net::broadcast::Info::default();
+            info.epoch = Some(epoch.clone());
+            info.produce()
+        };
+        let announcement =
+            |epoch: &net::Epoch, broadcast: Option<&net::broadcast::Producer>| Event {
+                epoch: Some(epoch.clone()),
+                path: path.into(),
+                peer_id: "peer".into(),
+                broadcast: broadcast.map(net::broadcast::Producer::consume),
+            };
+        let a = producer(&first);
+        let b = producer(&second);
+        assert!(
+            !directory
+                .apply(announcement(&first, Some(&a)))
+                .unwrap()
+                .replaced
+        );
+        assert!(
+            directory
+                .apply(announcement(&second, Some(&b)))
+                .unwrap()
+                .replaced
+        );
+        assert!(directory.apply(announcement(&first, None)).is_none());
+        assert_eq!(
+            directory.broadcast(path).unwrap().info().epoch.as_ref(),
+            Some(&second)
+        );
+        assert_eq!(
+            directory
+                .apply(announcement(&second, None))
+                .unwrap()
+                .view
+                .availability,
+            ScreenAvailability::Withdrawn
+        );
+        directory.stop().await.unwrap();
     }
 
     #[tokio::test]

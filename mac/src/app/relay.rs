@@ -313,6 +313,9 @@ impl MoqCastApp {
                                     }
                                     MediaPhase::Sharing => self.text("正在共享", "Sharing"),
                                     MediaPhase::Watching => self.text("正在观看", "Watching"),
+                                    MediaPhase::WatchEnded(_) => {
+                                        self.text("播放已结束", "Playback ended")
+                                    }
                                     MediaPhase::Stopping => self.text("正在停止", "Stopping"),
                                     MediaPhase::Failed => {
                                         self.text("媒体任务需要处理", "Media needs attention")

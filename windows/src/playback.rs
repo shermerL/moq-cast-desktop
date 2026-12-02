@@ -11,6 +11,7 @@ mod sync;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::watch_session::WatchStop;
 use tokio::sync::{mpsc, watch};
 
 #[cfg(any(target_os = "windows", test))]
@@ -34,6 +35,8 @@ pub(crate) enum ViewPhase {
     Preparing,
     Viewing,
     Stopping,
+    Ended,
+    Unavailable,
     Failed,
 }
 
@@ -149,15 +152,23 @@ impl ViewSnapshot {
     }
 
     pub(crate) fn ended(&mut self, generation: u64, result: Result<(), String>) -> bool {
+        match result {
+            Ok(()) => self.finish(generation, ViewPhase::Ended, None),
+            Err(error) => self.finish(generation, ViewPhase::Failed, Some(error)),
+        }
+    }
+
+    pub(crate) fn withdrawn(&mut self, generation: u64) -> bool {
+        self.finish(generation, ViewPhase::Unavailable, None)
+    }
+
+    fn finish(&mut self, generation: u64, phase: ViewPhase, error: Option<String>) -> bool {
         if generation != self.generation
             || !matches!(self.phase, ViewPhase::Preparing | ViewPhase::Viewing)
         {
             return false;
         }
-        match result {
-            Ok(()) => self.reset(ViewPhase::Idle, None),
-            Err(error) => self.reset(ViewPhase::Failed, Some(error)),
-        }
+        self.reset(phase, error);
         true
     }
 
@@ -196,6 +207,9 @@ pub(crate) struct PlaybackFrame {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) enum ViewEvent {
+    WaitingForVideo {
+        generation: u64,
+    },
     DecoderReady {
         generation: u64,
         path: String,
@@ -230,6 +244,8 @@ fn accept_video_update<T>(generation: u64, update: VideoUpdate<T>) -> Option<T> 
 #[cfg(any(target_os = "windows", test))]
 struct VideoTask {
     handle: Option<tokio::task::JoinHandle<()>>,
+    // A full frame queue must not hide a failure already observed before cancellation.
+    failure: Arc<std::sync::OnceLock<String>>,
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -251,6 +267,8 @@ impl VideoTask {
         R: VideoReader,
     {
         let updates = updates.clone();
+        let failure = Arc::<std::sync::OnceLock<String>>::default();
+        let reader_failure = failure.clone();
         let handle = tokio::spawn(async move {
             loop {
                 let event = match reader.read().await {
@@ -259,7 +277,10 @@ impl VideoTask {
                         VideoEvent::Frame(frame)
                     }
                     Ok(None) => VideoEvent::Ended,
-                    Err(error) => VideoEvent::Failed(error),
+                    Err(error) => {
+                        let _ = reader_failure.set(error.clone());
+                        VideoEvent::Failed(error)
+                    }
                 };
                 let terminal = !matches!(&event, VideoEvent::Frame(_));
                 if updates
@@ -274,13 +295,22 @@ impl VideoTask {
         });
         Self {
             handle: Some(handle),
+            failure,
         }
     }
 
-    async fn stop(&mut self) {
+    async fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(handle) = self.handle.take() {
             handle.abort();
-            let _ = handle.await;
+            if let Err(error) = handle.await
+                && !error.is_cancelled()
+            {
+                return Err(error.into());
+            }
+        }
+        match self.failure.get() {
+            Some(error) => Err(anyhow::Error::msg(error.clone())),
+            None => Ok(()),
         }
     }
 }
@@ -447,32 +477,48 @@ struct Selection {
 
 #[cfg(target_os = "windows")]
 impl Selection {
-    fn from_catalog(catalog: moq_mux::catalog::hang::Catalog) -> anyhow::Result<Self> {
-        let audio = audio::Selection::from_catalog(catalog.audio);
-        let (name, config) = catalog
+    fn from_catalog(
+        catalog: &moq_mux::catalog::hang::Catalog,
+        ended_tracks: &std::collections::BTreeSet<String>,
+        presented_video: bool,
+    ) -> anyhow::Result<Option<Self>> {
+        let h264 = catalog
             .video
             .renditions
-            .into_iter()
-            .find(|(_, config)| matches!(&config.codec, hang::catalog::VideoCodec::H264(_)))
-            .ok_or_else(|| anyhow::anyhow!("remote screen has no H.264 rendition"))?;
-        anyhow::ensure!(
-            config.broadcast.is_none(),
-            "external rendition broadcasts are not supported"
-        );
+            .iter()
+            .filter(|(_, config)| matches!(&config.codec, hang::catalog::VideoCodec::H264(_)));
+        let mut playable = h264
+            .clone()
+            .filter(|(name, config)| config.enabled && !ended_tracks.contains(name.as_str()));
+        let Some((name, config)) = playable
+            .clone()
+            .find(|(_, config)| config.broadcast.is_none())
+        else {
+            anyhow::ensure!(
+                playable.next().is_none(),
+                "external rendition broadcasts are not supported"
+            );
+            anyhow::ensure!(
+                presented_video || catalog.video.renditions.is_empty() || h264.count() > 0,
+                "remote screen has no H.264 rendition"
+            );
+            return Ok(None);
+        };
+        let audio = audio::Selection::from_catalog(catalog.audio.clone());
         let rotation = catalog.video.rotation.unwrap_or(0.0);
         anyhow::ensure!(rotation.is_finite(), "remote screen rotation is invalid");
         let quarter_turns = ((rotation.rem_euclid(360.0) / 90.0).round() as u8) % 4;
-        let display = catalog.video.display.and_then(|display| {
+        let display = catalog.video.display.as_ref().and_then(|display| {
             (display.width > 0 && display.height > 0).then_some((display.width, display.height))
         });
-        Ok(Self {
-            name,
-            config,
+        Ok(Some(Self {
+            name: name.clone(),
+            config: config.clone(),
             display,
             quarter_turns,
             flip: catalog.video.flip.unwrap_or(false),
             audio,
-        })
+        }))
     }
 
     async fn decoder(
@@ -516,23 +562,26 @@ struct PendingFrame {
 }
 
 #[cfg(any(target_os = "windows", test))]
-async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow() {
-        return;
-    }
-    let _ = cancel.wait_for(|cancelled| *cancelled).await;
+async fn wait_for_cancel(
+    cancel: &mut watch::Receiver<Option<WatchStop>>,
+) -> anyhow::Result<WatchStop> {
+    let reason = cancel
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| anyhow::anyhow!("playback controller closed unexpectedly"))?;
+    Ok(reason.expect("wait_for returned an explicit stop reason"))
 }
 
 #[cfg(any(target_os = "windows", test))]
 async fn send_unless_cancelled<T: Send>(
-    cancel: &mut watch::Receiver<bool>,
+    cancel: &mut watch::Receiver<Option<WatchStop>>,
     events: &mpsc::Sender<T>,
     event: T,
-) -> bool {
+) -> anyhow::Result<Option<WatchStop>> {
     tokio::select! {
         biased;
-        _ = wait_for_cancel(cancel) => false,
-        result = events.send(event) => result.is_ok(),
+        reason = wait_for_cancel(cancel) => reason.map(Some),
+        sent = events.send(event) => sent.map(|()| None).map_err(|_| anyhow::anyhow!("playback event receiver closed unexpectedly")),
     }
 }
 
@@ -543,9 +592,9 @@ pub(crate) async fn run(
     broadcast: moq_tokio::moq_net::broadcast::Consumer,
     events: mpsc::Sender<ViewEvent>,
     frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
-    mut cancel: watch::Receiver<bool>,
+    mut cancel: watch::Receiver<Option<WatchStop>>,
     volume: watch::Receiver<u8>,
-) {
+) -> Result<(), String> {
     use moq_mux::catalog::Stream;
 
     let generation = watch.media.generation();
@@ -553,24 +602,26 @@ pub(crate) async fn run(
         let session = &watch.media;
         let mut catalog = tokio::select! {
             biased;
-            _ = wait_for_cancel(&mut cancel) => return Ok(()),
+            reason = wait_for_cancel(&mut cancel) => return Ok(Some(reason?)),
             catalog = moq_mux::catalog::Consumer::<()>::new(
                 &broadcast,
                 moq_mux::catalog::CatalogFormat::Hang,
             ) => catalog?,
         };
-        let first = tokio::select! {
+        let mut current_catalog = tokio::select! {
             biased;
-            _ = wait_for_cancel(&mut cancel) => return Ok(()),
+            reason = wait_for_cancel(&mut cancel) => return Ok(Some(reason?)),
             first = catalog.next() => first?
-                .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended"))?,
+                .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended before the first playable video frame"))?,
         };
-        let mut selection = Selection::from_catalog(first)?;
+        let mut ended_tracks = std::collections::BTreeSet::new();
+        let mut selection = Selection::from_catalog(&current_catalog, &ended_tracks, false)?
+            .ok_or_else(|| anyhow::anyhow!("remote screen has no enabled H.264 rendition"))?;
         let initial_audio = matches!(selection.audio, audio::Selection::Playable { .. });
         let video_max_age = video_max_age(initial_audio);
         let decoder = tokio::select! {
             biased;
-            _ = wait_for_cancel(&mut cancel) => return Ok(()),
+            reason = wait_for_cancel(&mut cancel) => return Ok(Some(reason?)),
             decoder = selection.decoder(session, &broadcast, video_max_age) => decoder?,
         };
         let mut decoder_name = decoder.name().to_owned();
@@ -598,6 +649,8 @@ pub(crate) async fn run(
         ));
         let mut sequence = 0_u64;
         let mut decoder_ready = false;
+        let mut presented_video = false;
+        let mut accepting_video_frames = true;
         let mut last_timestamp_us = None;
         let mut view_high_water_timestamp_us = None;
         tracing::info!(
@@ -608,182 +661,128 @@ pub(crate) async fn run(
             "remote video decoder opened"
         );
 
-        let loop_result: anyhow::Result<()> = async {
+        let mut loop_result: anyhow::Result<Option<WatchStop>> = async {
             loop {
-            let anchor = if audio_sync_allowed {
-                audio_task.clock.anchor()
-            } else {
-                None
-            };
-            let advance = scheduler.advance(anchor, std::time::Instant::now());
-            if clock_source != Some(advance.audio_master) {
-                clock_source = Some(advance.audio_master);
-                tracing::info!(
-                    view_generation = generation,
-                    audio_master = advance.audio_master,
-                    "video presentation clock changed; audio position is an estimate"
-                );
-            }
-            if let Some(pending) = advance.frame {
-                last_delta_us = advance.delta_us;
-                if !decoder_ready {
-                    let size = pending.decoded.size();
-                    session.frame_size(size.width, size.height);
-                }
-                let frame = tokio::task::spawn_blocking(move || {
-                    PlaybackFrame::from_video(
-                        pending.decoded,
-                        pending.identity,
-                        pending.display,
-                        pending.quarter_turns,
-                        pending.flip,
-                    )
-                })
-                .await??;
-                let width = frame.display_width;
-                let height = frame.display_height;
-                frames.send_replace(Some(Arc::new(frame)));
-                if !decoder_ready {
-                    decoder_ready = true;
-                    let sent = send_unless_cancelled(
-                        &mut cancel,
-                        &events,
-                        ViewEvent::DecoderReady {
-                            generation,
-                            path: path.clone(),
-                            decoder: decoder_name.clone(),
-                            video_codec: selection.config.codec.to_string(),
-                            width,
-                            height,
-                        },
-                    )
-                    .await;
-                    if !sent {
-                        break Ok(());
-                    }
-                }
-            }
-            tokio::select! {
-                biased;
-                _ = wait_for_cancel(&mut cancel) => break Ok(()),
-                _ = async {
-                    match advance.deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
-                _ = audio_task.clock.changed() => {
-                    // Losing an audio estimate changes pacing, not the video timeline.
-                    // The next iteration presents queued frames without an audio master.
-                }
-                _ = reports.tick() => {
-                    let stats = scheduler.take_stats();
+                let anchor = if audio_sync_allowed {
+                    audio_task.clock.anchor()
+                } else {
+                    None
+                };
+                let advance = scheduler.advance(anchor, std::time::Instant::now());
+                if clock_source != Some(advance.audio_master) {
+                    clock_source = Some(advance.audio_master);
                     tracing::info!(
                         view_generation = generation,
-                        decoder_generation,
-                        audio_master = clock_source.unwrap_or(false),
-                        estimated_av_delta_us = ?last_delta_us,
-                        selected_for_ui = stats.selected,
-                        late_drops = stats.late,
-                        superseded = stats.superseded,
-                        capacity_drops = stats.capacity,
-                        expired_drops = stats.expired,
-                        nonmonotonic_drops = stats.nonmonotonic,
-                        resets = stats.resets,
-                        peak_queue = stats.peak_queue,
-                        "video presentation interval"
+                        audio_master = advance.audio_master,
+                        "video presentation clock changed; audio position is an estimate"
                     );
                 }
-                update = catalog.next() => {
-                    let Some(update) = update? else {
-                        anyhow::bail!("remote screen catalog ended");
-                    };
-                    let next = Selection::from_catalog(update)?;
-                    if next == selection {
-                        continue;
+                if let Some(pending) = advance.frame {
+                    last_delta_us = advance.delta_us;
+                    if !decoder_ready {
+                        let size = pending.decoded.size();
+                        session.frame_size(size.width, size.height);
                     }
-                    let video_changed = next.name != selection.name
-                        || video_config_requires_restart(&selection.config, &next.config)
-                        || next.display != selection.display
-                        || next.quarter_turns != selection.quarter_turns
-                        || next.flip != selection.flip;
-                    tracing::info!(
-                        view_generation = generation,
-                        decoder_generation,
-                        video_changed,
-                        old_track = %selection.name,
-                        new_track = %next.name,
-                        old_display = ?selection.display,
-                        new_display = ?next.display,
-                        old_quarter_turns = selection.quarter_turns,
-                        new_quarter_turns = next.quarter_turns,
-                        old_flip = selection.flip,
-                        new_flip = next.flip,
-                        "remote screen catalog changed"
-                    );
-                    if next.audio != selection.audio {
-                        scheduler.reset();
-                        drop(std::mem::replace(
-                            &mut audio_task,
-                            audio::Task::spawn(
-                                &broadcast,
-                                &next.audio,
-                                audio_events.clone(),
-                                volume.clone(),
-                            ),
-                        ));
+                    let frame = tokio::task::spawn_blocking(move || {
+                        PlaybackFrame::from_video(
+                            pending.decoded,
+                            pending.identity,
+                            pending.display,
+                            pending.quarter_turns,
+                            pending.flip,
+                        )
+                    })
+                    .await??;
+                    let width = frame.display_width;
+                    let height = frame.display_height;
+                    frames.send_replace(Some(Arc::new(frame)));
+                    presented_video = true;
+                    if !decoder_ready {
+                        decoder_ready = true;
+                        let interrupted = send_unless_cancelled(
+                            &mut cancel,
+                            &events,
+                            ViewEvent::DecoderReady {
+                                generation,
+                                path: path.clone(),
+                                decoder: decoder_name.clone(),
+                                video_codec: selection.config.codec.to_string(),
+                                width,
+                                height,
+                            },
+                        )
+                        .await?;
+                        if interrupted.is_some() {
+                            break Ok(interrupted);
+                        }
                     }
-                    if !video_changed {
-                        selection = next;
-                        continue;
-                    }
-                    watch.stats.clear_decoder();
-                    if let Some(task) = &mut video_task {
-                        task.stop().await;
-                    }
-                    video_task = None;
-                    let next_decoder = tokio::select! {
-                        biased;
-                        _ = wait_for_cancel(&mut cancel) => None,
-                        decoder = next.decoder(session, &broadcast, video_max_age) => Some(decoder?),
-                    };
-                    let Some(next_decoder) = next_decoder else {
-                        break Ok(());
-                    };
-                    selection = next;
-                    decoder_name = next_decoder.name().to_owned();
-                    scheduler.reset();
-                    audio_sync_allowed = initial_audio;
-                    decoder_generation = decoder_generation.saturating_add(1);
-                    sequence = 0;
-                    decoder_ready = false;
-                    last_timestamp_us = None;
-                    tracing::info!(
-                        view_generation = generation,
-                        decoder_generation,
-                        decoder = %decoder_name,
-                        track = %selection.name,
-                        "remote video decoder rebuilt after catalog change"
-                    );
-                    video_task = Some(VideoTask::spawn(
-                        decoder_generation,
-                        watch.stats.decoder(decoder_generation),
-                        next_decoder,
-                        &video_updates_tx,
-                    ));
                 }
-                update = video_updates_rx.recv() => {
-                    let Some(update) = update else {
-                        anyhow::bail!("remote video decoder task ended without a terminal update");
-                    };
-                    let Some(update) = accept_video_update(decoder_generation, update) else {
+                let decoded = tokio::select! {
+                    biased;
+                    reason = wait_for_cancel(&mut cancel) => break Ok(Some(reason?)),
+                    _ = async {
+                        match advance.deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                            None => std::future::pending().await,
+                        }
+                    } => continue,
+                    _ = audio_task.clock.changed() => {
+                        // Losing an audio estimate changes pacing, not the video timeline.
+                        // The next iteration presents queued frames without an audio master.
                         continue;
-                    };
-                    let decoded = match update {
-                        VideoEvent::Frame(frame) => frame,
-                        VideoEvent::Ended => anyhow::bail!("remote screen video track ended"),
-                        VideoEvent::Failed(error) => anyhow::bail!(error),
-                    };
+                    }
+                    _ = reports.tick() => {
+                        let stats = scheduler.take_stats();
+                        tracing::info!(
+                            view_generation = generation,
+                            decoder_generation,
+                            audio_master = clock_source.unwrap_or(false),
+                            estimated_av_delta_us = ?last_delta_us,
+                            selected_for_ui = stats.selected,
+                            late_drops = stats.late,
+                            superseded = stats.superseded,
+                            capacity_drops = stats.capacity,
+                            expired_drops = stats.expired,
+                            nonmonotonic_drops = stats.nonmonotonic,
+                            resets = stats.resets,
+                            peak_queue = stats.peak_queue,
+                            "video presentation interval"
+                        );
+                        continue;
+                    }
+                    update = catalog.next() => {
+                        let Some(update) = update? else {
+                            anyhow::ensure!(presented_video, "remote screen catalog ended before the first playable video frame");
+                            break Ok(None);
+                        };
+                        // Bound exhausted identities to this catalog and never retry a finished track
+                        // just because an unrelated property changed.
+                        ended_tracks.retain(|name| update.video.renditions.contains_key(name));
+                        current_catalog = update;
+                        None
+                    }
+                    update = video_updates_rx.recv(), if video_task.is_some() => {
+                        let Some(update) = update else {
+                            anyhow::bail!("remote video decoder task ended without a terminal update");
+                        };
+                        let Some(update) = accept_video_update(decoder_generation, update) else {
+                            continue;
+                        };
+                        match update {
+                            VideoEvent::Frame(frame) => Some(frame),
+                            VideoEvent::Ended => {
+                                tracing::info!(view_generation = generation, decoder_generation, "remote video track reached EOF");
+                                ended_tracks.insert(selection.name.clone());
+                                None
+                            }
+                            VideoEvent::Failed(error) => anyhow::bail!(error),
+                        }
+                    }
+                };
+                if let Some(decoded) = decoded {
+                    if !accepting_video_frames {
+                        continue;
+                    }
                     sequence = sequence.saturating_add(1);
                     let timestamp_us = decoded.timestamp.as_micros();
                     if let Some(previous_timestamp_us) = last_timestamp_us
@@ -849,27 +848,135 @@ pub(crate) async fn run(
                         },
                         std::time::Instant::now(),
                     );
+                    continue;
                 }
-            }
+                let Some(next) = Selection::from_catalog(&current_catalog, &ended_tracks, presented_video)? else {
+                    if accepting_video_frames {
+                        accepting_video_frames = false;
+                        scheduler.reset();
+                        frames.send_replace(None);
+                        watch.stats.clear_decoder();
+                        if let Some(reason) = send_unless_cancelled(&mut cancel, &events, ViewEvent::WaitingForVideo { generation }).await? {
+                            break Ok(Some(reason));
+                        }
+                    }
+                    // A removed rendition can still report a stream error. Hide its frames
+                    // immediately, but retain the reader for its typed terminal result.
+                    if ended_tracks.contains(&selection.name) && let Some(mut task) = video_task.take() {
+                        task.stop().await?;
+                        anyhow::ensure!(presented_video, "remote screen video track ended before the first playable frame");
+                    }
+                    continue;
+                };
+                if accepting_video_frames && next == selection {
+                    continue;
+                }
+                let video_changed = !accepting_video_frames || next.name != selection.name
+                    || video_config_requires_restart(&selection.config, &next.config)
+                    || next.display != selection.display
+                    || next.quarter_turns != selection.quarter_turns
+                    || next.flip != selection.flip;
+                tracing::info!(
+                    view_generation = generation,
+                    decoder_generation,
+                    video_changed,
+                    old_track = %selection.name,
+                    new_track = %next.name,
+                    old_display = ?selection.display,
+                    new_display = ?next.display,
+                    old_quarter_turns = selection.quarter_turns,
+                    new_quarter_turns = next.quarter_turns,
+                    old_flip = selection.flip,
+                    new_flip = next.flip,
+                    "remote screen catalog changed"
+                );
+                if next.audio != selection.audio {
+                    scheduler.reset();
+                    audio_task.stop().await;
+                    audio_task = audio::Task::spawn(
+                        &broadcast, &next.audio, audio_events.clone(), volume.clone(),
+                    );
+                }
+                if !video_changed {
+                    selection = next;
+                    continue;
+                }
+                watch.stats.clear_decoder();
+                if accepting_video_frames && decoder_ready {
+                    frames.send_replace(None);
+                    if let Some(reason) = send_unless_cancelled(&mut cancel, &events, ViewEvent::WaitingForVideo { generation }).await? {
+                        break Ok(Some(reason));
+                    }
+                }
+                if let Some(task) = &mut video_task && let Err(error) = task.stop().await {
+                    // The catalog selected a new decoder. Keep the superseded
+                    // reader's diagnostic scoped to its own generation.
+                    tracing::warn!(view_generation = generation, decoder_generation, %error, "replaced video decoder failed");
+                }
+                video_task = None;
+                let next_decoder = tokio::select! {
+                    biased;
+                    reason = wait_for_cancel(&mut cancel) => break Ok(Some(reason?)),
+                    decoder = next.decoder(session, &broadcast, video_max_age) => decoder?,
+                };
+                selection = next;
+                accepting_video_frames = true;
+                decoder_name = next_decoder.name().to_owned();
+                scheduler.reset();
+                audio_sync_allowed = initial_audio;
+                decoder_generation = decoder_generation.saturating_add(1);
+                sequence = 0;
+                decoder_ready = false;
+                last_timestamp_us = None;
+                tracing::info!(
+                    view_generation = generation,
+                    decoder_generation,
+                    decoder = %decoder_name,
+                    track = %selection.name,
+                    "remote video decoder rebuilt after catalog change"
+                );
+                video_task = Some(VideoTask::spawn(
+                    decoder_generation,
+                    watch.stats.decoder(decoder_generation),
+                    next_decoder,
+                    &video_updates_tx,
+                ));
             }
         }
         .await;
         watch.stats.clear_decoder();
         if let Some(mut task) = video_task.take() {
-            task.stop().await;
+            let reader_result = task.stop().await;
+            if loop_result.is_ok() && let Err(error) = reader_result {
+                loop_result = Err(error);
+            }
         }
+        audio_task.stop().await;
         loop_result
     }
     .await
     .map_err(|error: anyhow::Error| error.to_string());
 
-    watch.finish(&result, *cancel.borrow());
-    let _ = send_unless_cancelled(
-        &mut cancel,
-        &events,
-        ViewEvent::Ended { generation, result },
-    )
-    .await;
+    let interrupted = result.as_ref().ok().copied().flatten();
+    let result = result.map(|_| ());
+    if let Err(error) = &result {
+        // A concurrent stop can suppress the UI notification, but the reader
+        // has already observed this failure for this watch.
+        tracing::warn!(view_generation = generation, %error, "remote screen subscription failed");
+    }
+    watch.finish(&result, interrupted);
+    if interrupted.is_none() {
+        let _ = send_unless_cancelled(
+            &mut cancel,
+            &events,
+            ViewEvent::Ended {
+                generation,
+                result: result.clone(),
+            },
+        )
+        .await;
+    }
+    result
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -879,13 +986,19 @@ pub(crate) async fn run(
     _broadcast: moq_tokio::moq_net::broadcast::Consumer,
     events: mpsc::Sender<ViewEvent>,
     _frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
-    _cancel: watch::Receiver<bool>,
+    _cancel: watch::Receiver<Option<WatchStop>>,
     _volume: watch::Receiver<u8>,
-) {
+) -> Result<(), String> {
     let generation = watch.stats.generation();
     let result = Err("Windows playback is unavailable on this host".to_owned());
-    watch.finish(&result, false);
-    let _ = events.send(ViewEvent::Ended { generation, result }).await;
+    watch.finish(&result, None);
+    let _ = events
+        .send(ViewEvent::Ended {
+            generation,
+            result: result.clone(),
+        })
+        .await;
+    result
 }
 
 #[cfg(target_os = "windows")]
@@ -1066,7 +1179,7 @@ mod tests {
             assert!(!canceled.load(Ordering::SeqCst));
         }
 
-        task.stop().await;
+        task.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -1127,7 +1240,7 @@ mod tests {
             updates_rx.recv().await.unwrap().event,
             VideoEvent::Ended
         ));
-        reader.stop().await;
+        reader.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -1152,7 +1265,7 @@ mod tests {
         );
         assert_eq!(started_rx.recv().await, Some(7));
 
-        task.stop().await;
+        task.stop().await.unwrap();
         assert!(canceled.load(Ordering::SeqCst));
 
         let (updates_tx, mut updates_rx) = mpsc::channel(2);
@@ -1196,14 +1309,51 @@ mod tests {
         ));
         assert!(!replacement_canceled.load(Ordering::SeqCst));
 
-        replacement.stop().await;
+        replacement.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_full_frame_queue_cannot_hide_an_observed_decoder_error_at_stop() {
+        struct FailingReader {
+            first: bool,
+            observed: Option<tokio::sync::oneshot::Sender<()>>,
+        }
+        impl VideoReader for FailingReader {
+            type Frame = u8;
+            async fn read(&mut self) -> Result<Option<u8>, String> {
+                if std::mem::take(&mut self.first) {
+                    return Ok(Some(7));
+                }
+                self.observed.take().unwrap().send(()).unwrap();
+                Err("controlled decode failure".into())
+            }
+        }
+        let (observed, wait) = tokio::sync::oneshot::channel();
+        let (updates, _undrained) = mpsc::channel(VIDEO_EVENT_CAPACITY);
+        let stats = moqcast_playback_stats::PlaybackStats::default();
+        let watch = stats.begin(1);
+        let mut reader = VideoTask::spawn(
+            1,
+            watch.decoder(1),
+            FailingReader {
+                first: true,
+                observed: Some(observed),
+            },
+            &updates,
+        );
+        wait.await.unwrap();
+        assert_eq!(updates.capacity(), 0);
+        assert_eq!(
+            reader.stop().await.unwrap_err().to_string(),
+            "controlled decode failure"
+        );
     }
 
     #[tokio::test]
     async fn cancellation_releases_a_terminal_notification_blocked_by_a_full_queue() {
         let (events, _events_rx) = mpsc::channel(1);
         events.send(1_u8).await.expect("fill event queue");
-        let (cancel, mut canceled) = watch::channel(false);
+        let (cancel, mut canceled) = watch::channel(None);
         let mut send = Box::pin(send_unless_cancelled(&mut canceled, &events, 2_u8));
         std::future::poll_fn(|context| {
             assert!(send.as_mut().poll(context).is_pending());
@@ -1211,12 +1361,12 @@ mod tests {
         })
         .await;
 
-        cancel.send_replace(true);
+        cancel.send_replace(Some(WatchStop::User));
         let sent = tokio::time::timeout(std::time::Duration::from_secs(1), send)
             .await
             .expect("terminal notification remained blocked");
 
-        assert!(!sent);
+        assert_eq!(sent.unwrap(), Some(WatchStop::User));
     }
 
     #[test]
@@ -1650,3 +1800,6 @@ mod catalog_tests {
         assert!(video_config_requires_restart(&current, &next));
     }
 }
+
+#[cfg(all(test, target_os = "windows"))]
+mod publication_end_tests;

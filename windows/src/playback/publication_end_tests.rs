@@ -1,0 +1,413 @@
+//! Device-free frames through the actual subscriber, decoder and playback loop.
+use super::*;
+use moq_tokio::moq_net;
+use moq_video::encode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sequence {
+    CatalogFirst,
+    VideoFirst,
+    AdvertisedAlternative,
+    LaterAlternative,
+    DisabledOnlyBetweenTracks,
+    NoPlayableFrame,
+    UnplayedTrackEnds,
+    MediaFailure,
+    RemovedReader,
+    Stop(WatchStop),
+}
+
+fn publish_frames(
+    video: &mut encode::Producer,
+    config: &encode::Config,
+    first: u64,
+) -> anyhow::Result<()> {
+    let size = moq_video::Size::new(160, 96);
+    let pixels = [36_u8, 120, 210, 255].repeat(size.pixels() as usize);
+    let mut encoder = encode::Encoder::new(config)?;
+    for index in first..first + 6 {
+        let frame = moq_video::Frame::new(
+            moq_video::Surface::rgba(&pixels, size)?,
+            moq_net::Timestamp::from_micros(index * 33_333)?,
+        );
+        video.publish(&encoder.encode(&frame)?)?;
+    }
+    video.publish(&encoder.finish()?)?;
+    Ok(())
+}
+
+async fn presented(
+    events: &mut mpsc::Receiver<ViewEvent>,
+    frames: &watch::Receiver<Option<Arc<PlaybackFrame>>>,
+    decoder: u64,
+) {
+    loop {
+        match events.recv().await.expect("playback still running") {
+            ViewEvent::DecoderReady { width, height, .. } => {
+                assert_eq!((width, height), (160, 96));
+                assert_eq!(
+                    frames
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .identity
+                        .decoder_generation,
+                    decoder
+                );
+                return;
+            }
+            ViewEvent::Ended { result, .. } => panic!("ended before a playable frame: {result:?}"),
+            _ => {}
+        }
+    }
+}
+
+async fn terminal(events: &mut mpsc::Receiver<ViewEvent>) -> Result<(), String> {
+    loop {
+        if let ViewEvent::Ended { result, .. } = events.recv().await.expect("terminal update") {
+            return result;
+        }
+    }
+}
+
+fn advertise_disabled_vp8(catalog: &mut moq_mux::catalog::Producer) -> anyhow::Result<()> {
+    let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
+    config.enabled = false;
+    catalog.mutate(|entry| {
+        entry.video.renditions.insert("disabled-vp8".into(), config);
+    })?;
+    Ok(())
+}
+
+async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
+    let mut broadcast = moq_tokio::origin::spawn().create_broadcast("fixture")?;
+    let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+    let mut config = encode::Config::new(160, 96, moq_video::Rate::new(30, 1)?);
+    config.kind = encode::Kind::Software;
+    let rendition = config.probe().await?;
+    let track = |name, catalog: &moq_mux::catalog::Producer| {
+        let producer =
+            broadcast.create_track(name, catalog.track_info(hang::catalog::PRIORITY.video))?;
+        encode::Producer::with_track(producer, catalog.clone(), rendition.clone())
+    };
+    // Keep the media producer's own registration active in the removal test.
+    // The advertised catalog can then change while the old subscription still receives data.
+    let mut private_metadata = moq_net::broadcast::Info::new().produce();
+    let media_catalog = if sequence == Sequence::RemovedReader {
+        moq_mux::catalog::Producer::new(&mut private_metadata, Default::default())?
+    } else {
+        catalog.clone()
+    };
+    let mut first = track("a.avc3", &media_catalog)?;
+    if sequence == Sequence::RemovedReader {
+        catalog.mutate(|entry| entry.video = media_catalog.snapshot().video)?;
+    }
+    let mut alternate = if sequence == Sequence::AdvertisedAlternative {
+        let mut disabled = rendition.clone();
+        disabled.enabled = false;
+        catalog.mutate(|entry| {
+            entry
+                .video
+                .renditions
+                .insert("aa.disabled".into(), disabled);
+        })?;
+        Some(track("b.avc3", &catalog)?)
+    } else {
+        None
+    };
+
+    let (events, mut inbox) = mpsc::channel(16);
+    let (frames, mut received) = watch::channel(None);
+    let (stop, cancel) = watch::channel(None);
+    let (_volume, volume) = watch::channel(50);
+    let session = crate::watch_session::WatchSession::new(1, &Default::default());
+    let subscriber = tokio::spawn(run(
+        session,
+        "fixture".into(),
+        broadcast.consume(),
+        events,
+        frames,
+        cancel,
+        volume,
+    ));
+
+    first.demand().used().await?;
+    if !matches!(
+        sequence,
+        Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds
+    ) {
+        publish_frames(&mut first, &config, 0)?;
+        presented(&mut inbox, &received, 1).await;
+    }
+    match sequence {
+        Sequence::NoPlayableFrame | Sequence::CatalogFirst => catalog.finish()?,
+        Sequence::UnplayedTrackEnds => first.finish()?,
+        Sequence::RemovedReader => {
+            catalog.mutate(|entry| {
+                entry.video.renditions.remove("a.avc3");
+            })?;
+            loop {
+                if let ViewEvent::WaitingForVideo { .. } =
+                    inbox.recv().await.expect("wait for replacement")
+                {
+                    break;
+                }
+            }
+            assert!(received.borrow_and_update().is_none());
+            publish_frames(&mut first, &config, 30)?;
+            first.finish()?;
+            first.demand().unused().await?;
+            assert!(
+                received.borrow().is_none(),
+                "a removed video track presented another frame"
+            );
+            catalog.finish()?;
+        }
+        Sequence::Stop(reason) => {
+            stop.send_replace(Some(reason));
+            subscriber.await?.map_err(anyhow::Error::msg)?;
+            return Ok(());
+        }
+        Sequence::MediaFailure => first.abort(moq_net::Error::Transport("fixture failure".into())),
+        Sequence::DisabledOnlyBetweenTracks => {
+            use moq_mux::catalog::{CatalogFormat, Consumer, Stream};
+            let mut observer =
+                Consumer::<()>::new(&broadcast.consume(), CatalogFormat::Hang).await?;
+            assert!(
+                observer
+                    .next()
+                    .await?
+                    .unwrap()
+                    .video
+                    .renditions
+                    .contains_key("a.avc3")
+            );
+            advertise_disabled_vp8(&mut catalog)?;
+            first.finish()?;
+            drop(first);
+            loop {
+                let tracks = observer.next().await?.unwrap().video.renditions;
+                if tracks.len() == 1 && tracks.contains_key("disabled-vp8") {
+                    break;
+                }
+            }
+            loop {
+                match inbox.recv().await.expect("waiting for replacement") {
+                    ViewEvent::WaitingForVideo { generation } => {
+                        assert_eq!(generation, 1);
+                        break;
+                    }
+                    ViewEvent::Ended { result, .. } => {
+                        panic!("disabled-only update ended a live watch: {result:?}")
+                    }
+                    _ => {}
+                }
+            }
+            assert!(received.borrow().is_none());
+            let mut next = track("b.avc3", &catalog)?;
+            let demand = next.demand();
+            tokio::select! {
+                used = demand.used() => used?,
+                result = terminal(&mut inbox) => panic!("already playing session rejected the catalog gap: {result:?}"),
+            }
+            publish_frames(&mut next, &config, 0)?;
+            presented(&mut inbox, &received, 2).await;
+            assert_eq!(
+                received.borrow().as_ref().unwrap().identity.view_generation,
+                1
+            );
+            next.finish()?;
+            catalog.finish()?;
+        }
+        Sequence::VideoFirst | Sequence::LaterAlternative | Sequence::AdvertisedAlternative => {
+            first.finish()?;
+            if sequence != Sequence::AdvertisedAlternative {
+                // Observe the old decoder releasing its output before allowing
+                // either the replacement or the catalog EOF to arrive.
+                loop {
+                    if received.borrow_and_update().is_none() {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = received.changed() => changed.expect("watch must stay open for the catalog"),
+                        result = terminal(&mut inbox) => panic!("video EOF ended the watch before the catalog: {result:?}"),
+                    }
+                }
+                if sequence == Sequence::LaterAlternative {
+                    alternate = Some(track("b.avc3", &catalog)?);
+                }
+            }
+            if let Some(ref mut next) = alternate {
+                next.demand().used().await?;
+                publish_frames(next, &config, 0)?;
+                presented(&mut inbox, &received, 2).await;
+            }
+            catalog.finish()?;
+        }
+    }
+    let result = terminal(&mut inbox).await;
+    if matches!(
+        sequence,
+        Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds | Sequence::MediaFailure
+    ) {
+        assert!(
+            result.is_err(),
+            "{sequence:?} lost its real playback failure"
+        );
+    } else {
+        result.map_err(anyhow::Error::msg)?;
+    }
+    let joined = subscriber.await?;
+    assert_eq!(
+        joined.is_err(),
+        matches!(
+            sequence,
+            Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds | Sequence::MediaFailure
+        )
+    );
+    Ok(())
+}
+
+async fn verify(sequence: Sequence) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), exercise(sequence))
+        .await
+        .unwrap_or_else(|_| panic!("{sequence:?} playback stalled"))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn catalog_eof_after_video_is_a_clean_end() {
+    verify(Sequence::CatalogFirst).await;
+}
+#[tokio::test]
+async fn video_eof_then_catalog_eof_is_a_clean_end() {
+    verify(Sequence::VideoFirst).await;
+}
+#[tokio::test]
+async fn single_track_eof_selects_an_already_advertised_alternative() {
+    verify(Sequence::AdvertisedAlternative).await;
+}
+#[tokio::test]
+async fn single_track_eof_accepts_a_later_catalog_replacement() {
+    verify(Sequence::LaterAlternative).await;
+}
+
+#[tokio::test]
+async fn disabled_only_catalog_between_two_h264_tracks_keeps_the_same_watch() {
+    verify(Sequence::DisabledOnlyBetweenTracks).await;
+}
+
+#[tokio::test]
+async fn disabled_only_catalog_at_startup_reports_no_supported_video() -> anyhow::Result<()> {
+    let mut broadcast = moq_tokio::origin::spawn().create_broadcast("fixture")?;
+    let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+    advertise_disabled_vp8(&mut catalog)?;
+    let (events, mut inbox) = mpsc::channel(16);
+    let (frames, received) = watch::channel(None);
+    let (_stop, cancel) = watch::channel(None);
+    let (_volume, volume) = watch::channel(50);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run(
+            crate::watch_session::WatchSession::new(1, &Default::default()),
+            "fixture".into(),
+            broadcast.consume(),
+            events,
+            frames,
+            cancel,
+            volume,
+        ),
+    )
+    .await?;
+    assert_eq!(result.unwrap_err(), "remote screen has no H.264 rendition");
+    assert_eq!(
+        terminal(&mut inbox).await.unwrap_err(),
+        "remote screen has no H.264 rendition"
+    );
+    assert!(received.borrow().is_none());
+    Ok(())
+}
+#[tokio::test]
+async fn catalog_eof_before_the_first_playable_video_is_a_startup_failure() {
+    verify(Sequence::NoPlayableFrame).await;
+}
+#[tokio::test]
+async fn real_media_error_after_video_remains_a_failure() {
+    verify(Sequence::MediaFailure).await;
+}
+
+#[tokio::test]
+async fn removing_a_live_track_hides_its_frames_before_its_reader_ends() {
+    verify(Sequence::RemovedReader).await;
+}
+
+#[tokio::test]
+async fn an_exhausted_video_before_any_frame_is_a_startup_failure() {
+    verify(Sequence::UnplayedTrackEnds).await;
+}
+
+#[test]
+fn watch_exit_reasons_are_exported_for_the_finished_session() {
+    let root = tempfile::tempdir().unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "playback::publication_end_tests::export_watch_exit_reasons",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("LOCALAPPDATA", root.path())
+        .env("MOQCAST_TEST_WATCH_END_DIR", root.path())
+        .output()
+        .unwrap();
+    assert!(child.status.success(), "{child:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires its own process-wide diagnostic history and writer"]
+async fn export_watch_exit_reasons() {
+    use moqcast_diagnostics::{BuildInfo, Config, ExportRequest, Paths, Platform};
+    use std::io::Read;
+    let root = std::path::PathBuf::from(std::env::var_os("MOQCAST_TEST_WATCH_END_DIR").unwrap());
+    let diagnostics = moqcast_diagnostics::init(
+        Config::new(
+            Paths::for_platform(Platform::Windows).unwrap(),
+            BuildInfo::new("test"),
+        )
+        .with_stderr(false),
+    );
+    let mut previous_id = None;
+    for (sequence, file, expected) in [
+        (Sequence::VideoFirst, "catalog-eof", "ended"),
+        (Sequence::Stop(WatchStop::Withdrawn), "withdrawn", "ended"),
+        (Sequence::Stop(WatchStop::User), "user-stop", "stopped"),
+        (
+            Sequence::Stop(WatchStop::ConnectionLost),
+            "connection-lost",
+            "failed",
+        ),
+        (Sequence::MediaFailure, "media-failure", "failed"),
+        (Sequence::NoPlayableFrame, "startup-failure", "failed"),
+    ] {
+        verify(sequence).await;
+        let path = root.join(format!("{file}.zip"));
+        diagnostics
+            .handle()
+            .export(ExportRequest::new(&path))
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let mut json = String::new();
+        archive
+            .by_name("media-session.json")
+            .unwrap()
+            .read_to_string(&mut json)
+            .unwrap();
+        let record: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(record["current"].is_null(), "{sequence:?}");
+        let ended = &record["last_ended"];
+        assert_eq!(ended["status"], expected, "{sequence:?}");
+        let id = ended["session_id"].as_u64().unwrap();
+        assert!(previous_id.is_none_or(|prior| id > prior), "{sequence:?}");
+        previous_id = Some(id);
+    }
+}

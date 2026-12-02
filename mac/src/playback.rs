@@ -6,6 +6,7 @@ mod sync;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::watch_session::WatchStop;
 use moq_mux::catalog::Stream;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
 use tokio::sync::{mpsc, watch};
@@ -101,8 +102,8 @@ impl AudioSnapshot {
 #[derive(Default)]
 pub(crate) struct Owner {
     stats: moqcast_playback_stats::PlaybackStats,
-    task: Option<JoinHandle<()>>,
-    cancel: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<Result<(), String>>>,
+    cancel: Option<watch::Sender<Option<WatchStop>>>,
     volume: Option<watch::Sender<u8>>,
     generation: u64,
 }
@@ -110,7 +111,7 @@ pub(crate) struct Owner {
 struct PlaybackRun {
     path: String,
     broadcast: moq_tokio::moq_net::broadcast::Consumer,
-    cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<Event>,
     frames: watch::Sender<Option<Arc<Frame>>>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -129,7 +130,7 @@ impl Owner {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_task_for_test(task: JoinHandle<()>) -> Self {
+    pub(crate) fn with_task_for_test(task: JoinHandle<Result<(), String>>) -> Self {
         Self {
             task: Some(task),
             stats: Default::default(),
@@ -150,7 +151,7 @@ impl Owner {
     ) {
         debug_assert!(self.task.is_none());
         self.generation = generation;
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(None);
         let (volume, volume_rx) = watch::channel(DEFAULT_PLAYER_VOLUME_PERCENT);
         self.cancel = Some(cancel);
         self.volume = Some(volume);
@@ -180,13 +181,42 @@ impl Owner {
     }
 
     pub(crate) async fn stop(&mut self) -> Result<(), String> {
-        self.volume = None;
-        if let Some(cancel) = self.cancel.take() {
-            cancel.send_replace(true);
+        self.stop_with_reason(WatchStop::User).await
+    }
+
+    pub(crate) async fn withdrawn(&mut self) -> Result<(), String> {
+        self.stop_with_reason(WatchStop::Withdrawn).await
+    }
+
+    pub(crate) fn connection_lost(&self) {
+        self.interrupt(WatchStop::ConnectionLost);
+    }
+
+    fn interrupt(&self, reason: WatchStop) {
+        if let Some(cancel) = &self.cancel {
+            cancel.send_if_modified(|current| {
+                if current.is_some() {
+                    return false;
+                }
+                *current = Some(reason);
+                true
+            });
         }
+    }
+
+    async fn stop_with_reason(&mut self, reason: WatchStop) -> Result<(), String> {
+        self.volume = None;
+        self.interrupt(reason);
+        self.cancel = None;
         if let Some(task) = self.task.take() {
-            task.await
+            let playback = task
+                .await
                 .map_err(|error| format!("playback shutdown task failed: {error}"))?;
+            // A withdrawal may win the runtime's select after playback found a real error.
+            // An explicit Stop, including recovery from that error, only waits for cleanup.
+            if reason == WatchStop::Withdrawn {
+                return playback;
+            }
         }
         Ok(())
     }
@@ -194,9 +224,7 @@ impl Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            cancel.send_replace(true);
-        }
+        self.interrupt(WatchStop::User);
         if let Some(task) = &self.task {
             task.abort();
         }
@@ -356,7 +384,9 @@ fn media_changes(current: &Selection, next: &Selection, video_reader_active: boo
 }
 
 fn supported_video(config: &hang::catalog::VideoConfig) -> bool {
-    config.broadcast.is_none() && matches!(&config.codec, hang::catalog::VideoCodec::H264(_))
+    config.enabled
+        && config.broadcast.is_none()
+        && matches!(&config.codec, hang::catalog::VideoCodec::H264(_))
 }
 
 struct FrameSequence {
@@ -427,6 +457,7 @@ fn accept_audio_update(current_generation: u64, update: audio::Update) -> Option
 
 struct VideoTask {
     task: Option<JoinHandle<()>>,
+    failure: watch::Receiver<Option<String>>,
 }
 
 impl VideoTask {
@@ -437,6 +468,7 @@ impl VideoTask {
         updates: &mpsc::Sender<VideoUpdate>,
     ) -> Self {
         let updates = updates.clone();
+        let (failed, failure) = watch::channel(None);
         let task = tokio::spawn(async move {
             loop {
                 let event = match decoder.read().await {
@@ -445,7 +477,12 @@ impl VideoTask {
                         VideoEvent::Frame(frame)
                     }
                     Ok(None) => VideoEvent::Ended,
-                    Err(error) => VideoEvent::Failed(error.to_string()),
+                    Err(error) => {
+                        let error = error.to_string();
+                        // Teardown can win while the terminal event awaits queue capacity.
+                        failed.send_replace(Some(error.clone()));
+                        VideoEvent::Failed(error)
+                    }
                 };
                 let terminal = !matches!(&event, VideoEvent::Frame(_));
                 if updates
@@ -458,13 +495,24 @@ impl VideoTask {
                 }
             }
         });
-        Self { task: Some(task) }
+        Self {
+            task: Some(task),
+            failure,
+        }
     }
 
-    async fn stop(&mut self) {
+    async fn stop(&mut self) -> anyhow::Result<()> {
         if let Some(task) = self.task.take() {
             task.abort();
-            let _ = task.await;
+            if let Err(error) = task.await
+                && !error.is_cancelled()
+            {
+                return Err(error.into());
+            }
+        }
+        match self.failure.borrow().as_ref() {
+            Some(error) => Err(anyhow::Error::msg(error.clone())),
+            None => Ok(()),
         }
     }
 }
@@ -477,12 +525,12 @@ impl Drop for VideoTask {
     }
 }
 
-async fn wait_for_cancel(cancel: &mut watch::Receiver<bool>) {
-    if *cancel.borrow_and_update() {
+async fn wait_for_cancel(cancel: &mut watch::Receiver<Option<WatchStop>>) {
+    if cancel.borrow_and_update().is_some() {
         return;
     }
     loop {
-        if cancel.changed().await.is_err() || *cancel.borrow_and_update() {
+        if cancel.changed().await.is_err() || cancel.borrow_and_update().is_some() {
             return;
         }
     }
@@ -495,21 +543,30 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
     }
 }
 
-async fn run(playback: PlaybackRun, session: crate::watch_session::WatchSession) {
+async fn run(
+    playback: PlaybackRun,
+    session: crate::watch_session::WatchSession,
+) -> Result<(), String> {
     let mut stopped = playback.cancel.clone();
     let generation = session.media.generation();
     let events = playback.events.clone();
-    let result = run_inner(playback, &session)
-        .await
-        .map_err(|error| error.to_string());
-    session.finish(&result, *stopped.borrow());
-    let event = Event::Ended { generation, result };
+    let (result, stop) = match run_inner(playback, &session).await {
+        Ok(PlaybackExit::CatalogEnded) => (Ok(()), None),
+        Ok(PlaybackExit::Interrupted) => (Ok(()), *stopped.borrow()),
+        Err(error) => (Err(error.to_string()), None),
+    };
+    session.finish(&result, stop);
+    let event = Event::Ended {
+        generation,
+        result: result.clone(),
+    };
     let _ = send_event(&mut stopped, &events, event).await;
+    result
 }
 
 // The coordinator stops polling this queue while it awaits playback teardown.
 async fn send_event(
-    cancel: &mut watch::Receiver<bool>,
+    cancel: &mut watch::Receiver<Option<WatchStop>>,
     events: &mpsc::Sender<Event>,
     event: Event,
 ) -> anyhow::Result<bool> {
@@ -523,10 +580,15 @@ async fn send_event(
     }
 }
 
+enum PlaybackExit {
+    CatalogEnded,
+    Interrupted,
+}
+
 async fn run_inner(
     playback: PlaybackRun,
     watch: &crate::watch_session::WatchSession,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PlaybackExit> {
     let stats = &watch.stats;
     let session = &watch.media;
     let generation = session.generation();
@@ -543,7 +605,7 @@ async fn run_inner(
     let (presentation_error, mut presentation_errors) = watch::channel(None::<String>);
     let mut catalog = tokio::select! {
         biased;
-        _ = wait_for_cancel(&mut cancel) => return Ok(()),
+        _ = wait_for_cancel(&mut cancel) => return Ok(PlaybackExit::Interrupted),
         result = moq_mux::catalog::Consumer::<()>::new(
             &broadcast,
             moq_mux::catalog::CatalogFormat::Hang,
@@ -551,11 +613,14 @@ async fn run_inner(
     };
     let first = tokio::select! {
         biased;
-        _ = wait_for_cancel(&mut cancel) => return Ok(()),
+        _ = wait_for_cancel(&mut cancel) => return Ok(PlaybackExit::Interrupted),
         result = catalog.next() => result?
-            .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended"))?,
+            .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended before the first playable video frame"))?,
     };
-    let mut selection = Selection::from_catalog(first, None)?;
+    let mut latest = first;
+    let mut ended_tracks = std::collections::BTreeSet::new();
+    let mut reselect = false;
+    let mut selection = Selection::from_catalog(latest.clone(), None)?;
     let video_max_age = selection.video_max_age();
     let mut sequence = FrameSequence::new(generation);
     let (video_tx, mut video_rx) = mpsc::channel(1);
@@ -574,7 +639,7 @@ async fn run_inner(
         sequence.replace_decoder();
         let decoder = tokio::select! {
             biased;
-            _ = wait_for_cancel(&mut cancel) => return Ok(()),
+            _ = wait_for_cancel(&mut cancel) => return Ok(PlaybackExit::Interrupted),
             result = video.decoder(session, &broadcast, video_max_age) => result?,
         };
         decoder_name = Some(decoder.name().to_owned());
@@ -664,7 +729,7 @@ async fn run_inner(
                             width,
                             height,
                         }).await? {
-                            break Ok(());
+                            break Ok(PlaybackExit::Interrupted);
                         }
                     reported_decoder_generation = Some(decoder_generation);
                 }
@@ -677,7 +742,7 @@ async fn run_inner(
                             width,
                             height,
                         }).await? {
-                            break Ok(());
+                            break Ok(PlaybackExit::Interrupted);
                         }
             }
 
@@ -688,7 +753,7 @@ async fn run_inner(
                         view_generation = generation,
                         "remote playback cancellation received"
                     );
-                    break Ok(());
+                    break Ok(PlaybackExit::Interrupted);
                 }
                 changed = presentation_errors.changed() => {
                     changed.expect("playback owns the presentation sender");
@@ -696,11 +761,24 @@ async fn run_inner(
                         break Err(anyhow::anyhow!("video presentation failed: {error}"));
                     }
                 }
-                update = catalog.next() => {
+                update = async {
+                    if reselect {
+                        Ok(Some(latest.clone()))
+                    } else {
+                        catalog.next().await
+                    }
+                } => {
                     let Some(update) = update? else {
-                        anyhow::bail!("remote screen catalog ended");
+                        anyhow::ensure!(sequence.started, "remote screen catalog ended before the first playable video frame");
+                        tracing::info!(view_generation = generation, "remote screen catalog ended after playback started");
+                        break Ok(PlaybackExit::CatalogEnded);
                     };
-                    let next = Selection::from_catalog(update, Some(&selection))?;
+                    latest = update;
+                    reselect = false;
+                    ended_tracks.retain(|name| latest.video.renditions.contains_key(name));
+                    let mut available = latest.clone();
+                    available.video.renditions.retain(|name, _| !ended_tracks.contains(name));
+                    let next = Selection::from_catalog(available, Some(&selection))?;
                     let changes = media_changes(&selection, &next, video_task.is_some());
                     if !changes.video && !changes.audio {
                         selection = next;
@@ -744,9 +822,10 @@ async fn run_inner(
                         });
                     }
                     if changes.video {
-                        session.format("", None);
                         stats.clear_decoder();
-                        if let Some(mut task) = video_task.take() {
+                        // A withdrawn rendition can still deliver the terminal result of its
+                        // existing subscription. Keep it until then, or until a replacement opens.
+                        if next.video.is_some() && let Some(mut task) = video_task.take() {
                             tracing::info!(
                                 broadcast = path,
                                 view_generation = generation,
@@ -757,9 +836,10 @@ async fn run_inner(
                                 fallback_reanchors,
                                 "remote video generation stopped by playback owner"
                             );
-                            task.stop().await;
+                            if let Err(error) = task.stop().await {
+                                tracing::warn!(view_generation = generation, decoder_generation = sequence.decoder_generation, %error, "replaced video reader ended with an error");
+                            }
                         }
-                        sequence.replace_decoder();
                         video_scheduler.reset();
                         queue_drops = 0;
                         due_skips = 0;
@@ -768,9 +848,10 @@ async fn run_inner(
                         video_discontinuity_reported = false;
                         decoder_name = None;
                         if let Some(video) = &next.video {
+                            sequence.replace_decoder();
                             let decoder = tokio::select! {
                                 biased;
-                                _ = wait_for_cancel(&mut cancel) => break Ok(()),
+                                _ = wait_for_cancel(&mut cancel) => break Ok(PlaybackExit::Interrupted),
                                 error = presentation_errors.wait_for(Option::is_some) => {
                                     let error = error.expect("playback owns the presentation sender").clone().expect("nonempty presentation error");
                                     break Err(anyhow::anyhow!("video presentation failed: {error}"));
@@ -793,6 +874,8 @@ async fn run_inner(
                                 &video_tx,
                             ));
                         } else {
+                            frames.send_replace(None);
+                            wake();
                             tracing::debug!(
                                 view_generation = generation,
                                 decoder_generation = sequence.decoder_generation,
@@ -811,7 +894,7 @@ async fn run_inner(
                                 generation,
                                 snapshot,
                             }).await? {
-                            break Ok(());
+                            break Ok(PlaybackExit::Interrupted);
                         }
                 }
                 update = video_rx.recv(), if video_task.is_some() => {
@@ -822,6 +905,7 @@ async fn run_inner(
                         continue;
                     }
                     match video_event_disposition(update.event) {
+                        VideoEventDisposition::Frame(_) if selection.video.is_none() => continue,
                         VideoEventDisposition::Frame(decoded) => {
                             let pts = sync::timestamp(decoded.timestamp);
                             if let Some(previous) = last_video_pts
@@ -879,9 +963,14 @@ async fn run_inner(
                             }
                         }
                         VideoEventDisposition::WaitForCatalog => {
+                            // An already-announced alternative requires no further catalog update.
+                            if let Some(video) = &selection.video {
+                                ended_tracks.insert(video.name.clone());
+                            }
+                            reselect = true;
                             stats.clear_decoder();
                             if let Some(mut task) = video_task.take() {
-                                task.stop().await;
+                                task.stop().await?;
                             }
                             video_scheduler.reset();
                             decoder_name = None;
@@ -906,8 +995,16 @@ async fn run_inner(
     }
     .await;
 
+    // A cancellation or catalog EOF can win the select after this watch's UI
+    // has already reported a presentation failure. Capture it before teardown.
+    let result = result.and_then(|exit| {
+        if let Some(error) = presentation_errors.borrow().as_ref() {
+            anyhow::bail!("video presentation failed: {error}");
+        }
+        Ok(exit)
+    });
     stats.clear_decoder();
-    if let Some(mut task) = video_task {
+    let reader = if let Some(mut task) = video_task {
         tracing::info!(
             broadcast = path,
             view_generation = generation,
@@ -918,10 +1015,12 @@ async fn run_inner(
             fallback_reanchors,
             "remote video generation stopped by playback owner"
         );
-        task.stop().await;
-    }
+        task.stop().await
+    } else {
+        Ok(())
+    };
     audio_task.stop(audio::OwnerTeardownReason::Stop).await;
-    result
+    result.and_then(|exit| reader.map(|()| exit))
 }
 
 impl Frame {
@@ -1054,14 +1153,14 @@ mod tests {
                     result: Ok(()),
                 })
                 .unwrap();
-            let (cancel, mut cancelled) = watch::channel(false);
+            let (cancel, mut cancelled) = watch::channel(None);
             let mut send = std::pin::pin!(send_event(&mut cancelled, &events, event));
             assert!(
                 std::future::poll_fn(|cx| Poll::Ready(send.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
-            cancel.send_replace(true);
+            cancel.send_replace(Some(WatchStop::User));
             assert!(!send.await.unwrap());
             assert!(matches!(
                 receiver.try_recv(),
@@ -1070,7 +1169,7 @@ mod tests {
             assert!(receiver.try_recv().is_err());
         }
         let (events, mut receiver) = mpsc::channel(1);
-        let (_cancel, mut cancelled) = watch::channel(false);
+        let (_cancel, mut cancelled) = watch::channel(None);
         assert!(
             send_event(
                 &mut cancelled,
@@ -1126,7 +1225,7 @@ mod tests {
                 result: Ok(()),
             })
             .unwrap();
-        let (cancel, cancelled) = watch::channel(false);
+        let (cancel, cancelled) = watch::channel(None);
         let (frames, _) = watch::channel(None);
         let (_, volume) = watch::channel(DEFAULT_PLAYER_VOLUME_PERCENT);
         let mut playback = std::pin::pin!(run(
@@ -1146,12 +1245,51 @@ mod tests {
             first.is_pending(),
             "full event queue should hold the end notification"
         );
-        cancel.send_replace(true);
+        cancel.send_replace(Some(WatchStop::User));
         let after = std::future::poll_fn(|cx| Poll::Ready(playback.as_mut().poll(cx))).await;
         assert!(
             after.is_ready(),
             "Nearby Off must interrupt a queued end notification"
         );
+    }
+
+    #[tokio::test]
+    async fn reader_returns_observed_track_failure_even_with_a_full_frame_queue()
+    -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let broadcast = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
+            let track = broadcast.create_track("screen", None)?;
+            let demand = track.demand();
+            let session = crate::watch_session::WatchSession::new(32, &Default::default());
+            let mut video = hang::catalog::Video::default();
+            video.renditions.insert("screen".into(), h264());
+            let selected = VideoSelection::from_catalog(video, None)?.unwrap();
+            let decoder = selected
+                .decoder(&session.media, &broadcast.consume(), Duration::ZERO)
+                .await?;
+            let (updates, mut inbox) = mpsc::channel(1);
+            updates
+                .try_send(VideoUpdate {
+                    generation: 0,
+                    event: VideoEvent::Ended,
+                })
+                .unwrap();
+            let mut reader = VideoTask::spawn(1, decoder, session.stats.decoder(1), &updates);
+            demand.used().await?;
+            track.abort(moq_tokio::moq_net::Error::Dropped)?;
+            let failure = reader
+                .failure
+                .wait_for(Option::is_some)
+                .await?
+                .clone()
+                .unwrap();
+            // The playback loop may now be handling EOF or withdrawal before this event.
+            assert_eq!(reader.stop().await.unwrap_err().to_string(), failure);
+            assert_eq!(inbox.try_recv().unwrap().generation, 0);
+            assert!(inbox.try_recv().is_err());
+            Ok(())
+        })
+        .await?
     }
 
     fn h264() -> hang::catalog::VideoConfig {

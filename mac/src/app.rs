@@ -197,9 +197,10 @@ impl MoqCastApp {
     }
 
     fn update_playback_texture(&mut self, snapshot: &AppSnapshot) {
-        let generation =
-            Self::player_active(snapshot).then_some(snapshot.media.generation().value());
         let frame = self.runtime.playback_frame();
+        // This slot retains its last frame until the playback owner explicitly clears it.
+        let generation = (Self::player_active(snapshot) && frame.is_some())
+            .then_some(snapshot.media.generation().value());
         let Some(video) = self.video.as_mut() else {
             return;
         };
@@ -210,16 +211,15 @@ impl MoqCastApp {
                     .accepted(id.view_generation, id.decoder_generation, id.sequence)
             }
             Ok(None) => {}
-            Err(error) => self.fail_video(
+            Err(error) => Self::fail_video(
                 frame.as_deref().expect("presentation needs a frame"),
                 &error,
             ),
         }
     }
 
-    fn fail_video(&mut self, frame: &crate::playback::Frame, error: &anyhow::Error) {
+    fn fail_video(frame: &crate::playback::Frame, error: &anyhow::Error) {
         tracing::error!(%error, view_generation = frame.identity.view_generation, "remote video presentation failed");
-        self.command_error = true;
         // Feedback belongs to this frame's run, not the bounded UI command queue.
         if let Some(failure) = &frame.presentation_error {
             failure.send_replace(Some(error.to_string()));
@@ -481,9 +481,10 @@ fn watch_projection(owner: Option<MediaOwner>, phase: MediaPhase) -> WatchProjec
             WatchProjection::Player
         }
         MediaPhase::Failed => WatchProjection::Failed,
-        MediaPhase::Idle | MediaPhase::PreparingShare | MediaPhase::Sharing => {
-            WatchProjection::Empty
-        }
+        MediaPhase::WatchEnded(_)
+        | MediaPhase::Idle
+        | MediaPhase::PreparingShare
+        | MediaPhase::Sharing => WatchProjection::Empty,
     }
 }
 

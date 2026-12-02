@@ -209,6 +209,11 @@ impl Task {
         });
         Self { task, clock }
     }
+
+    pub(super) async fn stop(&mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl Drop for Task {

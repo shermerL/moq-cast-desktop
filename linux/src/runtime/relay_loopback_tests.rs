@@ -142,7 +142,7 @@ async fn native_relay_publish_watch_restart() {
         };
         let state = viewer.until(|s| s.relay.entries.contains_key(path)).await;
         if let Some(old_watch) = previous_watch.take() {
-            assert!(matches!(state.media, MediaState::FailedView { .. }));
+            assert!(matches!(state.media, MediaState::EndedView { .. }));
             assert_eq!(state.route, old_watch);
             let request = state.relay.watch_request;
             viewer
@@ -227,9 +227,15 @@ async fn native_relay_publish_watch_restart() {
         viewer
             .until(|s| {
                 !s.relay.entries.contains_key(path)
-                    && matches!(s.media, MediaState::FailedView { .. })
+                    && matches!(s.media, MediaState::EndedView { .. })
             })
             .await;
+        eprintln!(
+            "stop {color}: {:?}, generation={current}, watch_error={:?}",
+            viewer.snapshot.borrow().media,
+            viewer.snapshot.borrow().watch_error
+        );
+        assert!(viewer.snapshot.borrow().watch_error.is_none());
         assert!(viewer.frames.borrow().is_none());
         assert_eq!(viewer.snapshot.borrow().view_generation, current);
         previous = Some(route);
@@ -289,7 +295,16 @@ async fn watch_owner_recovery() {
     let connection = owner.state.relay.lifecycle.generation();
     let mut source = relay::Owner::start(config.clone()).unwrap();
     assert!(matches!(source.recv().await, relay::Event::Connected));
-    let first = source.publish_origin().create_broadcast("fixture").unwrap();
+    let mut first = source.publish_origin().create_broadcast("fixture").unwrap();
+    // A valid catalog stays open while the announcement is withdrawn.
+    let catalog = moq_mux::catalog::Producer::<()>::new(&mut first, Default::default()).unwrap();
+    let rendition = hang::catalog::VideoConfig::new(hang::catalog::H264 {
+        inline: true,
+        profile: 0x42,
+        constraints: 0xc0,
+        level: 0x1f,
+    });
+    let video = moq_video::encode::Producer::new(first.clone(), catalog, rendition).unwrap();
     first.announce(Default::default()).unwrap();
     while !owner.state.relay.entries.contains_key("fixture") {
         let update = owner.relay.next(&mut owner.state.relay).await;
@@ -306,8 +321,9 @@ async fn watch_owner_recovery() {
         let update = owner.relay.next(&mut owner.state.relay).await;
         owner.relay_event(update).await;
     }
-    // The actual decoder is waiting for the first catalog. Retracting only the
-    // announcement keeps the source alive, so the runtime must cancel the reader.
+    // Wait for an established subscription. An unserved initial request can
+    // legitimately fail when the announcement disappears.
+    video.demand().used().await.unwrap();
     let volume = owner.view.volume.as_ref().unwrap().clone();
     frames.send_replace(Some(Arc::new(PlaybackFrame {
         identity: crate::runtime::PlaybackFrameIdentity {
@@ -327,7 +343,12 @@ async fn watch_owner_recovery() {
     assert!(frames.borrow().is_none());
     assert!(owner.view.task.is_none() && volume.is_closed());
     assert_eq!(owner.state.view_generation, original);
-    assert!(matches!(&owner.state.media, MediaState::FailedView { path } if path == "fixture"));
+    assert!(
+        matches!(&owner.state.media, MediaState::EndedView { path, reason: crate::app::RemoteViewEnd::Withdrawn } if path == "fixture"),
+        "{:?} {:?}",
+        owner.state.media,
+        owner.state.watch_error
+    );
     assert!(!owner.state.access().media_idle);
     let old = owner.state.route.clone();
     first.close();
@@ -378,7 +399,7 @@ async fn watch_owner_recovery() {
     owner.state.prepare_view("fixture");
     owner.state.view_generation = owner.view.advance();
     owner.state.route = MediaRoute::Nearby;
-    let (nearby, still_live) = watch::channel(false);
+    let (nearby, still_live) = watch::channel(None);
     owner.view.cancel = Some(nearby);
     owner.relay_command(Command::Stop(old)).await;
     owner.relay_command(Command::Disconnect(connection)).await;
@@ -391,9 +412,9 @@ async fn watch_owner_recovery() {
             path: "fixture".into()
         }
     );
-    assert!(!*still_live.borrow());
+    assert!(still_live.borrow().is_none());
     owner.stop_view().await;
-    assert!(*still_live.borrow());
+    assert_eq!(*still_live.borrow(), Some(WatchStop::User));
     replacement.close();
     let _ = source.close().await;
     server.abort();

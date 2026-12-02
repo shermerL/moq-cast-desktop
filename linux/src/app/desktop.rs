@@ -32,6 +32,7 @@ impl MoqCastApp {
                         match &snapshot.media {
                             MediaState::PreparingView { path }
                             | MediaState::Viewing { path }
+                            | MediaState::EndedView { path, .. }
                             | MediaState::FailedView { path }
                             | MediaState::StoppingView { path } => {
                                 pages::watch::device_name(snapshot, path, self.locale)
@@ -412,6 +413,7 @@ impl MoqCastApp {
             snapshot.media,
             MediaState::PreparingView { .. }
                 | MediaState::Viewing { .. }
+                | MediaState::EndedView { .. }
                 | MediaState::FailedView { .. }
                 | MediaState::StoppingView { .. }
         );
@@ -422,7 +424,7 @@ impl MoqCastApp {
             MediaState::Viewing { .. } => (StatusTone::Active, self.locale.viewing_screen()),
             MediaState::PreparingView { .. } => (StatusTone::Busy, self.locale.preparing_view()),
             MediaState::StoppingView { .. } => (StatusTone::Busy, self.locale.stopping_view()),
-            MediaState::FailedView { .. } => (
+            MediaState::EndedView { .. } | MediaState::FailedView { .. } => (
                 StatusTone::Neutral,
                 self.text("观看已结束", "Playback ended"),
             ),
