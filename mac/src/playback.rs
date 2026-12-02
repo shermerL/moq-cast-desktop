@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::watch_session::WatchStop;
 use moq_mux::catalog::Stream;
+use moqcast_diagnostics::media::WatchSource;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
@@ -108,6 +109,12 @@ pub(crate) struct Owner {
     generation: u64,
 }
 
+pub(crate) struct WatchBroadcast {
+    pub source: WatchSource,
+    pub path: String,
+    pub consumer: moq_tokio::moq_net::broadcast::Consumer,
+}
+
 struct PlaybackRun {
     path: String,
     broadcast: moq_tokio::moq_net::broadcast::Consumer,
@@ -143,8 +150,7 @@ impl Owner {
     pub(crate) fn start(
         &mut self,
         generation: u64,
-        path: String,
-        broadcast: moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: WatchBroadcast,
         events: mpsc::Sender<Event>,
         frames: watch::Sender<Option<Arc<Frame>>>,
         wake: Arc<dyn Fn() + Send + Sync>,
@@ -157,15 +163,15 @@ impl Owner {
         self.volume = Some(volume);
         self.task = Some(tokio::spawn(run(
             PlaybackRun {
-                path,
-                broadcast,
+                path: broadcast.path,
+                broadcast: broadcast.consumer,
                 cancel: cancelled,
                 events,
                 frames,
                 wake,
                 volume: volume_rx,
             },
-            crate::watch_session::WatchSession::new(generation, &self.stats),
+            crate::watch_session::WatchSession::new(generation, broadcast.source, &self.stats),
         )));
     }
 
@@ -1238,7 +1244,7 @@ mod tests {
                 wake: Arc::new(|| {}),
                 volume,
             },
-            crate::watch_session::WatchSession::new(1, &Default::default())
+            crate::watch_session::WatchSession::new(1, WatchSource::Nearby, &Default::default())
         ));
         let first = std::future::poll_fn(|cx| Poll::Ready(playback.as_mut().poll(cx))).await;
         assert!(
@@ -1260,7 +1266,11 @@ mod tests {
             let broadcast = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
             let track = broadcast.create_track("screen", None)?;
             let demand = track.demand();
-            let session = crate::watch_session::WatchSession::new(32, &Default::default());
+            let session = crate::watch_session::WatchSession::new(
+                32,
+                WatchSource::Nearby,
+                &Default::default(),
+            );
             let mut video = hang::catalog::Video::default();
             video.renditions.insert("screen".into(), h264());
             let selected = VideoSelection::from_catalog(video, None)?.unwrap();
@@ -1311,7 +1321,7 @@ mod tests {
         video.renditions.insert("screen".into(), h264());
         let mut selection = VideoSelection::from_catalog(video, None).unwrap().unwrap();
         set_next_software(true);
-        let strict = Session::watch(701);
+        let strict = Session::watch(701, WatchSource::Nearby);
         set_next_software(false);
         let opened = selection
             .decoder(&strict, &broadcast, Duration::ZERO)
@@ -1329,7 +1339,7 @@ mod tests {
                 .is_err()
         );
         strict.finish(true);
-        let automatic = Session::watch(702);
+        let automatic = Session::watch(702, WatchSource::Nearby);
         assert!(!automatic.software());
         *selection.config = h264();
         let reopened = selection

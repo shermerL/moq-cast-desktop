@@ -268,8 +268,11 @@ async fn verify_video(
     let (frames, mut frame_rx) = tokio::sync::watch::channel(None);
     playback.start(
         generation,
-        name,
-        received,
+        crate::playback::WatchBroadcast {
+            source: moqcast_diagnostics::media::WatchSource::Relay,
+            path: name,
+            consumer: received,
+        },
         events,
         frames,
         std::sync::Arc::new(|| {}),

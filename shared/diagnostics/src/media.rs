@@ -16,22 +16,41 @@ pub fn next_software() -> bool {
     NEXT_SOFTWARE.load(Ordering::Relaxed)
 }
 
-/// Coarse source classification, safe to include in a local summary.
+/// Capture source selected for publication.
 #[derive(Clone, Copy, Debug)]
 pub enum Source {
     /// A display selected for publication.
     Display,
     /// A window selected for publication.
     Window,
-    /// A remote screen selected for watching.
-    Nearby,
 }
-impl Source {
+
+/// Entry point used to watch a remote broadcast.
+#[derive(Clone, Copy, Debug)]
+pub enum WatchSource {
+    /// Selected from Nearby.
+    Nearby,
+    /// Selected from the Relay directory.
+    Relay,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SessionSource {
+    Publish(Source),
+    Watch(WatchSource),
+}
+
+impl SessionSource {
+    fn is_watch(self) -> bool {
+        matches!(self, Self::Watch(_))
+    }
+
     fn label(self) -> &'static str {
         match self {
-            Self::Display => "display",
-            Self::Window => "window",
-            Self::Nearby => "nearby",
+            Self::Publish(Source::Display) => "display",
+            Self::Publish(Source::Window) => "window",
+            Self::Watch(WatchSource::Nearby) => "nearby",
+            Self::Watch(WatchSource::Relay) => "relay",
         }
     }
 }
@@ -45,7 +64,7 @@ fn now() -> i64 {
 pub struct Record {
     id: u64,
     generation: u64,
-    source: Source,
+    source: SessionSource,
     /// Requested backend selection at session start.
     pub policy: &'static str,
     /// Known codec family; never a raw catalog field.
@@ -72,7 +91,7 @@ impl Record {
             "nvenc" | "nvdec" | "vaapi" => Some("hardware"),
             // The publishing SDK enumerates hardware MFTs. Accepting a D3D manager
             // on the decode side supplies no per-session acceleration verdict.
-            "mediafoundation" if !matches!(self.source, Source::Nearby) => Some("hardware"),
+            "mediafoundation" if !self.source.is_watch() => Some("hardware"),
             _ => None,
         }
     }
@@ -85,7 +104,7 @@ impl Record {
         !self.observed_backend && self.status == "running"
     }
     fn json(&self) -> Value {
-        json!({"session_id":self.id,"role": if matches!(self.source,Source::Nearby) {"watch"} else {"publish"},
+        json!({"session_id":self.id,"role": if self.source.is_watch() {"watch"} else {"publish"},
         "source":self.source(),"started_ms_utc":self.started,"observed_ms_utc":self.observed,
         "status":self.status,"requested":self.policy,"codec":self.codec,"backend":self.backend,
         "execution":self.execution(),"dimensions":self.dimensions,"backend_opens":self.opens,
@@ -103,7 +122,7 @@ struct History {
     ended: Option<Record>,
 }
 impl History {
-    fn start(&mut self, generation: u64, source: Source, policy: &'static str) -> u64 {
+    fn start(&mut self, generation: u64, source: SessionSource, policy: &'static str) -> u64 {
         if let Some(old) = self.current.as_ref() {
             self.end(old.id, "replaced");
         }
@@ -114,7 +133,7 @@ impl History {
             generation,
             source,
             policy,
-            codec: if matches!(source, Source::Nearby) {
+            codec: if source.is_watch() {
                 None
             } else {
                 Some("H.264")
@@ -170,11 +189,11 @@ pub struct Session {
 }
 impl Session {
     /// Freeze the process preference when the watch is accepted.
-    pub fn watch(generation: u64) -> Self {
+    pub fn watch(generation: u64, source: WatchSource) -> Self {
         let software = next_software();
         let id = HISTORY.lock().unwrap().start(
             generation,
-            Source::Nearby,
+            SessionSource::Watch(source),
             if software { "software" } else { "auto" },
         );
         Self {
@@ -187,7 +206,7 @@ impl Session {
     pub fn publish(generation: u64, source: Source, hardware_only: bool) -> Self {
         let id = HISTORY.lock().unwrap().start(
             generation,
-            source,
+            SessionSource::Publish(source),
             if hardware_only { "hardware" } else { "auto" },
         );
         Self {
@@ -289,14 +308,14 @@ pub fn watch_record(generation: u64) -> Option<Record> {
         .unwrap()
         .current
         .as_ref()
-        .filter(|r| matches!(r.source, Source::Nearby) && r.generation == generation)
+        .filter(|r| r.source.is_watch() && r.generation == generation)
         .cloned()
 }
 /// Whether the displayed terminal watch failed because no strict software decoder opened.
 pub fn software_decoder_failed(generation: u64) -> bool {
     HISTORY.lock().unwrap().ended.as_ref().is_some_and(|r| {
         r.generation == generation
-            && matches!(r.source, Source::Nearby)
+            && r.source.is_watch()
             && r.status == "failed"
             && r.no_software_decoder
     })
@@ -309,7 +328,7 @@ pub fn publication() -> Option<Record> {
         .unwrap()
         .current
         .as_ref()
-        .filter(|r| !matches!(r.source, Source::Nearby))
+        .filter(|r| !r.source.is_watch())
         .cloned()
 }
 pub(crate) fn snapshot() -> Value {
@@ -362,7 +381,7 @@ pub(crate) fn decoder_fallback(id: u64) {
         .unwrap()
         .current
         .as_mut()
-        .filter(|r| r.id == id && matches!(r.source, Source::Nearby))
+        .filter(|r| r.id == id && r.source.is_watch())
     {
         r.hardware_refused = true;
     }
@@ -385,12 +404,12 @@ mod tests {
         let config =
             Config::new(Paths::for_test(temp.path()), BuildInfo::new("test")).with_stderr(false);
         let (handle, _worker, _layer) = crate::build(config);
-        let first = Session::watch(30);
+        let first = Session::watch(30, WatchSource::Nearby);
         first.decoder("openh264");
         let confirmed = handle.prepare_export(temp.path().join("confirmed.zip"));
 
         first.stopped();
-        let second = Session::watch(31);
+        let second = Session::watch(31, WatchSource::Relay);
         second.decoder("nvdec");
         let written = std::thread::spawn(confirmed).join().unwrap().unwrap();
         let mut archive =
@@ -398,9 +417,25 @@ mod tests {
         let summary: Value =
             serde_json::from_reader(archive.by_name("media-session.json").unwrap()).unwrap();
         assert_eq!(summary["current"]["session_id"], first.id);
+        assert_eq!(summary["current"]["role"], "watch");
+        assert_eq!(summary["current"]["source"], "nearby");
         assert_eq!(summary["current"]["status"], "running");
         assert_eq!(summary["current"]["backend"], "openh264");
         assert_eq!(watch_record(31).unwrap().backend, Some("nvdec"));
+        second.finish(false);
+        let written = handle
+            .export(ExportRequest::new(temp.path().join("relay-ended.zip")))
+            .unwrap();
+        let mut archive =
+            zip::ZipArchive::new(std::fs::File::open(written.path()).unwrap()).unwrap();
+        let summary: Value =
+            serde_json::from_reader(archive.by_name("media-session.json").unwrap()).unwrap();
+        assert!(summary["current"].is_null());
+        assert_eq!(summary["last_ended"]["session_id"], second.id);
+        assert_eq!(summary["last_ended"]["role"], "watch");
+        assert_eq!(summary["last_ended"]["source"], "relay");
+        assert_eq!(summary["last_ended"]["status"], "ended");
+        assert_eq!(summary["last_ended"]["backend"], "nvdec");
     }
 
     #[test]
@@ -445,7 +480,7 @@ mod tests {
         let running = ExportRequest::new(temp.path().join("running.zip"));
         old.stopped();
         set_next_software(false);
-        let first = Session::watch(11);
+        let first = Session::watch(11, WatchSource::Nearby);
         set_next_software(true);
         tracing::dispatcher::with_default(&subscriber, || {
             first.decoder_span().in_scope(|| {
@@ -456,7 +491,7 @@ mod tests {
         first.decoder("openh264");
         assert!(!first.software());
         first.finish(false);
-        let second = Session::watch(12);
+        let second = Session::watch(12, WatchSource::Relay);
         assert!(second.software());
         assert!(watch_record(11).is_none());
         first.decoder("mediafoundation");
@@ -487,6 +522,7 @@ mod tests {
             .unwrap();
         let a = read("running.zip");
         assert_eq!(a["current"]["role"], "publish");
+        assert_eq!(a["current"]["source"], "window");
         assert_eq!(a["current"]["status"], "running");
         assert_eq!(a["current"]["backend"], "openh264");
         let pair = read("pair.zip");
@@ -494,6 +530,13 @@ mod tests {
             pair["current"]["session_id"],
             pair["last_ended"]["session_id"]
         );
+        assert_eq!(pair["current"]["role"], "watch");
+        assert_eq!(pair["current"]["source"], "relay");
+        assert_eq!(pair["current"]["status"], "running");
+        assert_eq!(pair["last_ended"]["role"], "watch");
+        assert_eq!(pair["last_ended"]["source"], "nearby");
+        assert_eq!(pair["last_ended"]["status"], "ended");
+        assert!(publication().is_none());
         assert_eq!(pair["current"]["requested"], "software");
         assert_eq!(pair["last_ended"]["requested"], "auto");
         assert_eq!(
@@ -515,7 +558,7 @@ mod tests {
         drop(second);
         assert_eq!(snapshot()["last_ended"]["status"], "cancelled");
         set_next_software(true);
-        let failed = Session::watch(13);
+        let failed = Session::watch(13, WatchSource::Relay);
         set_next_software(false);
         failed.no_decoder();
         failed.finish(true);

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::watch_session::{WatchSession, WatchStop};
 use moq_tokio::moq_net;
+use moqcast_diagnostics::media::WatchSource;
 use moqcast_playback_stats::PlaybackStats;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
 use tokio::sync::{mpsc, watch};
@@ -764,7 +765,7 @@ impl Supervisor {
                 {
                     match result {
                         Ok(broadcast) => {
-                            self.launch_view(s.path.clone(), Some(broadcast));
+                            self.launch_view(WatchSource::Relay, s.path.clone(), Some(broadcast));
                         }
                         Err(error) => {
                             self.state.fail_view(error).expect("requested relay view");
@@ -1279,16 +1280,17 @@ impl Supervisor {
         }
         self.state.view_generation = self.view.advance();
         let broadcast = self.remote_screens.get(&path).cloned();
-        self.launch_view(path, broadcast)
+        self.launch_view(WatchSource::Nearby, path, broadcast)
     }
 
     fn launch_view(
         &mut self,
+        source: WatchSource,
         path: String,
         broadcast: Option<moq_net::broadcast::Consumer>,
     ) -> LoopAction {
         let generation = self.state.view_generation;
-        let session = WatchSession::new(generation, &self.stats);
+        let session = WatchSession::new(generation, source, &self.stats);
         let Some(broadcast) = broadcast else {
             session.media.finish(true);
             self.state

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use moqcast_diagnostics::media::WatchSource;
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -1113,8 +1114,11 @@ async fn run(
                     match result {
                         Ok(broadcast) => playback.start(
                             snapshot.media.generation().value(),
-                            selection.path.clone(),
-                            broadcast,
+                            playback::WatchBroadcast {
+                                source: WatchSource::Relay,
+                                path: selection.path.clone(),
+                                consumer: broadcast,
+                            },
                             playback_events_tx.clone(),
                             frames.clone(),
                             wake.clone(),
@@ -1476,8 +1480,11 @@ fn start_watch(snapshot: &mut AppSnapshot, start: StartWatch<'_>) {
     start.frames.send_replace(None);
     start.playback.start(
         generation.value(),
-        start.path,
-        broadcast,
+        playback::WatchBroadcast {
+            source: WatchSource::Nearby,
+            path: start.path,
+            consumer: broadcast,
+        },
         start.events.clone(),
         start.frames.clone(),
         start.wake.clone(),

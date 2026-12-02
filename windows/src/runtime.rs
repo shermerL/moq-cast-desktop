@@ -13,6 +13,7 @@ use std::{
 use crate::relay::{self, MediaRoute};
 use crate::watch_session::WatchStop;
 use moq_tokio::{mdns, moq_net};
+use moqcast_diagnostics::media::WatchSource;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -462,6 +463,7 @@ impl ViewOwner {
     fn start(
         &mut self,
         generation: u64,
+        source: WatchSource,
         path: String,
         broadcast: moq_net::broadcast::Consumer,
         events: mpsc::Sender<ViewEvent>,
@@ -473,7 +475,7 @@ impl ViewOwner {
         self.cancel = Some(cancel);
         self.volume = Some(volume);
         self.task = Some(tokio::spawn(crate::playback::run(
-            crate::watch_session::WatchSession::new(generation, &self.stats),
+            crate::watch_session::WatchSession::new(generation, source, &self.stats),
             path,
             broadcast,
             events,
@@ -1579,6 +1581,7 @@ async fn handle_relay_update(
                 match result {
                     Ok(broadcast) => view.start(
                         *generation,
+                        WatchSource::Relay,
                         s.path.clone(),
                         broadcast,
                         view_events.clone(),
@@ -1858,6 +1861,7 @@ fn start_view(
     playback.send_replace(None);
     view.start(
         generation,
+        WatchSource::Nearby,
         path,
         broadcast,
         events.clone(),

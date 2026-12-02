@@ -639,7 +639,7 @@ mod tests {
         let mut producer = Producer::new(broadcast, catalog, rendition).unwrap();
         let mut encoder = Encoder::new(&config).unwrap();
         let stats = PlaybackStats::default();
-        let session = WatchSession::new(3, &stats);
+        let session = WatchSession::new(3, moqcast_diagnostics::media::WatchSource::Nearby, &stats);
         stats.set_sampling(3, true);
         let (cancel, cancelled) = watch::channel(None);
         let (events, mut received) = mpsc::channel(8);
@@ -714,7 +714,11 @@ mod tests {
             .create_track("test", catalog.track_info(hang::catalog::PRIORITY.video))
             .unwrap();
         let producer = Producer::with_track(track, catalog.clone(), rendition.clone()).unwrap();
-        let session = WatchSession::new(1, &Default::default());
+        let session = WatchSession::new(
+            1,
+            moqcast_diagnostics::media::WatchSource::Nearby,
+            &Default::default(),
+        );
         let mut options = moq_video::decode::Options::new();
         options.decoder.kind = moq_video::decode::Kind::Software;
         let decoder =

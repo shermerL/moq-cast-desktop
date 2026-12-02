@@ -60,8 +60,11 @@ impl Watch {
         let generation = self.snapshot.begin_watch("fixture", PATH).unwrap();
         self.player.start(
             generation.value(),
-            PATH.into(),
-            self.directory.broadcast(PATH).unwrap(),
+            playback::WatchBroadcast {
+                source: WatchSource::Nearby,
+                path: PATH.into(),
+                consumer: self.directory.broadcast(PATH).unwrap(),
+            },
             self.events.clone(),
             self.frames.clone(),
             Arc::new(|| {}),
