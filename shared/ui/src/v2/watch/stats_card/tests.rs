@@ -228,8 +228,95 @@ fn card_modes_events_and_narrow_window_coverage() {
     assert!(!player.chrome.stats.open);
     player.click(info - vec2(48.0, 0.0));
     assert!(player.chrome.stats.open);
-    player.click(text_rect(&after, "Stop watching").unwrap().center());
+    player.click(text_rect(&after, "Stop").unwrap().center());
     assert!(player.stopped);
+}
+
+#[test]
+fn player_info_fits_the_stage_above_the_usable_toolbar() {
+    for (width, height, fullscreen) in [
+        (1040.0, 700.0, false),
+        (680.0, 520.0, false),
+        (680.0, 300.0, false),
+        (1040.0, 700.0, true),
+    ] {
+        let mut player = Player::new(vec2(width, height));
+        player.fullscreen = fullscreen;
+        let initial = player.frame(vec![]);
+        let info = icon_center(&player.ctx, &initial, "v2-icon-info-circle");
+        player.click(info);
+        let opened = player.frame(vec![Event::PointerGone]);
+        let title = text_rect(&opened, "Playback information").expect("information opens");
+        let panel = opened
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let egui::Shape::Vec(shadow_and_frame) = &s.shape else {
+                    return None;
+                };
+                shadow_and_frame.iter().find_map(|s| match s {
+                    egui::Shape::Rect(r)
+                        if r.stroke.width > 0.0
+                            && r.rect.contains_rect(title)
+                            && (r.rect.width() - 300.0).abs() < 0.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+            })
+            .expect("painted popup frame");
+        let rects = crate::v2::player_rects(
+            Rect::from_min_max(
+                pos2(0.0, if fullscreen { 0.0 } else { 62.0 }),
+                player.screen.max,
+            ),
+            fullscreen,
+        );
+        assert!(
+            (rects.toolbar.top() - panel.bottom() - 8.0).abs() < 0.51,
+            "{rects:?} {panel:?}"
+        );
+        assert!(panel.top() >= rects.stage.top() + 7.5);
+        assert!(text_rect(&opened, "Role").is_none());
+        let audio = "48 kHz · 2 channels";
+        let fully_visible = |output: &FullOutput, label: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == label && shape.clip_rect.contains_rect(t.visual_bounding_rect()))
+            })
+        };
+        if height < 520.0 {
+            assert!(!fully_visible(&opened, audio));
+            let scrollbar = opened.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                if panel.contains_rect(r.rect) && r.rect.width() <= 12.0
+                    && r.rect.left() > panel.right() - 25.0 && r.rect.height() > 30.0 && r.fill.a() > 0));
+            assert!(scrollbar, "short viewport shows a scrollbar without hover");
+            player.frame(vec![
+                Event::PointerMoved(panel.center()),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    phase: egui::TouchPhase::Move,
+                    delta: vec2(0.0, -600.0),
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+            for _ in 0..45 {
+                player.frame(vec![]);
+            }
+            assert!(fully_visible(&player.frame(vec![]), audio));
+        } else {
+            for label in ["VideoToolbox", "wgpu", "Available", "Opus", audio] {
+                assert!(fully_visible(&opened, label), "{label} at {width}×{height}");
+            }
+        }
+        let stop = if width <= 680.0 {
+            "Stop"
+        } else {
+            "Stop watching"
+        };
+        player.click(text_rect(&opened, stop).unwrap().center());
+        assert!(player.stopped);
+    }
 }
 
 #[test]

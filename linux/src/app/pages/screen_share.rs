@@ -154,7 +154,7 @@ pub(in crate::app) fn show(
                 egui::ScrollArea::vertical().id_salt("sharing-options")
                     .max_height((content.bottom() - ui.cursor().top()).max(0.0))
                     .auto_shrink([false,true]).show(ui, |ui| {
-                crate::app::media_diagnostics::sharing(ui, locale == Locale::Chinese);
+                crate::app::media_diagnostics::sharing(ui, locale == Locale::Chinese, true);
                 v2::settings_row(ui, locale.system_audio(), |ui| {
                     ui.add_enabled_ui(editable, |ui| {
                         v2::switch(ui, audio, locale.system_audio())

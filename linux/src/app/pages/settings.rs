@@ -11,13 +11,10 @@ pub(in crate::app) fn show(
     diagnostics: &mut DiagnosticsUi,
 ) -> Option<Locale> {
     let mut selected = locale;
-    let height = (ui.ctx().content_rect().height() - 160.0)
-        .clamp(120.0, if *developer { 456.0 } else { 344.0 });
     egui::ScrollArea::vertical()
         .id_salt("v2-settings-content")
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-        .max_height(height)
-        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
             let theme_options = [
                 (egui::ThemePreference::Dark, locale.text("深色", "Dark")),
@@ -55,6 +52,10 @@ pub(in crate::app) fn show(
                     tone: ActionTone::Neutral,
                 })
                 .show(ui)
+                .on_hover_text(locale.text(
+                    "导出本地日志和会话摘要",
+                    "Export local logs and a session summary",
+                ))
                 .clicked()
                 {
                     diagnostics.choose_export();

@@ -10,6 +10,14 @@ pub(crate) enum ActionRequest {
     Share,
     Player,
 }
+/// The platform owns the media lifecycle and its localized projection.
+#[derive(Clone, Copy)]
+pub(crate) struct LocalDevice<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) active: bool,
+    pub(crate) status: (StatusTone, &'a str),
+}
+
 #[derive(Default)]
 pub(crate) struct Ui {
     address: String,
@@ -118,8 +126,43 @@ impl Ui {
         chinese: bool,
         relay: &Snapshot,
         route: &MediaRoute,
-        active: bool,
+        local: LocalDevice<'_>,
     ) -> Option<ActionRequest> {
+        let area = ui.available_rect_before_wrap();
+        let width = area
+            .width()
+            .min(if relay.lifecycle.phase() == Phase::Connected {
+                1040.0
+            } else {
+                680.0
+            });
+        let column = egui::Rect::from_min_size(
+            egui::pos2(area.center().x - width / 2.0, area.top()),
+            egui::vec2(width, area.height()),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("relay-body")
+                .auto_shrink([false, true])
+                .show(ui, |ui| self.contents(ui, chinese, relay, route, local))
+                .inner
+        })
+        .inner
+    }
+
+    fn contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        chinese: bool,
+        relay: &Snapshot,
+        route: &MediaRoute,
+        local: LocalDevice<'_>,
+    ) -> Option<ActionRequest> {
+        let LocalDevice {
+            name: device,
+            active,
+            status,
+        } = local;
         let text = |zh, en| if chinese { zh } else { en };
         let mut result = None;
         let generation = relay.lifecycle.generation();
@@ -127,7 +170,9 @@ impl Ui {
         let phase = relay.lifecycle.phase();
         if phase != Phase::Connected {
             palette.card().inner_margin(18).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.heading(text("连接 Relay", "Connect to Relay"));
+                ui.add_space(8.0);
                 let editable =
                     matches!(phase, Phase::Disconnected | Phase::Failed) && self.pending.is_none();
                 self.connection_fields(ui, chinese, editable);
@@ -136,13 +181,21 @@ impl Ui {
                 } else {
                     text("连接", "Connect")
                 };
-                if v2::action(
-                    ui,
-                    label,
-                    egui::vec2(160.0, 40.0),
-                    editable || phase == Phase::Connecting && self.pending.is_none(),
-                )
-                .clicked()
+                ui.add_space(8.0);
+                if ui
+                    .horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            v2::action(
+                                ui,
+                                label,
+                                egui::vec2(144.0, 40.0),
+                                editable || phase == Phase::Connecting && self.pending.is_none(),
+                            )
+                            .clicked()
+                        })
+                        .inner
+                    })
+                    .inner
                 {
                     if phase == Phase::Connecting {
                         result = Some(ActionRequest::Command(Command::Disconnect(generation)));
@@ -171,66 +224,166 @@ impl Ui {
             });
             return result;
         }
-        palette.card().inner_margin(16).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(&relay.server);
-                if let Some(version) = &relay.version {
-                    ui.label(version);
-                }
-                if ui
-                    .add_enabled(
-                        self.pending.is_none(),
-                        egui::Button::new(text("断开 Relay", "Disconnect Relay")),
-                    )
-                    .clicked()
-                {
-                    if active && route.is_relay()
-                        || self.watch_pending.is_some()
-                        || self.publish_pending.is_some()
-                    {
-                        self.confirm_disconnect = Some(generation);
-                    } else {
-                        result = Some(ActionRequest::Command(Command::Disconnect(generation)));
-                    }
-                }
-            });
-        });
         let available = self.pending.is_none()
             && !active
             && self.publish_pending.is_none()
             && self.watch_pending.is_none();
-        if ui
-            .add_enabled(
-                available || (active && matches!(route, MediaRoute::Publishing { .. })),
-                egui::Button::new(text("共享到 Relay…", "Share to Relay…")),
-            )
-            .clicked()
-        {
-            result = Some(ActionRequest::Share);
-        }
-        ui.heading(text("共享目录", "Shared broadcasts"));
-        if relay.entries.is_empty() {
-            ui.label(text("当前未发现共享", "No broadcasts found"));
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("relay-directory")
+        palette
+            .card()
+            .inner_margin(egui::Margin::symmetric(16, 5))
             .show(ui, |ui| {
-                for (path, revision) in &relay.entries {
-                    ui.horizontal(|ui| {
-                        let selected = Selection {
-                            generation,
-                            path: path.clone(),
-                            revision: *revision,
-                        };
-                        let current =
-                            active && matches!(route, MediaRoute::Watching(s, _) if s == &selected);
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if (Action {
+                            label: text("断开", "Disconnect"),
+                            size: egui::vec2(84.0, 40.0),
+                            enabled: self.pending.is_none(),
+                            tone: ActionTone::Neutral,
+                        })
+                        .show(ui)
+                        .clicked()
+                        {
+                            if active && route.is_relay()
+                                || self.watch_pending.is_some()
+                                || self.publish_pending.is_some()
+                            {
+                                self.confirm_disconnect = Some(generation);
+                            } else {
+                                result =
+                                    Some(ActionRequest::Command(Command::Disconnect(generation)));
+                            }
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            StatusTone::Success.indicator(ui);
+                            ui.strong(text("已连接", "Connected"));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&relay.server).color(palette.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&relay.server);
+                        });
+                    })
+                });
+            });
+        ui.add_space(10.0);
+        let publication = match route {
+            MediaRoute::Publishing { connection, path } if active && *connection == generation => {
+                Some(path)
+            }
+            _ => None,
+        };
+        let mut local_card = palette.card().inner_margin(16);
+        if publication.is_some() {
+            local_card = local_card.stroke(egui::Stroke::new(1.0, palette.accent));
+        }
+        local_card.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new(text("本机", "This computer"))
+                    .size(14.0)
+                    .color(palette.muted),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if publication.is_some()
+                        && (Action {
+                            label: text("停止", "Stop"),
+                            size: egui::vec2(72.0, 40.0),
+                            enabled: self.pending.is_none(),
+                            tone: ActionTone::Danger,
+                        })
+                        .show(ui)
+                        .clicked()
+                    {
+                        result = Some(ActionRequest::Command(Command::Stop(route.clone())));
+                    }
+                    let label = if publication.is_some() {
+                        text("管理共享", "Manage sharing")
+                    } else {
+                        text("共享到 Relay…", "Share to Relay…")
+                    };
+                    if v2::action(
+                        ui,
+                        label,
+                        egui::vec2(148.0, 40.0),
+                        available || publication.is_some(),
+                    )
+                    .clicked()
+                    {
+                        result = Some(ActionRequest::Share);
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let (_, rect) = ui.allocate_space(egui::vec2(40.0, 48.0));
+                        v2::monitor(ui, rect, palette.accent);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(device).strong()).truncate(),
+                            )
+                            .on_hover_text(device);
+                            let (tone, label) = status;
+                            ui.horizontal(|ui| {
+                                tone.indicator(ui);
+                                let prefix = publication
+                                    .and_then(|path| path.rsplit_once('/'))
+                                    .map(|(p, _)| p);
+                                let status = if let Some(prefix) = prefix {
+                                    format!("{label} · {prefix}")
+                                } else {
+                                    label.to_owned()
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&status).color(tone.color(palette)),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(status);
+                            });
+                        });
+                    });
+                })
+            });
+        });
+        ui.add_space(10.0);
+        palette.card().inner_margin(16).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong(text("共享目录", "Shared broadcasts"));
+                ui.weak(relay.entries.len().to_string());
+            });
+            if relay.entries.is_empty() {
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    let (_, rect) = ui.allocate_space(egui::vec2(32.0, 32.0));
+                    v2::monitor(ui, rect, palette.muted);
+                    ui.label(
+                        egui::RichText::new(text("当前未发现共享", "No broadcasts found"))
+                            .color(palette.muted),
+                    );
+                });
+                ui.add_space(12.0);
+            }
+            for (path, revision) in &relay.entries {
+                ui.separator();
+                let selected = Selection {
+                    generation,
+                    path: path.clone(),
+                    revision: *revision,
+                };
+                let current =
+                    active && matches!(route, MediaRoute::Watching(s, _) if s == &selected);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if current {
                             text("返回播放器", "Return to player")
                         } else {
                             text("观看", "Watch")
                         };
-                        if ui
-                            .add_enabled(available || current, egui::Button::new(label))
+                        if v2::action(ui, label, egui::vec2(128.0, 40.0), available || current)
                             .clicked()
                         {
                             result = Some(if current {
@@ -239,10 +392,16 @@ impl Ui {
                                 ActionRequest::Command(Command::Watch(selected))
                             });
                         }
-                        ui.add(egui::Label::new(path.as_str()).truncate());
-                    });
-                }
-            });
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let (_, rect) = ui.allocate_space(egui::vec2(34.0, 40.0));
+                            v2::monitor(ui, rect, palette.muted);
+                            ui.add(egui::Label::new(path.as_str()).truncate())
+                                .on_hover_text(path);
+                        });
+                    })
+                });
+            }
+        });
         if self.confirm_disconnect == Some(generation) {
             let modal = egui::Modal::new("relay-disconnect".into())
                 .frame(palette.dialog())
@@ -399,7 +558,17 @@ mod tests {
             },
             |root| {
                 egui::CentralPanel::default().show(root, |ui| {
-                    action = form.page(ui, chinese, state, &MediaRoute::Nearby, false);
+                    action = form.page(
+                        ui,
+                        chinese,
+                        state,
+                        &MediaRoute::Nearby,
+                        LocalDevice {
+                            name: "Test computer",
+                            active: false,
+                            status: (StatusTone::Neutral, "Idle"),
+                        },
+                    );
                 });
             },
         );
@@ -488,16 +657,16 @@ mod tests {
             publish_pending: Some((first, state.publish_request)),
             ..Default::default()
         };
-        assert!(click(&mut form, &ctx, &state, "Disconnect Relay").is_none());
+        assert!(click(&mut form, &ctx, &state, "Disconnect").is_none());
         assert_eq!(form.confirm_disconnect, Some(first));
         assert!(click(&mut form, &ctx, &state, "Cancel").is_none());
         assert_eq!(form.confirm_disconnect, None);
-        assert!(click(&mut form, &ctx, &state, "Disconnect Relay").is_none());
+        assert!(click(&mut form, &ctx, &state, "Disconnect").is_none());
         let second = state.lifecycle.begin(Phase::Connected);
         form.reconcile(&state, &MediaRoute::Nearby, false);
         assert_eq!(form.confirm_disconnect, None);
         form.publish_pending = Some((second, state.publish_request));
-        assert!(click(&mut form, &ctx, &state, "Disconnect Relay").is_none());
+        assert!(click(&mut form, &ctx, &state, "Disconnect").is_none());
         assert!(
             matches!(click(&mut form, &ctx, &state, "Stop and disconnect"),
             Some(ActionRequest::Command(Command::Disconnect(g))) if g == second)

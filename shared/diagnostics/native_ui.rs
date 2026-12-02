@@ -39,9 +39,9 @@ pub(crate) fn settings(ui: &mut egui::Ui, chinese: bool) {
     ui.add(
         egui::Label::new(
             egui::RichText::new(if chinese {
-                "新观看时生效，重启后恢复自动。导出 ZIP 包含日志、环境及媒体会话摘要。"
+                "下次观看时生效，重启后恢复自动。"
             } else {
-                "Applies when a watch starts. Restarts reset to Auto. ZIP includes logs, environment and media sessions."
+                "Applies to the next watch. Restarting restores Auto."
             })
             .size(12.0)
             .color(p.muted),
@@ -50,7 +50,7 @@ pub(crate) fn settings(ui: &mut egui::Ui, chinese: bool) {
     );
 }
 
-pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool) {
+pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool) {
     let Some(record) = media::publication() else {
         return;
     };
@@ -81,10 +81,11 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool) {
         let size = record.dimensions.map(|(w, h)| format!("{w} × {h}"));
         egui::Grid::new("publication-observations")
             .num_columns(2)
-            .spacing([16.0, 6.0])
+            .min_row_height(18.0)
+            .spacing([16.0, 3.0])
             .show(ui, |ui| {
-                for (label, value) in [
-                    (text("角色", "Role"), text("发布", "Publisher")),
+                let role = include_role.then(|| (text("角色", "Role"), text("发布", "Publisher")));
+                for (label, value) in role.into_iter().chain([
                     (text("来源类型", "Source type"), source),
                     (
                         text("编码格式", "Codec"),
@@ -100,7 +101,7 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool) {
                         record.backend.unwrap_or(missing),
                     ),
                     (text("执行方式", "Execution"), execution),
-                ] {
+                ]) {
                     ui.label(egui::RichText::new(label).size(13.0).color(p.muted));
                     ui.label(egui::RichText::new(value).size(13.0).color(p.text));
                     ui.end_row();

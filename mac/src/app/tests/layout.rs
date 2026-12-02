@@ -122,7 +122,7 @@ fn relay_closed_after_media_cleanup_keeps_error_and_return_action_visible() {
 }
 
 #[test]
-fn ended_watch_keeps_the_stop_action_and_renders_a_neutral_title() {
+fn ended_watch_returns_to_its_source_and_still_releases_the_owner() {
     for reason in [
         crate::runtime::WatchEnd::CatalogEnded,
         crate::runtime::WatchEnd::Withdrawn,
@@ -143,7 +143,7 @@ fn ended_watch_keeps_the_stop_action_and_renders_a_neutral_title() {
         if reason == crate::runtime::WatchEnd::Withdrawn {
             assert!(painted(&output, "This broadcast is no longer available.").is_positive());
         }
-        let pos = painted(&output, "Stop and return").center();
+        let pos = painted(&output, "Return to Nearby").center();
         for pressed in [true, false] {
             render(
                 &ctx,
@@ -1063,7 +1063,7 @@ fn relay_empty_and_pending_states_do_not_claim_directory_completion() {
         }
         let out = render(&ctx, &mut app, &s, size, vec![]);
         assert!(painted(&out, "No broadcasts found at the moment").is_positive());
-        assert!(painted(&out, "Disconnect Relay").bottom() < size.y);
+        assert!(painted(&out, "Disconnect").bottom() < size.y);
         assert!(!commands());
     }
 }
@@ -1123,5 +1123,191 @@ fn relay_recovery_click_respects_owner_and_queue_refusal() {
             assert_eq!(received(), owns_watch);
             assert!(!received());
         }
+    }
+}
+
+#[test]
+fn relay_directory_sharing_owns_one_stop_and_one_management_action() {
+    let (mut app, mut commands) = app();
+    let ctx = egui::Context::default();
+    moqcast_ui::v2::install(&ctx);
+    app.page = Page::Relay;
+    app.relay_ui.prefix = "demo-desk".into();
+    let mut s = snapshot(0);
+    let connection = s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    s.media_owner = Some(MediaOwner::Share);
+    s.media_source = crate::runtime::MediaSource::RelayShare(connection);
+    s.media.begin(MediaPhase::Sharing);
+    s.relay.entries.insert("remote-desk/session".into(), 1);
+    let size = egui::vec2(680.0, 520.0);
+    for _ in 0..3 {
+        render(&ctx, &mut app, &s, size, vec![]);
+    }
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(painted(&out, "Disconnect").bottom() < painted(&out, "Manage sharing").top());
+    assert!(painted(&out, "Sharing · demo-desk").is_positive());
+    assert!(painted(&out, "Shared broadcasts").top() < painted(&out, "Watch").top());
+    let count = |label| {
+        out.shapes
+            .iter()
+            .filter(
+                |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == label),
+            )
+            .count()
+    };
+    assert_eq!(count("Stop"), 1);
+    assert_eq!(count("Manage sharing"), 1);
+    assert_eq!(count("Return"), 0);
+    let pos = painted(&out, "Stop").center();
+    for pressed in [true, false] {
+        render(
+            &ctx,
+            &mut app,
+            &s,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert!(commands());
+    assert!(!commands());
+    assert_eq!(app.page, Page::Relay);
+}
+
+#[test]
+fn developer_settings_fit_the_window_and_log_actions_follow_reading_order() {
+    for size in [egui::vec2(1040.0, 700.0), egui::vec2(680.0, 520.0)] {
+        let ctx = egui::Context::default();
+        moqcast_ui::v2::install(&ctx);
+        let (mut app, _commands) = app();
+        app.settings_open = true;
+        let s = snapshot(0);
+        let id = egui::Id::new("v2-settings");
+        let mut heights = Vec::new();
+        for developer in [false, true, false] {
+            app.developer_mode = developer;
+            for _ in 0..4 {
+                render(&ctx, &mut app, &s, size, vec![]);
+            }
+            let out = render(&ctx, &mut app, &s, size, vec![]);
+            let rect = ctx.memory(|m| m.area_rect(id)).unwrap();
+            assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(rect));
+            heights.push(rect.height());
+            assert!(painted(&out, "Appearance").height() > 12.0);
+            assert!(
+                painted(&out, "Export local logs").right() < painted(&out, "Open folder").left()
+            );
+            assert!(painted(&out, "System").right() < painted(&out, "Light").left());
+            assert!(painted(&out, "Light").right() < painted(&out, "Dark").left());
+            if developer {
+                assert!(
+                    painted(&out, "Open logs").height() > 12.0,
+                    "developer log action is clipped at {size:?}, dialog heights {heights:?}"
+                );
+            }
+        }
+        assert!(
+            heights[1] > heights[0] && heights[0] == heights[2],
+            "{size:?}: {heights:?}"
+        );
+    }
+}
+
+#[test]
+fn relay_watch_return_follows_the_exact_directory_selection() {
+    for (page, revision, replace_connection, row_returns) in [
+        (Page::Relay, Some(17), false, true),
+        (Page::Relay, None, false, false),
+        (Page::Relay, Some(18), false, false),
+        (Page::Relay, Some(17), true, false),
+        (Page::Nearby, Some(17), false, false),
+    ] {
+        let (mut app, mut commands) = app();
+        app.page = page;
+        let mut s = snapshot(0);
+        let generation = s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+        let path = "same-name";
+        s.media_owner = Some(MediaOwner::Watch);
+        s.media_source = crate::runtime::MediaSource::Relay(crate::relay::Selection {
+            generation,
+            path: path.into(),
+            revision: 17,
+        });
+        s.media_path = Some(path.into());
+        s.media
+            .begin(if revision == Some(17) && !replace_connection {
+                MediaPhase::Watching
+            } else {
+                MediaPhase::WatchEnded(crate::runtime::WatchEnd::Withdrawn)
+            });
+        if replace_connection {
+            s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+        }
+        if let Some(revision) = revision {
+            s.relay.entries.insert(path.into(), revision);
+        }
+        let ctx = egui::Context::default();
+        moqcast_ui::v2::install(&ctx);
+        let size = egui::vec2(1040.0, 700.0);
+        let click = |app: &mut MoqCastApp, pos| {
+            for pressed in [true, false] {
+                render(
+                    &ctx,
+                    app,
+                    &s,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        };
+        for _ in 0..3 {
+            render(&ctx, &mut app, &s, size, vec![]);
+        }
+        let out = render(&ctx, &mut app, &s, size, vec![]);
+        let count = |label| {
+            out.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == label)).count()
+        };
+        assert_eq!(count("Return to player"), usize::from(row_returns));
+        assert_eq!(count("Return"), usize::from(!row_returns));
+        assert_eq!(count("Stop"), 1);
+        if page == Page::Relay && revision.is_some() && !row_returns {
+            click(&mut app, painted(&out, "Watch").center());
+            assert_eq!(app.page, page);
+            assert!(!commands(), "a replaced entry cannot start a second watch");
+        }
+        click(
+            &mut app,
+            painted(
+                &out,
+                if row_returns {
+                    "Return to player"
+                } else {
+                    "Return"
+                },
+            )
+            .center(),
+        );
+        assert_eq!(app.page, Page::Watch);
+        assert!(!commands(), "navigation uses the existing watch");
+        app.page = page;
+        render(&ctx, &mut app, &s, size, vec![]);
+        click(&mut app, painted(&out, "Stop").center());
+        assert!(commands());
+        assert!(!commands());
     }
 }

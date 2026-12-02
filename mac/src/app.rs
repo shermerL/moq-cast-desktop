@@ -664,10 +664,6 @@ fn device_name(peer: &PeerSnapshot, locale: Locale) -> String {
     }
 }
 
-fn local_device_id_label(locale: Locale) -> &'static str {
-    text(locale, "本机 ID", "This device ID")
-}
-
 fn remote_device_id_label(locale: Locale) -> &'static str {
     text(locale, "设备 ID", "Device ID")
 }

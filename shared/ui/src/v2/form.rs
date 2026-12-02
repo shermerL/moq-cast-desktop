@@ -44,12 +44,22 @@ pub struct TextField<'a> {
 impl TextField<'_> {
     /// Shows a 44-point field, horizontally scrolling text inside its available width.
     pub fn show(self, ui: &mut Ui, value: &mut String) -> Response {
-        let p = Palette::for_ui(ui);
         let label = ui.label(
             RichText::new(self.label)
                 .size(13.0)
                 .variation(b"wght", 500.0),
         );
+        let response = self
+            .input(ui, value, ui.available_width(), 12)
+            .labelled_by(label.id);
+        if let Some(error) = self.error {
+            notice(ui, StatusTone::Error, error);
+        }
+        response
+    }
+
+    fn input(&self, ui: &mut Ui, value: &mut String, width: f32, vertical_padding: i8) -> Response {
+        let p = Palette::for_ui(ui);
         let response = ui
             .scope(|ui| {
                 style(ui);
@@ -66,14 +76,13 @@ impl TextField<'_> {
                         .interactive(self.enabled && ui.is_enabled())
                         .hint_text(RichText::new(self.hint).color(p.muted))
                         .font(font)
-                        .margin(Margin::symmetric(12, 12))
-                        .desired_width(ui.available_width())
+                        .margin(Margin::symmetric(12, vertical_padding))
+                        .desired_width((width - 24.0).max(1.0))
                         .background_color(p.surface)
                         .clip_text(true),
                 )
             })
-            .inner
-            .labelled_by(label.id);
+            .inner;
         if response.has_focus() || self.error.is_some() {
             let color = if self.error.is_some() {
                 p.danger
@@ -87,11 +96,20 @@ impl TextField<'_> {
                 egui::StrokeKind::Inside,
             );
         }
-        if let Some(error) = self.error {
-            notice(ui, StatusTone::Error, error);
-        }
         response
     }
+}
+
+/// A bounded inline search field for the log toolbar.
+pub fn search_field(ui: &mut Ui, id: Id, hint: &str, query: &mut String, width: f32) -> Response {
+    TextField {
+        id,
+        label: hint,
+        hint,
+        enabled: true,
+        error: None,
+    }
+    .input(ui, query, width, 6)
 }
 
 /// Shows a themed select with the native popup, keyboard navigation and selection behavior.
@@ -108,6 +126,67 @@ pub fn select<R>(
         combo.width(164.0).show_ui(ui, contents)
     })
     .inner
+}
+
+fn segment_label(
+    ui: &Ui,
+    label: &str,
+    selected: bool,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    egui::WidgetText::from(
+        RichText::new(label)
+            .size(13.5)
+            .variation(b"wght", if selected { 500.0 } else { 400.0 })
+            .color(color),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::FontSelection::Default,
+    )
+}
+
+fn segment_width(galley: &egui::Galley) -> f32 {
+    (galley.size().x + 22.0).max(58.0)
+}
+
+/// Home navigation between transports, with the same brand and settings as other pages.
+pub fn home_header<T: Copy + Eq>(
+    ui: &mut Ui,
+    current: &mut T,
+    tabs: &[(T, &str)],
+    settings: &str,
+) -> bool {
+    let row = ui.available_rect_before_wrap();
+    let response = super::header(
+        ui,
+        super::Header {
+            title: None,
+            back: "",
+            settings,
+        },
+    );
+    // Include the trough's margins and strokes and the spacing between choices.
+    let width = 8.0
+        + 2.0 * tabs.len().saturating_sub(1) as f32
+        + tabs
+            .iter()
+            .map(|(value, label)| {
+                segment_width(&segment_label(ui, label, value == current, Color32::WHITE))
+            })
+            .sum::<f32>();
+    let rect = egui::Rect::from_center_size(row.center(), egui::vec2(width, 40.0));
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        |ui| {
+            segmented(ui, current, tabs);
+        },
+    );
+    response.settings
 }
 
 /// Choose one value inside a framed segmented trough without opening a popup.
@@ -134,17 +213,8 @@ pub fn segmented<T: Copy + Eq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
                     } else {
                         p.muted
                     };
-                    let rich = RichText::new(label)
-                        .size(13.5)
-                        .variation(b"wght", if selected { 500.0 } else { 400.0 })
-                        .color(text_color);
-                    let galley = egui::WidgetText::from(rich).into_galley(
-                        ui,
-                        Some(egui::TextWrapMode::Extend),
-                        f32::INFINITY,
-                        egui::FontSelection::Default,
-                    );
-                    let width = (galley.size().x + 22.0).max(58.0);
+                    let galley = segment_label(ui, label, selected, text_color);
+                    let width = segment_width(&galley);
                     let sense = if enabled {
                         egui::Sense::click()
                     } else {
