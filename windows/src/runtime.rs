@@ -445,7 +445,7 @@ enum MediaEvent {
 struct PublicationOwner {
     generation: u64,
     stop_request: Option<oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
+    task: Option<tokio::task::JoinHandle<Result<(), PublicationFailure>>>,
 }
 
 #[derive(Default)]
@@ -520,28 +520,40 @@ enum PublicationShutdown {
 }
 
 impl PublicationOwner {
-    fn start(
+    fn start<F>(
         &mut self,
         session: moqcast_diagnostics::media::Session,
-        run: impl Future<Output = Result<(), PublicationFailure>> + Send + 'static,
+        run: impl FnOnce(oneshot::Receiver<()>) -> F,
         events: mpsc::Sender<MediaEvent>,
-    ) {
+    ) where
+        F: Future<Output = Result<(), PublicationFailure>> + Send + 'static,
+    {
         use tracing::Instrument;
 
         let generation = session.generation();
         let (stop, mut requested) = oneshot::channel();
+        let (finish, finish_requested) = oneshot::channel();
+        let run = run(finish_requested).instrument(session.capture_span());
         self.generation = generation;
         self.stop_request = Some(stop);
         self.task = Some(tokio::spawn(async move {
+            tokio::pin!(run);
             let result = tokio::select! {
                 // Preserve a capture result that is already ready when StopSharing arrives.
                 biased;
-                result = run.instrument(session.capture_span()) => result,
+                result = &mut run => result,
                 stop = &mut requested => {
-                    if stop.is_ok() {
-                        session.stopped();
+                    if stop.is_err() {
+                        return Ok(());
                     }
-                    return;
+                    let _ = finish.send(());
+                    let result = run.await;
+                    if result.is_ok() {
+                        session.stopped();
+                    } else {
+                        session.finish(true);
+                    }
+                    return result;
                 }
             };
             session.finish(result.is_err());
@@ -550,6 +562,7 @@ impl PublicationOwner {
                 _ = events.send(MediaEvent::Ended { generation, result }) => {}
                 _ = requested => {}
             }
+            result
         }));
     }
 
@@ -570,7 +583,13 @@ impl PublicationOwner {
             } else if let Some(stop) = stop {
                 let _ = stop.send(());
             }
-            errors.join("publisher", task.await, cancelled);
+            match task.await {
+                Ok(result) => errors.result(
+                    "publisher",
+                    result.map_err(|error| error.message().to_owned()),
+                ),
+                Err(error) => errors.join("publisher", Err(error), cancelled),
+            }
         }
         errors.finish()
     }
@@ -1297,7 +1316,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 relay::Command::Disconnect(generation)
                     if snapshot.relay.lifecycle.generation() == generation =>
                 {
-                    if snapshot.route.is_relay() {
+                    let media_generation = if snapshot.route.is_relay() {
                         stop_active_media(
                             snapshot,
                             publication,
@@ -1305,9 +1324,27 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                             playback,
                             PublicationShutdown::StopSharing,
                         )
-                        .await;
-                    }
+                        .await
+                    } else {
+                        None
+                    };
                     relay.close(&mut snapshot.relay, None).await;
+                    // Closing an owned link advances its generation. A missing owner is a no-op.
+                    if let Some(media_generation) = media_generation
+                        && snapshot.relay.lifecycle.generation() != generation
+                    {
+                        let result = if snapshot.relay.error.is_some() {
+                            "failed"
+                        } else {
+                            "ok"
+                        };
+                        tracing::info!(
+                            media_generation,
+                            relay_generation = generation.value(),
+                            result,
+                            "Relay connection cleanup finished"
+                        );
+                    }
                 }
                 relay::Command::Watch(selection) => {
                     snapshot.relay.watch_request += 1;
@@ -1588,13 +1625,14 @@ async fn fail_active_watch(
     }
 }
 
+/// Return the original media generation when this call reports an explicit Relay publication stop.
 async fn stop_active_media(
     snapshot: &mut RuntimeSnapshot,
     publication: &mut PublicationOwner,
     view: &mut ViewOwner,
     playback: &watch::Sender<Option<Arc<PlaybackFrame>>>,
     reason: PublicationShutdown,
-) {
+) -> Option<u64> {
     let generation = snapshot.view.begin_stop();
     let view_result = view.stop().await;
     playback.send_replace(None);
@@ -1602,7 +1640,30 @@ async fn stop_active_media(
         snapshot.view.stopped(generation);
     }
     let publication_generation = snapshot.media.begin_stop();
+    let relay_publication = if let MediaRoute::Publishing { connection, .. } = &snapshot.route
+        && matches!(reason, PublicationShutdown::StopSharing)
+        && *connection == snapshot.relay.lifecycle.generation()
+        && publication_generation == Some(publication.generation)
+        && publication.task.is_some()
+    {
+        Some((*connection, publication.generation))
+    } else {
+        None
+    };
     let publish_result = publication.stop(reason).await;
+    if let Some((connection, media_generation)) = relay_publication {
+        let result = if publish_result.is_ok() {
+            "ok"
+        } else {
+            "failed"
+        };
+        tracing::info!(
+            media_generation,
+            relay_generation = connection.value(),
+            result,
+            "Relay publication cleanup finished"
+        );
+    }
     if let Some(generation) = publication_generation {
         snapshot.media.stopped(generation);
     }
@@ -1613,6 +1674,7 @@ async fn stop_active_media(
         tracing::error!(stage = "lan_shutdown", %error, "media cleanup failed");
         snapshot.last_error = Some("Media shutdown failed. Check the logs.");
     }
+    relay_publication.map(|(_, media)| media)
 }
 
 async fn refresh_capture_sources(
@@ -1717,7 +1779,15 @@ async fn start_publication(
         );
         publication.start(
             session,
-            ready.run(generation, system_audio, audio_updates.clone(), started),
+            |stop| {
+                ready.run(
+                    generation,
+                    system_audio,
+                    audio_updates.clone(),
+                    started,
+                    stop,
+                )
+            },
             media_events.clone(),
         );
     }
@@ -2010,21 +2080,24 @@ mod tests {
             let released = Arc::new(AtomicBool::new(false));
             let guard = Released(released.clone());
             let (cancel, mut cancelled) = watch::channel(false);
-            let task = tokio::spawn(async move {
+            let run = async move {
                 let _guard = guard;
                 while !*cancelled.borrow_and_update() {
                     if cancelled.changed().await.is_err() {
                         break;
                     }
                 }
-            });
+            };
             if publishing {
                 snapshot.media.begin("local").unwrap();
-                publication.task = Some(task);
+                publication.task = Some(tokio::spawn(async move {
+                    run.await;
+                    Ok(())
+                }));
             } else {
                 snapshot.view.begin("moqcast.screen/remote").unwrap();
                 view.cancel = Some(cancel);
-                view.task = Some(task);
+                view.task = Some(tokio::spawn(run));
             }
             let config = RuntimeConfig {
                 bind: "127.0.0.1:0".parse().unwrap(),
@@ -2847,6 +2920,9 @@ mod tests {
         assert!(stopped.load(Ordering::SeqCst));
     }
 }
+
+#[cfg(test)]
+mod relay_publication_tests;
 
 #[cfg(test)]
 #[path = "runtime/relay_tests.rs"]

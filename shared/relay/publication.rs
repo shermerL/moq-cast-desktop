@@ -1,6 +1,6 @@
 //! Report native video readiness from the publisher's own catalog. This opens
 //! no network connection and says nothing about visibility at a remote relay.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", test))]
 pub(crate) async fn run<F: std::future::Future>(
     video: F,
     catalog: &moq_mux::catalog::Producer,
@@ -28,6 +28,7 @@ pub(crate) async fn run<F: std::future::Future>(
 }
 
 /// A finished or unavailable audio source cannot restart or end the video future.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) async fn with_audio<V: std::future::Future, A: std::future::Future<Output = ()>>(
     video: V,
     enabled: bool,

@@ -48,6 +48,11 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell_PropertiesSystem",
 ] }
 
+# Run the device-free publication shutdown tests on developer hosts too.
+[target.'cfg(not(target_os = "windows"))'.dev-dependencies]
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false }
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false, features = ["capture"] }
+
 [dev-dependencies]
 hang = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }
 moq-mux = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }

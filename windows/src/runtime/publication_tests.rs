@@ -42,7 +42,7 @@ fn publication_end_reasons_survive_immediate_reopen() {
     assert!(cancelled["current"].is_null());
     assert_eq!(cancelled["last_ended"]["session_id"], second["session_id"]);
     assert_eq!(cancelled["last_ended"]["status"], "cancelled");
-    for name in ["failed.zip", "panic.zip"] {
+    for name in ["failed.zip", "drain-failed.zip", "panic.zip"] {
         assert_eq!(summary(name)["last_ended"]["status"], "failed");
     }
     assert_eq!(summary("ended.zip")["last_ended"]["status"], "ended");
@@ -78,7 +78,14 @@ async fn exercise_publication_owner() {
             height: 240
         }
     ));
-    owner.start(session(generation), pending(), events.clone());
+    owner.start(
+        session(generation),
+        |stop| async move {
+            stop.await.unwrap();
+            Ok(())
+        },
+        events.clone(),
+    );
     let (snapshots, _) = watch::channel(snapshot.clone());
     handle_command(
         RuntimeCommand::StopSharing(generation),
@@ -102,7 +109,7 @@ async fn exercise_publication_owner() {
     )
     .await;
     let next = snapshot.media.begin("local").unwrap();
-    owner.start(session(next), pending(), events.clone());
+    owner.start(session(next), |_| pending(), events.clone());
     owner.finished(generation);
     assert!(
         !snapshot
@@ -123,22 +130,33 @@ async fn exercise_publication_owner() {
         .unwrap();
     owner.start(
         session(3),
-        async { Err(PublicationFailure::Unexpected) },
+        |_| async { Err(PublicationFailure::Unexpected) },
         events.clone(),
     );
-    owner.stop(PublicationShutdown::StopSharing).await.unwrap();
+    assert!(owner.stop(PublicationShutdown::StopSharing).await.is_err());
     export("failed.zip");
     receiver.recv().await.unwrap();
 
     owner.start(
+        session(6),
+        |stop| async move {
+            stop.await.unwrap();
+            Err(PublicationFailure::Unexpected)
+        },
+        events.clone(),
+    );
+    assert!(owner.stop(PublicationShutdown::StopSharing).await.is_err());
+    export("drain-failed.zip");
+
+    owner.start(
         session(4),
-        async { panic!("test capture panic") },
+        |_| async { panic!("test capture panic") },
         events.clone(),
     );
     assert!(owner.stop(PublicationShutdown::StopSharing).await.is_err());
     export("panic.zip");
 
-    owner.start(session(5), async { Ok(()) }, events);
+    owner.start(session(5), |_| async { Ok(()) }, events);
     assert!(matches!(
         receiver.recv().await,
         Some(MediaEvent::Ended {
@@ -148,4 +166,29 @@ async fn exercise_publication_owner() {
     ));
     owner.finished(5);
     export("ended.zip");
+}
+
+#[tokio::test]
+async fn normal_stop_waits_for_the_running_publisher_to_finish() {
+    let (events, _) = mpsc::channel(1);
+    let (draining, started_drain) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let mut owner = PublicationOwner::default();
+    owner.start(
+        Session::publish(1, Source::Window, false),
+        |stop| async move {
+            stop.await.unwrap();
+            draining.send(()).unwrap();
+            released.await.unwrap();
+            Ok(())
+        },
+        events,
+    );
+    let mut stopping = std::pin::pin!(owner.stop(PublicationShutdown::StopSharing));
+    tokio::select! {
+        result = &mut stopping => panic!("stop returned before draining: {result:?}"),
+        started = started_drain => started.unwrap(),
+    }
+    release.send(()).unwrap();
+    stopping.await.unwrap();
 }

@@ -7,6 +7,8 @@ use thiserror::Error;
 pub(crate) const OUTPUT_SAMPLE_RATE: u32 = 48_000;
 pub(crate) const OUTPUT_CHANNELS: u32 = 2;
 
+#[cfg(any(target_os = "windows", test))]
+mod capture_event;
 #[cfg(target_os = "windows")]
 mod resample;
 #[cfg(target_os = "windows")]
@@ -361,9 +363,8 @@ pub(crate) async fn publish(
     clock: moq_mux::Clock,
     generation: u64,
     updates: tokio::sync::watch::Sender<Option<StatusUpdate>>,
-) {
-    use std::time::Duration;
-
+    stop: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), moq_audio::Error> {
     let mut options = moq_audio::encode::Options::default();
     options.track = Some("0.opus".to_owned());
     options.settings.codec = moq_audio::encode::Codec::Opus;
@@ -372,23 +373,58 @@ pub(crate) async fn publish(
     options.settings.dtx = true;
 
     let input = moq_audio::encode::Input::new(OUTPUT_SAMPLE_RATE, moq_audio::Layout::Stereo);
-    let mut producer =
-        match moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options) {
-            Ok(producer) => producer,
-            Err(error) => {
-                tracing::warn!(stage = "audio-encode", %error, "could not create Opus audio track");
-                emit(
-                    &updates,
-                    generation,
-                    AudioEvent::Failed(AudioIssue::Encoder),
-                );
-                return;
+    let producer = match moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)
+    {
+        Ok(producer) => producer,
+        Err(error) => {
+            tracing::warn!(stage = "audio-encode", %error, "could not create Opus audio track");
+            emit(
+                &updates,
+                generation,
+                AudioEvent::Failed(AudioIssue::Encoder),
+            );
+            return Ok(());
+        }
+    };
+
+    finish_on_stop(producer, stop, async |producer| {
+        capture_packets(producer, clock, generation, updates).await
+    })
+    .await
+}
+
+// The capture future owns the WASAPI thread and retry waits. Release them before
+// draining PCM already written to the Opus producer.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) async fn finish_on_stop(
+    mut producer: moq_audio::encode::Producer,
+    stop: tokio::sync::oneshot::Receiver<()>,
+    capture: impl AsyncFnOnce(&mut moq_audio::encode::Producer),
+) -> Result<(), moq_audio::Error> {
+    tokio::select! {
+        biased;
+        request = stop => {
+            if request.is_err() {
+                return Ok(());
             }
-        };
+        }
+        () = capture(&mut producer) => return Ok(()),
+    }
+    producer.finish()
+}
+
+#[cfg(target_os = "windows")]
+async fn capture_packets(
+    producer: &mut moq_audio::encode::Producer,
+    clock: moq_mux::Clock,
+    generation: u64,
+    updates: tokio::sync::watch::Sender<Option<StatusUpdate>>,
+) {
+    use std::time::Duration;
 
     let mut restarting = false;
     loop {
-        let mut capture = match wasapi::Capture::start(clock) {
+        let mut capture = match wasapi::Capture::start(clock, generation) {
             Ok(capture) => capture,
             Err(error) => {
                 tracing::warn!(stage = "audio-capture-thread", %error, "could not start WASAPI loopback thread");
@@ -407,7 +443,7 @@ pub(crate) async fn publish(
 
         loop {
             match tokio::time::timeout(Duration::from_millis(750), capture.recv()).await {
-                Ok(Some(wasapi::CaptureEvent::Ready(format))) => {
+                Ok(Some(capture_event::CaptureEvent::Ready(format))) => {
                     normalizer = match Normalizer::new(format) {
                         Ok(normalizer) => Some(normalizer),
                         Err(error) => {
@@ -429,7 +465,7 @@ pub(crate) async fn publish(
                         },
                     );
                 }
-                Ok(Some(wasapi::CaptureEvent::Packet(packet))) => {
+                Ok(Some(capture_event::CaptureEvent::Packet(packet))) => {
                     let Some(normalizer) = normalizer.as_mut() else {
                         continue;
                     };
@@ -463,7 +499,7 @@ pub(crate) async fn publish(
                             return;
                         }
                     };
-                    if let Err(error) = anchor_epoch(&mut producer, timestamp, &mut needs_anchor) {
+                    if let Err(error) = anchor_epoch(producer, timestamp, &mut needs_anchor) {
                         tracing::warn!(stage = "audio-publish", %error, "could not anchor Opus audio timeline");
                         emit(
                             &updates,
@@ -515,22 +551,12 @@ pub(crate) async fn publish(
                         reported_silent = false;
                     }
                 }
-                Ok(Some(wasapi::CaptureEvent::Stopped(failure))) => {
-                    tracing::warn!(
-                        stage = "audio-capture",
-                        reason = ?failure.kind,
-                        detail = %failure.detail,
-                        "WASAPI loopback stopped"
-                    );
-                    if let Some(issue) = failure.kind.recovery_issue() {
+                Ok(Some(capture_event::CaptureEvent::Stopped(kind))) => {
+                    if let Some(issue) = kind.recovery_issue() {
                         emit(&updates, generation, AudioEvent::Recovering(issue));
                         break;
                     }
-                    emit(
-                        &updates,
-                        generation,
-                        AudioEvent::Failed(failure.kind.issue()),
-                    );
+                    emit(&updates, generation, AudioEvent::Failed(kind.issue()));
                     return;
                 }
                 Ok(None) => {
