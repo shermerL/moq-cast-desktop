@@ -1540,12 +1540,17 @@ pub fn confirm_dialog_actions(
     result
 }
 
-/// A compact settings row with a stable label column and trailing controls.
+/// A compact settings row with a label and trailing controls.
 pub fn settings_row<R>(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    const COLUMN_GAP: f32 = 12.0;
+    const MIN_LABEL_WIDTH: f32 = 104.0;
+    const MIN_CONTROL_WIDTH: f32 = 244.0;
     let p = Palette::for_ui(ui);
-    let stacked = ui.available_width() < 360.0;
+    let title = egui::WidgetText::from(RichText::new(label).size(14.0).variation(b"wght", 500.0));
+    let width = ui.available_width();
+    let stacked = width < MIN_LABEL_WIDTH + COLUMN_GAP + MIN_CONTROL_WIDTH;
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), if stacked { 84.0 } else { 56.0 }),
+        egui::vec2(width, if stacked { 84.0 } else { 56.0 }),
         egui::Sense::hover(),
     );
     let control = if stacked {
@@ -1554,21 +1559,33 @@ pub fn settings_row<R>(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui) 
             rect.right_bottom() - egui::vec2(0.0, 12.0),
         )
     } else {
+        let natural_width = title
+            .clone()
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .x
+            .ceil();
+        let label_width =
+            natural_width.clamp(MIN_LABEL_WIDTH, width - MIN_CONTROL_WIDTH - COLUMN_GAP);
         egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 116.0, rect.top() + 8.0),
+            egui::pos2(rect.left() + label_width + COLUMN_GAP, rect.top() + 8.0),
             rect.right_bottom() - egui::vec2(0.0, 8.0),
         )
     };
     let label_rect = if stacked {
         egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 24.0))
     } else {
-        egui::Rect::from_min_max(rect.min, egui::pos2(control.left() - 12.0, rect.bottom()))
+        egui::Rect::from_min_max(
+            rect.min,
+            egui::pos2(control.left() - COLUMN_GAP, rect.bottom()),
+        )
     };
-    label_at(
-        ui,
-        label_rect,
-        egui::Label::new(RichText::new(label).size(14.0).variation(b"wght", 500.0)).truncate(),
-    );
+    label_at(ui, label_rect, egui::Label::new(title).wrap());
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
         Stroke::new(1.0, p.border),
@@ -1683,6 +1700,43 @@ pub fn canvas_message(ui: &mut Ui, message: CanvasMessage<'_>) -> Response {
 #[cfg(test)]
 mod responsive_settings_tests {
     use super::*;
+
+    #[test]
+    fn english_settings_titles_remain_readable_beside_their_controls() {
+        let ctx = Context::default();
+        install(&ctx);
+        for width in [360.0, 470.0, 480.0] {
+            for label in [
+                "Developer mode",
+                "Next watch decoder",
+                "Detailed diagnostics",
+                "Show application logs",
+            ] {
+                let mut button = egui::Rect::NOTHING;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(width);
+                    settings_row(ui, label, |ui| {
+                        button = ui.button("Action").rect;
+                    });
+                });
+                output.textures_delta.clear();
+                let title = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => Some(t),
+                        _ => None,
+                    })
+                    .expect("painted settings title");
+                assert!(!title.galley.elided, "{label} at {width} pt");
+                assert!(title.visual_bounding_rect().right() < button.left());
+                if width >= 470.0 {
+                    assert_eq!(title.galley.rows.len(), 1, "{label} at {width} pt");
+                }
+            }
+        }
+    }
+
     #[test]
     fn settings_scrollbar_reserves_space_only_when_rows_overflow() {
         let ctx = Context::default();
@@ -1691,7 +1745,7 @@ mod responsive_settings_tests {
         for rows in [5, 8, 5] {
             let mut gutter = 0.0;
             for _ in 0..4 {
-                let _ = ctx.run_ui(
+                let mut output = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -1716,6 +1770,7 @@ mod responsive_settings_tests {
                         });
                     },
                 );
+                output.textures_delta.clear();
             }
             if rows == 8 {
                 assert!(gutter >= 8.0, "scrollbar overlaps row controls: {gutter}");
