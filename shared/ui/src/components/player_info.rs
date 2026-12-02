@@ -248,7 +248,7 @@ pub(crate) fn player_info_from_button(
     let was_open = state.open;
     let viewport = button.ctx.content_rect();
     let bounds = stage_above_toolbar.unwrap_or(viewport);
-    let width = (bounds.width() - 2.0 * STAGE_GAP).min(PANEL_WIDTH).max(1.0);
+    let width = (bounds.width() - 2.0 * STAGE_GAP).clamp(1.0, PANEL_WIDTH);
     let frame = egui::Frame::popup(&button.ctx.global_style())
         .fill(palette.map_or(COLORS.player_bar.into(), |p| p.surface))
         .stroke(Stroke::new(
