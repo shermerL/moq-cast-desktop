@@ -940,77 +940,70 @@ impl MoqCastApp {
     }
     fn modals(&mut self, ctx: &egui::Context, p: Palette) {
         if self.settings_open {
-            let response = egui::Modal::new(egui::Id::new("v2-settings"))
-                .frame(p.dialog())
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 96.0).clamp(240.0, 480.0));
-                    let close = v2::dialog_header(
-                        ui,
-                        self.locale.settings(),
-                        self.text("关闭设置", "Close settings"),
-                    )
-                    .clicked();
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings-body")
-                        .max_height((ctx.content_rect().height() - 128.0).max(96.0))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            // settings_row lays out controls right to left: Light stays visually first.
-                            let theme_options = [
-                                (
-                                    egui::ThemePreference::System,
-                                    self.text("跟随系统", "System"),
-                                ),
-                                (egui::ThemePreference::Dark, self.text("深色", "Dark")),
-                                (egui::ThemePreference::Light, self.text("浅色", "Light")),
-                            ];
-                            v2::settings_row(ui, self.text("外观", "Appearance"), |ui| {
-                                if v2::segmented(ui, &mut self.theme_preference, &theme_options) {
-                                    ctx.set_theme(self.theme_preference);
-                                }
-                            });
-                            v2::settings_row(ui, self.text("语言", "Language"), |ui| {
-                                v2::select(
-                                    ui,
-                                    egui::ComboBox::from_id_salt("v2-language").selected_text(
-                                        if self.locale == Locale::Chinese {
-                                            "简体中文"
-                                        } else {
-                                            "English"
-                                        },
-                                    ),
-                                    |ui| {
-                                        ui.selectable_value(
-                                            &mut self.locale,
-                                            Locale::Chinese,
-                                            "简体中文",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.locale,
-                                            Locale::English,
-                                            "English",
-                                        );
-                                    },
-                                );
-                            });
-
-                            self.diagnostics.show_settings(ui, self.locale);
-                            let developer_label = self.text("开发者模式", "Developer mode");
-                            v2::settings_row(ui, developer_label, |ui| {
-                                v2::switch(ui, &mut self.developer_mode, developer_label);
-                            });
-                            crate::app::media_diagnostics::settings(
-                                ui,
-                                self.locale == Locale::Chinese,
-                            );
-                            if self.developer_mode {
-                                self.diagnostics.show_developer_settings(ui, self.locale);
-                            } else {
-                                self.diagnostics.hide_window();
+            let response = v2::settings_dialog(ctx, |ui| {
+                let close = v2::dialog_header(
+                    ui,
+                    self.locale.settings(),
+                    self.text("关闭设置", "Close settings"),
+                )
+                .clicked();
+                egui::ScrollArea::vertical()
+                    .id_salt("settings-body")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        // settings_row lays out controls right to left: Light stays visually first.
+                        let theme_options = [
+                            (
+                                egui::ThemePreference::System,
+                                self.text("跟随系统", "System"),
+                            ),
+                            (egui::ThemePreference::Dark, self.text("深色", "Dark")),
+                            (egui::ThemePreference::Light, self.text("浅色", "Light")),
+                        ];
+                        v2::settings_row(ui, self.text("外观", "Appearance"), |ui| {
+                            if v2::segmented(ui, &mut self.theme_preference, &theme_options) {
+                                ctx.set_theme(self.theme_preference);
                             }
                         });
-                    close || self.diagnostics.visible()
-                });
+                        v2::settings_row(ui, self.text("语言", "Language"), |ui| {
+                            v2::select(
+                                ui,
+                                egui::ComboBox::from_id_salt("v2-language").selected_text(
+                                    if self.locale == Locale::Chinese {
+                                        "简体中文"
+                                    } else {
+                                        "English"
+                                    },
+                                ),
+                                |ui| {
+                                    ui.selectable_value(
+                                        &mut self.locale,
+                                        Locale::Chinese,
+                                        "简体中文",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.locale,
+                                        Locale::English,
+                                        "English",
+                                    );
+                                },
+                            );
+                        });
+
+                        self.diagnostics.show_settings(ui, self.locale);
+                        let developer_label = self.text("开发者模式", "Developer mode");
+                        v2::settings_row(ui, developer_label, |ui| {
+                            v2::switch(ui, &mut self.developer_mode, developer_label);
+                        });
+                        crate::app::media_diagnostics::settings(ui, self.locale == Locale::Chinese);
+                        if self.developer_mode {
+                            self.diagnostics.show_developer_settings(ui, self.locale);
+                        } else {
+                            self.diagnostics.hide_window();
+                        }
+                    });
+                close || self.diagnostics.visible()
+            });
             if response.should_close() || response.inner {
                 self.settings_open = false;
             }

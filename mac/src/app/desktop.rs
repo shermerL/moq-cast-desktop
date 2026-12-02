@@ -195,24 +195,16 @@ impl MoqCastApp {
                 }
             });
         if self.settings_open {
-            let id = egui::Id::new("v2-settings");
-            let response = egui::Modal::new(id)
-                .area(
-                    egui::Modal::default_area(id)
-                        .default_height(root.ctx().content_rect().height() - 36.0),
+            let response = moqcast_ui::v2::settings_dialog(root.ctx(), |ui| {
+                let close = dialog_header(
+                    ui,
+                    self.text("设置", "Settings"),
+                    self.text("关闭设置", "Close settings"),
                 )
-                .frame(p.dialog())
-                .show(root.ctx(), |ui| {
-                    ui.set_width((root.ctx().content_rect().width() - 96.0).min(480.0));
-                    let close = dialog_header(
-                        ui,
-                        self.text("设置", "Settings"),
-                        self.text("关闭设置", "Close settings"),
-                    )
-                    .clicked();
-                    self.s2_settings(ui);
-                    close
-                });
+                .clicked();
+                self.s2_settings(ui);
+                close
+            });
             if response.should_close() || response.inner {
                 self.settings_open = false;
             }
@@ -566,10 +558,7 @@ impl MoqCastApp {
     }
 
     fn s2_settings(&mut self, ui: &mut egui::Ui) {
-        let body_height = (ui.ctx().content_rect().height() - 116.0).max(120.0);
         egui::ScrollArea::vertical()
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .max_height(body_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 Frame::NONE.show(ui, |ui| {

@@ -1188,19 +1188,35 @@ fn developer_settings_fit_the_window_and_log_actions_follow_reading_order() {
         moqcast_ui::v2::install(&ctx);
         let (mut app, _commands) = app();
         app.settings_open = true;
-        app.developer_mode = true;
         let s = snapshot(0);
-        for _ in 0..4 {
-            render(&ctx, &mut app, &s, size, vec![]);
+        let id = egui::Id::new("v2-settings");
+        let mut heights = Vec::new();
+        for developer in [false, true, false] {
+            app.developer_mode = developer;
+            for _ in 0..4 {
+                render(&ctx, &mut app, &s, size, vec![]);
+            }
+            let out = render(&ctx, &mut app, &s, size, vec![]);
+            let rect = ctx.memory(|m| m.area_rect(id)).unwrap();
+            assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, size).contains_rect(rect));
+            heights.push(rect.height());
+            assert!(painted(&out, "Appearance").height() > 12.0);
+            assert!(
+                painted(&out, "Export local logs").right() < painted(&out, "Open folder").left()
+            );
+            assert!(painted(&out, "System").right() < painted(&out, "Light").left());
+            assert!(painted(&out, "Light").right() < painted(&out, "Dark").left());
+            if developer {
+                assert!(
+                    painted(&out, "Open logs").height() > 12.0,
+                    "developer log action is clipped at {size:?}, dialog heights {heights:?}"
+                );
+            }
         }
-        let out = render(&ctx, &mut app, &s, size, vec![]);
         assert!(
-            painted(&out, "Open logs").height() > 12.0,
-            "developer log entry is clipped for {size:?}"
+            heights[1] > heights[0] && heights[0] == heights[2],
+            "{size:?}: {heights:?}"
         );
-        assert!(painted(&out, "Export local logs").right() < painted(&out, "Open folder").left());
-        assert!(painted(&out, "System").right() < painted(&out, "Light").left());
-        assert!(painted(&out, "Light").right() < painted(&out, "Dark").left());
     }
 }
 

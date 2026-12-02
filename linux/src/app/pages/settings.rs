@@ -11,11 +11,9 @@ pub(in crate::app) fn show(
     diagnostics: &mut DiagnosticsUi,
 ) -> Option<Locale> {
     let mut selected = locale;
-    let height = (ui.ctx().content_rect().height() - 128.0).max(104.0);
     egui::ScrollArea::vertical()
         .id_salt("v2-settings-content")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .max_height(height)
         .auto_shrink([false, true])
         .show(ui, |ui| {
             let theme_options = [

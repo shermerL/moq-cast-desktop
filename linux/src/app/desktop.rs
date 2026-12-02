@@ -360,27 +360,24 @@ impl MoqCastApp {
                 });
         }
         if self.settings_open {
-            let result = egui::Modal::new(egui::Id::new("v2-settings"))
-                .frame(p.dialog())
-                .show(root.ctx(), |ui| {
-                    ui.set_width((root.ctx().content_rect().width() - 96.0).clamp(240.0, 480.0));
-                    let close = v2::dialog_header(
-                        ui,
-                        self.locale.settings(),
-                        self.text("关闭设置", "Close settings"),
-                    )
-                    .clicked();
-                    if let Some(locale) = pages::settings::show(
-                        ui,
-                        self.locale,
-                        &mut self.theme_preference,
-                        &mut self.developer_mode,
-                        &mut self.diagnostics,
-                    ) {
-                        self.locale = locale;
-                    }
-                    close || self.diagnostics.visible()
-                });
+            let result = v2::settings_dialog(root.ctx(), |ui| {
+                let close = v2::dialog_header(
+                    ui,
+                    self.locale.settings(),
+                    self.text("关闭设置", "Close settings"),
+                )
+                .clicked();
+                if let Some(locale) = pages::settings::show(
+                    ui,
+                    self.locale,
+                    &mut self.theme_preference,
+                    &mut self.developer_mode,
+                    &mut self.diagnostics,
+                ) {
+                    self.locale = locale;
+                }
+                close || self.diagnostics.visible()
+            });
             if result.should_close() || result.inner {
                 self.settings_open = false;
             }

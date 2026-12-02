@@ -333,6 +333,24 @@ pub fn action(ui: &mut Ui, label: &str, size: Vec2, enabled: bool) -> Response {
     .show(ui)
 }
 
+/// Shows settings with room for newly enabled rows and a separate scrollbar when needed.
+pub fn settings_dialog<R>(
+    ctx: &Context,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    let viewport = ctx.content_rect();
+    let frame = Palette::new(ctx.global_style().visuals.dark_mode).dialog();
+    egui::Modal::new(egui::Id::new("v2-settings"))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width((viewport.width() - 96.0).clamp(240.0, 480.0));
+            // The area remembers its last size, but an open settings dialog can gain rows.
+            ui.set_max_height((viewport.height() - 36.0 - frame.total_margin().sum().y).max(0.0));
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            add_contents(ui)
+        })
+}
+
 /// Renders a dialog title and a right-aligned close button without stopping work.
 pub fn dialog_header(ui: &mut Ui, title: &str, close_label: &str) -> Response {
     ui.horizontal(|ui| {
@@ -1665,6 +1683,48 @@ pub fn canvas_message(ui: &mut Ui, message: CanvasMessage<'_>) -> Response {
 #[cfg(test)]
 mod responsive_settings_tests {
     use super::*;
+    #[test]
+    fn settings_scrollbar_reserves_space_only_when_rows_overflow() {
+        let ctx = Context::default();
+        install(&ctx);
+        ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        for rows in [5, 8, 5] {
+            let mut gutter = 0.0;
+            for _ in 0..4 {
+                let _ = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(680.0, 520.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |_| {
+                        settings_dialog(&ctx, |ui| {
+                            dialog_header(ui, "Settings", "Close");
+                            let right = ui.max_rect().right();
+                            let body = egui::ScrollArea::vertical()
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    for _ in 0..rows {
+                                        settings_row(ui, "Setting", |ui| {
+                                            let _ = ui.button("Action");
+                                        });
+                                    }
+                                });
+                            gutter = right - body.inner_rect.right();
+                        });
+                    },
+                );
+            }
+            if rows == 8 {
+                assert!(gutter >= 8.0, "scrollbar overlaps row controls: {gutter}");
+            } else {
+                assert_eq!(gutter, 0.0, "fitting rows should use the whole width");
+            }
+        }
+    }
+
     #[test]
     fn narrow_settings_stack_actions_below_the_label() {
         for width in [240.0, 359.0, 480.0] {
