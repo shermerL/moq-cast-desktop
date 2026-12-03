@@ -11,6 +11,7 @@ default-members = ["."]
 exclude = ["vendor/libspa"]
 
 [patch.crates-io]
+mdns-sd = { path = "../shared/vendor/mdns-sd" }
 libspa = { path = "vendor/libspa" }
 
 [dependencies]

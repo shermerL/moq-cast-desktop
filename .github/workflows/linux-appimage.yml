@@ -8,6 +8,7 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
+      - "shared/vendor/mdns-sd/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -22,6 +23,7 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
+      - "shared/vendor/mdns-sd/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -54,6 +56,12 @@ jobs:
           cargo fmt --all --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify Nearby DNS-SD subtype responses
+        working-directory: shared/vendor/mdns-sd
+        run: |
+          cargo test --locked --lib service_daemon::subtype_queries:: -- --list |
+            grep -F 'service_daemon::subtype_queries::cold_subtype_browse_resolves_from_the_queried_ptr_answer: test'
+          cargo test --locked --lib service_daemon::subtype_queries::
       - name: Test shared diagnostics
         run: cargo test --locked --manifest-path shared/diagnostics/Cargo.toml
       - name: Lint shared diagnostics

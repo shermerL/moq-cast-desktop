@@ -82,3 +82,6 @@ required-features = ["app"]
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["macros", "test-util"] }
 toml_edit = { version = "0.25.13", default-features = false, features = ["parse"] }
+
+[patch.crates-io]
+mdns-sd = { path = "../shared/vendor/mdns-sd" }
