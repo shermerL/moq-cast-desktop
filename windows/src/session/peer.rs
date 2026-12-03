@@ -8,6 +8,9 @@ use url::Url;
 
 use super::{SessionOrigins, security::peer_path};
 
+#[path = "../../../shared/nearby-targets.rs"]
+mod nearby_targets;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const RECONNECT_BUDGET: Duration = Duration::from_secs(3);
 
@@ -94,15 +97,7 @@ fn targets(peer: &PeerRecord) -> Result<Addrs, DialError> {
     if peer.has_node {
         return Addrs::collect(peer.urls.iter().cloned()).ok_or(DialError::NoAddresses);
     }
-    let mut url = peer.urls.first().cloned().ok_or(DialError::NoAddresses)?;
-    url.set_path(&peer_path(&peer.credential));
-    // One advertisement shares authentication across interfaces. Race its
-    // handshakes inside one target instead of spending the budget per URL.
-    let mut candidates = peer.addrs.clone();
-    candidates.sort_by_key(|addr| (addr.ip().is_loopback(), addr.is_ipv6()));
-    Ok(Addrs::new(moq_tokio::connect::Addr::pinned(
-        url, candidates,
-    )?))
+    nearby_targets::pinned(peer.urls.first(), &peer.addrs, &peer_path(&peer.credential))
 }
 
 fn carries_request_path(version: &moq_net::Version) -> bool {
