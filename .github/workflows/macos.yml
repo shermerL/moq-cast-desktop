@@ -6,6 +6,7 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "mac/**"
+      - "shared/vendor/mdns-sd/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -20,6 +21,7 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "mac/**"
+      - "shared/vendor/mdns-sd/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"

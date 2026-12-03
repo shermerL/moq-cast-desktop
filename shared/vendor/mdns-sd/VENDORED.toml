@@ -1,0 +1,9 @@
+name = "mdns-sd"
+version = "0.21.4"
+registry_sha256 = "1067efe2aadc6967f84c95977dca910e98f3edfd6403efc8fa8508d289ce012d"
+repository = "https://github.com/keepsimple1/mdns-sd"
+upstream_commit = "38395fcaf469f59f842485e24a3e62c2752a4c1a"
+license = "Apache-2.0 OR MIT"
+
+# Desktop issue #69. Keep this override until the upstream responder answers
+# subtype PTR queries under the queried owner and the cold-browse tests pass.
