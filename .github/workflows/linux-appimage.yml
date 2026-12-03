@@ -18,6 +18,7 @@ on:
       - "shared/lan-state/**"
       - "shared/task-cleanup.rs"
       - "shared/connection-bandwidth.rs"
+      - "shared/nearby-targets.rs"
       - ".github/workflows/linux-appimage.yml"
   pull_request:
     paths:
@@ -33,6 +34,7 @@ on:
       - "shared/lan-state/**"
       - "shared/task-cleanup.rs"
       - "shared/connection-bandwidth.rs"
+      - "shared/nearby-targets.rs"
       - ".github/workflows/linux-appimage.yml"
   workflow_dispatch:
 

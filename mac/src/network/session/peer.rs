@@ -8,6 +8,9 @@ use thiserror::Error;
 use super::SessionOrigins;
 use crate::{contract::cluster_path, network::discovery::PeerRecord};
 
+#[path = "../../../../shared/nearby-targets.rs"]
+mod nearby_targets;
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const RECONNECT_BUDGET: Duration = Duration::from_secs(3);
 
@@ -65,15 +68,11 @@ fn targets(peer: &PeerRecord) -> Result<Addrs, DialError> {
     if peer.has_node {
         return Addrs::collect(peer.urls.iter().cloned()).ok_or(DialError::NoAddresses);
     }
-    let mut url = peer.urls.first().cloned().ok_or(DialError::NoAddresses)?;
-    url.set_path(&cluster_path(&peer.credential));
-    // One advertisement shares authentication across interfaces. Race its
-    // handshakes inside one target instead of spending the budget per URL.
-    let mut candidates = peer.addrs.clone();
-    candidates.sort_by_key(|addr| (addr.ip().is_loopback(), addr.is_ipv6()));
-    Ok(Addrs::new(moq_tokio::connect::Addr::pinned(
-        url, candidates,
-    )?))
+    nearby_targets::pinned(
+        peer.urls.first(),
+        &peer.addrs,
+        &cluster_path(&peer.credential),
+    )
 }
 
 fn carries_request_path(version: &moq_net::Version) -> bool {
@@ -337,6 +336,63 @@ mod tests {
         let target = &targets.as_slice()[0];
         assert_eq!(target.addresses().unwrap(), record.addrs);
         assert_eq!(target.url().path(), super::cluster_path("proof"));
+    }
+
+    #[test]
+    fn link_local_only_dial_keeps_both_interface_scopes() {
+        let mut record = peer("[::1]:4443".parse().unwrap(), "00".repeat(32), "proof");
+        record.addrs = vec!["[fe80::1%7]:4443".parse().unwrap()];
+        record.urls.clear();
+        record.addrs.push("[fe80::1%9]:4443".parse().unwrap());
+        let targets = super::targets(&record).expect("scoped peer");
+        let [target] = targets.as_slice() else {
+            panic!("expected one peer")
+        };
+        assert_eq!(target.addresses().unwrap(), record.addrs);
+        assert_eq!(
+            target.url().as_str(),
+            "moqt://[fe80::1]:4443/.cluster/proof"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a locally assigned link-local IPv6 address with its interface index"]
+    async fn connects_to_scoped_link_local_peer_with_pinned_identity() {
+        let mut local: std::net::SocketAddrV6 = std::env::var("MOQCAST_TEST_SCOPED_IPV6")
+            .expect("provide a scoped local IPv6 socket, e.g. [fe80::1%1]:0")
+            .parse()
+            .expect("scoped local socket");
+        assert!(local.ip().is_unicast_link_local() && local.scope_id() != 0);
+        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = moq_tokio::Log::new(tracing::Level::INFO).init();
+        let server = server::bind("[::]:0".parse().unwrap()).expect("bind dual-stack listener");
+        let advertised = server.advertisement().clone();
+        local.set_port(advertised.addr.port());
+        let mut listener = server.listen().await.expect("listen");
+
+        // A link-local-only mDNS result has scoped sockets and no URL.
+        let record = PeerRecord {
+            id: "scoped-loopback".into(),
+            addrs: vec![local.into()],
+            urls: Vec::new(),
+            has_node: false,
+            fingerprint: Some(advertised.fingerprint),
+            credential: "scoped-proof".into(),
+        };
+        let client = dial(&record, origins()).expect("dial");
+        let (connected, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.established(), async {
+                let request = listener.accept().await.expect("incoming QUIC request");
+                server::accept(request, "scoped-proof", origins()).await
+            })
+        })
+        .await
+        .expect("bounded connection");
+        let connection = connected.expect("fingerprint accepted");
+        let session = accepted.expect("credential accepted");
+        assert!(connection.connected());
+        connection.abort(moq_net::Error::Cancel);
+        session.abort(moq_net::Error::Cancel);
     }
 
     #[test]
