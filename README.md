@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 
 **Discover nearby devices, share screens and windows, and watch with sound in real time.**
 
-MoQCast is an open-source casting app built on [Media over QUIC](https://moq.dev), with native desktop applications for Windows, macOS, and Linux. Devices discover each other and connect directly over the local network. Multiple devices can watch the same shared stream.
+MoQCast is an open-source screen-sharing app built on [Media over QUIC](https://moq.dev) for Windows, macOS, and Linux. Use Nearby to discover devices and connect directly on the same LAN, or connect to a compatible relay to share and watch through that server. Multiple viewers can watch the same broadcast.
 
 [Website](https://moqtcast.com) · [Download](https://github.com/shermerL/moq-cast-desktop/releases/latest) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/shermerL/moq-cast-desktop/issues)
 
@@ -19,7 +19,7 @@ MoQCast is an open-source casting app built on [Media over QUIC](https://moq.dev
 - **Multiple viewers**: let several receivers watch the same shared stream.
 - **System audio**: send system sound with video on supported platforms and sources.
 - **Native playback**: adjust volume, mute, enter fullscreen, and view video and audio information.
-- **Direct local connections**: the current desktop workflow does not require you to deploy a relay.
+- **Two connection options.** Nearby connects devices directly on the same LAN. With Relay, the publisher and viewers connect to the same reachable server, which forwards the media.
 - **Diagnostic logs**: export logs to help investigate connection, capture, and playback issues.
 
 ## Platform support
@@ -38,17 +38,17 @@ Audio and source selection differ by platform:
 
 ## Download and install
 
-The current stable release is [v0.6.0](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.6.0). Each package has a matching SHA-256 checksum file on the release page.
+The current stable release is [v0.8.0](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.0). Each download has a matching SHA-256 checksum file.
 
 ### Windows
 
-Download and run the [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.6.0/moqcast-windows-v0.6.0.exe).
+Download and run the [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.0/moqcast-windows-v0.8.0.exe).
 
 Screen and window capture requires Windows 10 version 2004 or later and a supported graphics environment. Allow the app through the firewall for your local network when prompted.
 
 ### macOS
 
-Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.6.0/MoQCast-macOS-0.6.0.zip), extract it, and open the app.
+Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.0/MoQCast-macOS-0.8.0.zip), extract it, and open MoQCast.
 
 Requires macOS 14.2 or later. The same package supports Apple Silicon and Intel. Grant screen recording and related audio permissions when prompted.
 
@@ -56,7 +56,7 @@ The app is currently ad hoc signed and is not notarized by Apple. You may need t
 
 ### Linux
 
-Choose the x86-64 AppImage matching your system from the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.6.0): Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13.
+Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.0).
 
 Make the file executable, then run it:
 
@@ -67,7 +67,11 @@ chmod +x "filename.AppImage"
 
 Wayland sharing requires a working ScreenCast Portal and PipeWire from your desktop environment. System audio sharing requires PipeWire audio services. See the [Linux notes](linux/README.md) for additional system dependencies.
 
+On Linux with X11 and multiple monitors, stop sharing before connecting, disconnecting, or rearranging displays, then select the intended display again before restarting the share. [Issue](https://github.com/shermerL/moq-cast-desktop/issues/52)
+
 ## Quick start
+
+### Nearby
 
 1. Open MoQCast on the sender and receivers, connected to the same local network.
 2. Enable nearby devices and confirm that devices are discovered and connected.
@@ -76,6 +80,14 @@ Wayland sharing requires a working ScreenCast Portal and PipeWire from your desk
 5. Additional receivers can join in the same way to watch the same stream.
 
 Each receiver controls its own playback volume and mute state. Stop the current share before switching capture sources.
+
+### Share through a relay
+
+1. Open Relay on both computers. Enter the server’s `moqt://` or `https://` address and connect. If the server uses a self-signed certificate, enter the SHA-256 certificate fingerprint you verified with its administrator.
+2. On the publishing computer, select a screen or window, enable system audio if needed, and start sharing. On Linux with X11, select a display.
+3. On the viewing computer, choose the broadcast in the Relay list and start watching. Returning to the list keeps playback running. Stopping playback leaves the connection open so you can choose another broadcast.
+
+**Hosting your own relay (optional).** On the server, run `docker pull moqdev/moq-relay:0.17.2` to fetch the official image tested with Desktop. Configure TLS certificates and publish/subscribe permissions, and allow inbound traffic on the configured UDP port. [0.17.2 configuration example](https://github.com/moq-dev/moq/blob/moq-relay-v0.17.2/packaging/moq-relay/relay.toml)
 
 ## How it works
 
@@ -94,7 +106,7 @@ The protocol and media libraries are provided by [moq-dev/moq](https://github.co
 
 ### Can I cast remotely over the internet?
 
-The current desktop workflow focuses on local-network discovery and direct connections. Remote connections through a relay are planned.
+Yes. Both sides need access to the same compatible relay. Connect each app, start sharing on the publisher, then select the broadcast in the viewer’s Relay directory. Nearby remains available for direct connections on the same LAN.
 
 ### Does system audio include my microphone?
 

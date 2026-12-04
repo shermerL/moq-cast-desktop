@@ -8,7 +8,7 @@
 
 **发现附近设备，共享屏幕与窗口，实时观看画面与声音。**
 
-MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提供 Windows、macOS 和 Linux 原生桌面端。设备通过局域网发现并直接连接，同一路共享可由多个设备同时观看。
+MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提供 Windows、macOS 和 Linux 原生桌面端。使用「附近设备」可在同一局域网自动发现并直连；也可手动连接兼容的 Relay，通过该服务器共享或观看。多个接收端可以观看同一场共享。
 
 [官网](https://moqtcast.com) · [下载最新版本](https://github.com/shermerL/moq-cast-desktop/releases/latest) · [更新日志](CHANGELOG.md) · [反馈问题](https://github.com/shermerL/moq-cast-desktop/issues)
 
@@ -19,7 +19,7 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 - **一发多看**：多个接收端可以同时观看同一路共享。
 - **系统声音共享**：在支持的平台和来源上，将系统声音与画面一起发送。
 - **原生播放器**：支持音量调节、静音、全屏，以及视频和音频信息查看。
-- **局域网直连**：当前桌面使用流程无需自行部署 Relay。
+- **两种连接方式。** 「附近设备」在局域网内直连。选择 Relay 时，发布端和观看端连接同一台可达的服务器，媒体经该服务器转发。
 - **诊断日志**：可导出日志，便于反馈连接、采集和播放问题。
 
 ## 平台支持
@@ -38,17 +38,17 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 
 ## 下载与安装
 
-当前正式版本为 [v0.6.0](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.6.0)。发行页面为每个安装包提供对应的 SHA-256 校验文件。
+当前正式版本为 [v0.8.0](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.0)。每个运行包都附有同名的 SHA-256 校验文件。
 
 ### Windows
 
-下载 [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.6.0/moqcast-windows-v0.6.0.exe) 并运行。
+下载 [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.0/moqcast-windows-v0.8.0.exe) 并运行。
 
 屏幕与窗口采集要求 Windows 10 2004 或更新版本，以及支持采集的图形环境。首次运行时，请允许应用通过防火墙访问所在局域网。
 
 ### macOS
 
-下载 [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.6.0/MoQCast-macOS-0.6.0.zip)，解压后打开应用。
+下载 [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.0/MoQCast-macOS-0.8.0.zip)，解压后打开 MoQCast。
 
 要求 macOS 14.2 或更新版本；同一安装包支持 Apple Silicon 与 Intel。按系统提示授予屏幕录制和相关音频权限。
 
@@ -56,7 +56,7 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 
 ### Linux
 
-在[发行页面](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.6.0)选择与系统匹配的 x86-64 AppImage：Ubuntu 22.04、Ubuntu 24.04、Debian 12 或 Debian 13。
+在[发行页面](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.0)选择与系统匹配的 x86-64 AppImage。可选 Ubuntu 22.04、Ubuntu 24.04、Debian 12 或 Debian 13。
 
 赋予执行权限后运行：
 
@@ -67,7 +67,11 @@ chmod +x "文件名.AppImage"
 
 Wayland 共享需要桌面环境提供可用的 ScreenCast Portal 与 PipeWire；系统声音共享需要 PipeWire 音频服务。更多系统依赖见 [Linux 说明](linux/README.md)。
 
+Linux X11 使用多台显示器时，请在插拔显示器或调整排列前停止共享，变更后重新选择要共享的显示器再开始。 [问题记录](https://github.com/shermerL/moq-cast-desktop/issues/52)
+
 ## 快速开始
+
+### 附近设备
 
 1. 在发布端和接收端打开 MoQCast，并连接到同一局域网。
 2. 开启附近设备功能，确认设备能够被发现并建立连接。
@@ -76,6 +80,14 @@ Wayland 共享需要桌面环境提供可用的 ScreenCast Portal 与 PipeWire�
 5. 其他接收端可以按相同步骤加入，观看同一路共享。
 
 每个接收端独立控制观看音量和静音。切换共享来源前，请先停止当前共享。
+
+### 通过 Relay 共享
+
+1. 在两端打开「Relay」，输入服务器提供的 `moqt://` 或 `https://` 地址并连接。如服务器使用自签名证书，请填写由管理员提供并核对过的 SHA-256 证书指纹。
+2. 发布端选择要共享的屏幕或窗口，按需开启系统声音，再开始共享。Linux X11 只可选择显示器。
+3. 在观看端的 Relay 列表选择共享并开始观看。返回列表时播放继续；停止观看后仍可在同一连接上选择下一场。
+
+**自建 Relay（可选）**。在服务器上运行 `docker pull moqdev/moq-relay:0.17.2` 拉取已联测的官方镜像。部署时按配置设置 TLS 证书、发布与订阅权限，并开放配置中监听的 UDP 端口。[0.17.2 配置示例](https://github.com/moq-dev/moq/blob/moq-relay-v0.17.2/packaging/moq-relay/relay.toml)
 
 ## 工作原理
 
@@ -94,7 +106,7 @@ MoQCast 使用 mDNS 发现附近设备，通过 QUIC 与 MoQ 建立媒体发布�
 
 ### 可以通过互联网远程投屏吗？
 
-当前桌面端面向局域网发现与直连。通过 Relay 进行远程连接属于后续规划。
+可以。发布端和观看端都需要能访问同一台兼容的 Relay。分别连接后，在发布端开始共享，再从观看端的 Relay 目录选择该场。两端也可以继续使用附近设备在同一局域网直连。
 
 ### 系统声音包含麦克风吗？
 

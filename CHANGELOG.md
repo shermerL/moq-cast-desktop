@@ -4,6 +4,46 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.8.0 - 2026-12-04
+
+### 中文
+
+Windows、macOS 和 Linux 现在都支持通过 **Relay 共享和观看**。同一局域网内仍可使用「附近设备」直连。
+
+#### 更新
+
+- **Relay 共享与观看。** 支持手动输入 `moqt://` 或 `https://` 地址，使用系统信任的证书，或填写 SHA-256 证书指纹。 自建 Relay 可使用已联测的官方 Docker 镜像 [`moqdev/moq-relay:0.17.2`](https://hub.docker.com/r/moqdev/moq-relay/tags?name=0.17.2)。
+- **附近设备发现。** 修复了稍晚开启「附近设备」的一端可能找不到先上线设备的问题。对端只有 IPv6 链路本地地址时，只要能识别对应网卡，也可以建立连接。
+- **播放与操作。** macOS 改用 GPU 呈现视频。Windows 改善了音频状态变化或时间戳出现空档时的播放连续性。
+- **播放统计与诊断。** 可手动开始采样，对照最近 60 秒的解码输出帧率和界面接收新帧的速率；音视频负载码率暂未提供。设置中可为下次观看选择自动或仅软解。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 EXE。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。Relay 共享默认关闭系统声音。开启后会采集默认输出设备上的声音，可能包含其他应用。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple Silicon 和 Intel Mac。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。通过 Relay 共享主显示器时可选择系统声音。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个安装包均附 SHA-256 校验文件。
+
+### English
+
+Windows, macOS, and Linux now support **sharing and watching through a relay**. Devices on the same local network can still connect directly using Nearby.
+
+#### Changes
+
+- **Relay sharing and playback.** Enter a `moqt://` or `https://` address. You can use a system-trusted certificate or enter the certificate’s SHA-256 fingerprint. To host your own relay, use the official Docker image tested with Desktop, [`moqdev/moq-relay:0.17.2`](https://hub.docker.com/r/moqdev/moq-relay/tags?name=0.17.2).
+- **Nearby discovery.** Fixed an issue that could prevent devices from finding peers that were already online when Nearby was enabled. A peer with only an IPv6 link-local address can now be reached when the corresponding network interface is known.
+- **Playback and controls.** macOS now renders video on the GPU. On Windows, playback is smoother when the audio state changes or there is a gap in audio timestamps.
+- **Playback statistics and diagnostics.** Start sampling to compare the decoder’s output frame rate with the rate at which the UI receives new frames over the last 60 seconds. Audio and video payload bitrates are currently unavailable. In Settings, you can choose automatic or software-only decoding for the next viewing session.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 EXE. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware. System audio is off by default for relay sharing. Enabling it captures the default output device and may include sound from other apps.
+- **macOS** ships as a Universal 2 app for Apple Silicon and Intel Macs running macOS 14.2 or later. The app is ad hoc signed and has not been notarized by Apple. You may need to approve the first launch or grant screen recording permission again after an update. Relay sharing supports system audio when sharing the main display.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each package includes a SHA-256 checksum file.
+
 ## 0.7.0 - 2026-10-24
 
 ### 中文
