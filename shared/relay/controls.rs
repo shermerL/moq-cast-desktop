@@ -20,6 +20,7 @@ pub(crate) struct LocalDevice<'a> {
 
 #[derive(Default)]
 pub(crate) struct Ui {
+    pub(crate) memory: crate::relay::remember::ServerMemory,
     address: String,
     pub(crate) prefix: String,
     pub(crate) publish_pending: Option<(Generation, u64)>,
@@ -34,6 +35,17 @@ pub(crate) struct Ui {
 }
 
 impl Ui {
+    pub(crate) fn from_storage(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut form = Self::default();
+        form.memory.restore(
+            storage,
+            &mut form.address,
+            &mut form.fingerprint,
+            &mut form.pin_endpoint,
+        );
+        form
+    }
+
     // Compare only completed edits. Invalid intermediate text is never a new endpoint.
     fn finish_address_edit(&mut self) -> bool {
         if self.fingerprint.is_empty() {
@@ -454,19 +466,24 @@ impl Ui {
         } else {
             error
         };
-        let address = (moqcast_ui::v2::TextField {
+        let field = moqcast_ui::v2::TextField {
             id: egui::Id::new("relay-address"),
             label: address_label,
             hint: "moqt://relay.example/",
             enabled: editable,
             error: address_error,
-        })
-        .show(ui, &mut self.address);
+        };
+        let (address, save) =
+            self.memory
+                .address_field(ui, chinese, field, &mut self.address, &self.fingerprint);
         if address.changed() {
             self.error = None;
         }
-        if editable && address.lost_focus() && self.finish_address_edit() {
+        if editable && (address.lost_focus() || save) && self.finish_address_edit() {
             self.suppress_connect_gesture = true;
+        }
+        if save {
+            self.error = self.memory.save(&self.address, &self.fingerprint).err();
         }
         let pin_set = !self.fingerprint.trim().is_empty()
             && moq_tokio::tls::parse_fingerprint(self.fingerprint.trim()).is_ok();

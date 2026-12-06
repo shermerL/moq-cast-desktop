@@ -148,7 +148,7 @@ impl MoqCastApp {
         let snapshot = runtime.snapshot();
         Self {
             page: Page::Nearby,
-            relay_ui: Default::default(),
+            relay_ui: crate::relay::controls::Ui::from_storage(context.storage),
             relay_audio_opt_in: None,
             locale,
             developer_mode,
@@ -360,7 +360,7 @@ impl MoqCastApp {
 }
 
 impl eframe::App for MoqCastApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         let next = self.runtime.snapshot();
         if tracing::enabled!(tracing::Level::DEBUG)
             && (next.discovery != self.snapshot.discovery
@@ -422,6 +422,7 @@ impl eframe::App for MoqCastApp {
         }
 
         self.desktop_shell(ui);
+        self.relay_ui.memory.flush(app_frame.storage_mut());
         let logs_visible = self.diagnostics.visible();
         self.diagnostics.show_window(&context, self.locale);
         if logs_visible && !self.diagnostics.visible() {

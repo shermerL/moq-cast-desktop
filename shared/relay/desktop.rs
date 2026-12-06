@@ -129,6 +129,9 @@ impl Link {
     }
 }
 
+#[path = "remember.rs"]
+pub(crate) mod remember;
+
 #[path = "controls.rs"]
 pub(crate) mod controls;
 
