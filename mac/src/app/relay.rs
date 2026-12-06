@@ -7,6 +7,7 @@ use moqcast_ui::v2::{Action, ActionTone, Palette, StatusTone, notice};
 
 #[derive(Default)]
 pub(super) struct Ui {
+    pub(super) memory: crate::relay::remember::ServerMemory,
     address: String,
     pub(super) prefix: String,
     pub(super) publish_pending: Option<(Generation, u64)>,
@@ -21,6 +22,17 @@ pub(super) struct Ui {
 }
 
 impl Ui {
+    pub(super) fn from_storage(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut form = Self::default();
+        form.memory.restore(
+            storage,
+            &mut form.address,
+            &mut form.fingerprint,
+            &mut form.pin_endpoint,
+        );
+        form
+    }
+
     // Compare only completed edits. Invalid intermediate text is never a new endpoint.
     fn finish_address_edit(&mut self) -> bool {
         if self.fingerprint.is_empty() {
@@ -354,19 +366,32 @@ impl MoqCastApp {
         } else {
             error
         };
-        let address = (moqcast_ui::v2::TextField {
+        let field = moqcast_ui::v2::TextField {
             id: egui::Id::new("relay-address"),
             label: address_label,
             hint: "moqt://relay.example/",
             enabled: editable,
             error: address_error,
-        })
-        .show(ui, &mut self.relay_ui.address);
+        };
+        let (address, save) = self.relay_ui.memory.address_field(
+            ui,
+            self.locale == Locale::Chinese,
+            field,
+            &mut self.relay_ui.address,
+            &self.relay_ui.fingerprint,
+        );
         if address.changed() {
             self.relay_ui.error = None;
         }
-        if editable && address.lost_focus() && self.relay_ui.finish_address_edit() {
+        if editable && (address.lost_focus() || save) && self.relay_ui.finish_address_edit() {
             self.relay_ui.suppress_connect_gesture = true;
+        }
+        if save {
+            self.relay_ui.error = self
+                .relay_ui
+                .memory
+                .save(&self.relay_ui.address, &self.relay_ui.fingerprint)
+                .err();
         }
         let pin_set = !self.relay_ui.fingerprint.trim().is_empty()
             && moq_tokio::tls::parse_fingerprint(self.relay_ui.fingerprint.trim()).is_ok();

@@ -109,7 +109,7 @@ impl MoqCastApp {
             confirm_nearby_off: false,
             nearby_turn_off_pending: false,
             page: Page::default(),
-            relay_ui: Default::default(),
+            relay_ui: crate::relay::controls::Ui::from_storage(creation_context.storage),
             selected_peer: None,
             locale,
             system_audio,
@@ -226,7 +226,7 @@ impl MoqCastApp {
     }
 }
 impl eframe::App for MoqCastApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         let snapshot = self.runtime.snapshot();
         let frame = self.runtime.playback_frame();
@@ -249,6 +249,7 @@ impl eframe::App for MoqCastApp {
         } else {
             self.desktop_shell(ui, &snapshot);
         }
+        self.relay_ui.memory.flush(app_frame.storage_mut());
         if self.developer_mode {
             let visible = self.diagnostics.visible();
             self.diagnostics.show_window(&context, self.locale);

@@ -152,7 +152,7 @@ impl MoqCastApp {
         };
         Ok(Self {
             page: Page::Nearby,
-            relay_ui: relay::Ui::default(),
+            relay_ui: relay::Ui::from_storage(context.storage),
             locale,
             developer_mode,
             diagnostics: diagnostics::DiagnosticsUi::new(diagnostics, developer_mode),
@@ -399,7 +399,7 @@ impl MoqCastApp {
 }
 
 impl eframe::App for MoqCastApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         self.poll_capture_picker(ui.ctx());
         let snapshot = self.runtime.snapshot();
         if self.relay_ui.reconcile(&snapshot) {
@@ -436,6 +436,7 @@ impl eframe::App for MoqCastApp {
             self.picker_pending = false;
         }
         self.show_turn_off_nearby_confirmation(ui.ctx());
+        self.relay_ui.memory.flush(app_frame.storage_mut());
         if self.diagnostics.show_window(ui.ctx(), self.locale) {
             self.settings_open = true;
         }

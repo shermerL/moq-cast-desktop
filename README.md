@@ -87,6 +87,8 @@ Each receiver controls its own playback volume and mute state. Stop the current 
 2. On the publishing computer, select a screen or window, enable system audio if needed, and start sharing. On Linux with X11, select a display.
 3. On the viewing computer, choose the broadcast in the Relay list and start watching. Returning to the list keeps playback running. Stopping playback leaves the connection open so you can choose another broadcast.
 
+To reuse a server after restarting, select **Save** next to the address field. This immediately stores the scheme, host and port on this computer, without connecting first. The saved entry stays until you select **Save** again; entering or failing to connect to another address does not replace it. To clear the record, empty the address field and select **Save**. A valid SHA-256 certificate fingerprint you entered is saved together with the address and follows that server. Paths and query parameters are never stored, and the form notes this when an address includes them; enter them again next time, then select **Connect**. After restarting, MoQCast refills the form and you connect manually.
+
 **Hosting your own relay (optional).** On the server, run `docker pull moqdev/moq-relay:0.17.2` to fetch the official image tested with Desktop. Configure TLS certificates and publish/subscribe permissions, and allow inbound traffic on the configured UDP port. [0.17.2 configuration example](https://github.com/moq-dev/moq/blob/moq-relay-v0.17.2/packaging/moq-relay/relay.toml)
 
 ## How it works
