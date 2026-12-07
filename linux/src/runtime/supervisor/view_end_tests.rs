@@ -60,13 +60,11 @@ async fn present(
 }
 
 #[tokio::test]
-async fn video_eof_uses_an_existing_or_later_replacement_within_the_same_watch() {
+async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_watch() {
     for already_announced in [true, false] {
         tokio::time::timeout(Duration::from_secs(12), async {
             let (frames, _receiver) = watch::channel(None);
             let mut owner = Supervisor::new(frames, Default::default());
-            owner.state.start_discovery();
-            owner.state.local_peer_id = Some("local".into());
 
             let mut broadcast = moq_net::broadcast::Info::new().produce();
             let mut catalog =
@@ -74,13 +72,25 @@ async fn video_eof_uses_an_existing_or_later_replacement_within_the_same_watch()
             let mut config = EncoderConfig::new(160, 96, moq_video::Rate::new(10, 1).unwrap());
             config.kind = Kind::Software;
             let mut a = track("a", &mut broadcast, &catalog, &config).await;
-            announced(&mut owner, Some(broadcast.consume())).await;
+            let relay_generation = owner.state.relay.lifecycle.begin(relay::Phase::Connected);
+            let selection = relay::Selection {
+                generation: relay_generation,
+                path: SCREEN.into(),
+                revision: 1,
+            };
             owner
-                .handle_command(UserCommand::StartWatching {
-                    path: SCREEN.into(),
-                })
+                .state
+                .relay
+                .entries
+                .insert(SCREEN.into(), selection.revision);
+            let generation = owner.view.advance();
+            owner.state.view_generation = generation;
+            owner.state.prepare_view(SCREEN);
+            let route = MediaRoute::Watching(selection, generation);
+            owner.state.route = route.clone();
+            owner
+                .relay_event(relay::Update::Broadcast(Ok(broadcast.consume())))
                 .await;
-            let generation = owner.state.view_generation;
             let first = present(&mut owner, &mut a, &config, 0).await;
             // The disabled track sorts before b and must never be opened.
             let mut disabled = config.probe().await.unwrap();
@@ -118,9 +128,7 @@ async fn video_eof_uses_an_existing_or_later_replacement_within_the_same_watch()
                 owner.handle_operation_event(event).await;
             }
             assert!(owner.playback_tx.borrow().is_none());
-            owner
-                .handle_command(UserCommand::StopWatching { generation })
-                .await;
+            owner.relay_command(relay::Command::Stop(route)).await;
             assert_eq!(owner.state.media, MediaState::Idle);
         })
         .await
