@@ -27,6 +27,9 @@ mod player;
 mod registry;
 mod remote;
 mod runtime;
+#[path = "../../shared/video-format.rs"]
+mod video_format;
+
 mod screen_path;
 mod session;
 

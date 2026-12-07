@@ -87,6 +87,7 @@ impl Locale {
 
 pub(crate) struct MoqCastApp {
     page: Page,
+    format: crate::video_format::VideoFormat,
     relay_ui: relay::Ui,
     locale: Locale,
     developer_mode: bool,
@@ -152,6 +153,7 @@ impl MoqCastApp {
         };
         Ok(Self {
             page: Page::Nearby,
+            format: Default::default(),
             relay_ui: relay::Ui::from_storage(context.storage),
             locale,
             developer_mode,
@@ -422,6 +424,11 @@ impl eframe::App for MoqCastApp {
             return;
         }
         let before = self.page;
+        if !matches!(self.page, Page::RelayShare | Page::ScreenShare)
+            || snapshot.media.phase() == MediaPhase::Sharing
+        {
+            self.format = Default::default();
+        }
         self.handle_shortcuts(ui.ctx());
         self.desktop_shell(ui, &snapshot);
         // Leaving a source form abandons its outstanding system chooser. A late selection

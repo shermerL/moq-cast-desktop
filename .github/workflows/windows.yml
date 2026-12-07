@@ -6,12 +6,16 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "windows/**"
+      - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
       - "shared/playback-stats/**"
       - "shared/watch-session.rs"
+      - "shared/video-format.rs"
+      - "shared/video-tracks.rs"
+      - "shared/test-media/**"
       - "shared/relay/**"
       - "shared/lan-state/**"
       - "shared/task-cleanup.rs"
@@ -22,12 +26,16 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "windows/**"
+      - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
       - "shared/playback-stats/**"
       - "shared/watch-session.rs"
+      - "shared/video-format.rs"
+      - "shared/video-tracks.rs"
+      - "shared/test-media/**"
       - "shared/relay/**"
       - "shared/lan-state/**"
       - "shared/task-cleanup.rs"
@@ -151,7 +159,7 @@ jobs:
           if (-not $source.Success) {
             throw "MoQ dependency must use an exact GitHub revision"
           }
-          $expectedIdentity = "$($source.Groups[1].Value)@$($source.Groups[2].Value)"
+          $expectedIdentity = "$($source.Groups[1].Value)@$($source.Groups[2].Value);vendored/moq-video@$($source.Groups[2].Value)"
           if ($facts["moq_revision"] -ne $source.Groups[2].Value -or $facts["dependency_identity"] -ne $expectedIdentity) {
             throw "dependency provenance does not match the manifest source"
           }

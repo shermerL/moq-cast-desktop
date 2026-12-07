@@ -209,9 +209,7 @@ fn player_info_snapshot<'a>(view: &'a PlayerView<'a>, muted: bool) -> PlayerInfo
             .texture
             .map(|texture| texture.display)
             .or_else(|| observed.as_ref().and_then(|r| r.dimensions)),
-        video_codec: view
-            .video_codec
-            .or_else(|| observed.as_ref().and_then(|r| r.codec)),
+        video_codec: view.video_codec,
         decoder: observed.as_ref().map_or(view.decoder, |r| r.backend),
         audio_state: player_audio_state(view.audio.phase, muted),
         audio_codec: view.audio.codec.as_deref(),

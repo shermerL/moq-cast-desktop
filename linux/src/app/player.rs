@@ -231,11 +231,7 @@ fn player_info_snapshot<'a>(
                 (width as u32, height as u32)
             })
             .or_else(|| observed.as_ref().and_then(|r| r.dimensions)),
-        video_codec: playback
-            .video
-            .codec
-            .as_deref()
-            .or_else(|| observed.as_ref().and_then(|r| r.codec)),
+        video_codec: playback.video.codec.as_deref(),
         decoder: observed
             .as_ref()
             .map_or(playback.video.decoder.as_deref(), |r| r.backend),

@@ -47,6 +47,7 @@ pub enum Page {
 /// The native MoQCast desktop application.
 pub struct MoqCastApp {
     page: Page,
+    format: crate::video_format::VideoFormat,
     relay_ui: crate::relay::controls::Ui,
     selected_peer: Option<String>,
     settings_open: bool,
@@ -109,6 +110,7 @@ impl MoqCastApp {
             confirm_nearby_off: false,
             nearby_turn_off_pending: false,
             page: Page::default(),
+            format: Default::default(),
             relay_ui: crate::relay::controls::Ui::from_storage(creation_context.storage),
             selected_peer: None,
             locale,
@@ -229,6 +231,11 @@ impl eframe::App for MoqCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         let snapshot = self.runtime.snapshot();
+        if !matches!(self.page, Page::RelayShare | Page::ScreenShare)
+            || snapshot.media == MediaState::Publishing
+        {
+            self.format = Default::default();
+        }
         let frame = self.runtime.playback_frame();
         self.sync_playback_frame(&context, &snapshot, frame.as_deref());
 

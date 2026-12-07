@@ -569,6 +569,7 @@ impl MoqCastApp {
                             connection: self.snapshot.relay.lifecycle.generation(),
                             prefix: prefix.expect("enabled prefix"),
                             system_audio: opted_in,
+                            format: self.format,
                         }
                     } else if self.snapshot.media.phase == MediaPhase::Sharing {
                         RuntimeCommand::StopSharing(self.snapshot.media.generation)
@@ -578,7 +579,7 @@ impl MoqCastApp {
                     ) {
                         RuntimeCommand::StartScan
                     } else {
-                        RuntimeCommand::ShareScreen
+                        RuntimeCommand::ShareScreen(self.format)
                     };
                     let publishing = matches!(command, RuntimeCommand::StartRelayShare { .. });
                     if self.send(command) && publishing {
@@ -671,6 +672,7 @@ impl MoqCastApp {
         p.card().inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.strong(self.text("编码与声音", "Encoding and sound"));
+            if editable { super::media_diagnostics::sharing_format(ui, self.locale == Locale::Chinese, &mut self.format); }
             v2::settings_row(ui, self.text("视频编码", "Video encoding"), |ui| {
                 let mut policy = self.snapshot.media.video_encoding;
                 ui.add_enabled_ui(editable, |ui| {
@@ -707,8 +709,8 @@ impl MoqCastApp {
                         )
                     } else {
                         self.text(
-                            "原生横屏 2560×1440，要求硬件 H.264。",
-                            "Native landscape 2560×1440; hardware H.264 required.",
+                            "原生横屏 2560×1440，要求硬件编码器。",
+                            "Native landscape 2560×1440; hardware encoder required.",
                         )
                     },
                 )
@@ -895,14 +897,14 @@ impl MoqCastApp {
                     _ => self.text("播放已结束", "Playback ended"),
                 },
                 detail: if self.snapshot.view.phase == ViewPhase::Failed {
-                    super::media_diagnostics::software_failure(
-                        self.snapshot.view.generation,
-                        self.locale == Locale::Chinese,
-                    )
-                    .unwrap_or(self.text(
-                        "请返回后重新选择共享。",
-                        "Go back and select the share again.",
-                    ))
+                    self.snapshot
+                        .view
+                        .last_error
+                        .as_deref()
+                        .unwrap_or(self.text(
+                            "请返回后重新选择共享。",
+                            "Go back and select the share again.",
+                        ))
                 } else if connection_error.is_some() {
                     self.text("请返回后重新连接。", "Go back and reconnect.")
                 } else {
@@ -995,7 +997,6 @@ impl MoqCastApp {
                         v2::settings_row(ui, developer_label, |ui| {
                             v2::switch(ui, &mut self.developer_mode, developer_label);
                         });
-                        crate::app::media_diagnostics::settings(ui, self.locale == Locale::Chinese);
                         if self.developer_mode {
                             self.diagnostics.show_developer_settings(ui, self.locale);
                         } else {
@@ -1176,6 +1177,7 @@ mod tests {
         (
             MoqCastApp {
                 page: Page::Nearby,
+                format: Default::default(),
                 relay_ui: Default::default(),
                 relay_audio_opt_in: None,
                 locale: Locale::English,
@@ -2004,7 +2006,9 @@ mod tests {
         click(&ctx, &mut app, size, start.center());
         assert!(matches!(
             commands.try_recv(),
-            Ok(RuntimeCommand::ShareScreen)
+            Ok(RuntimeCommand::ShareScreen(
+                crate::video_format::VideoFormat::H264
+            ))
         ));
     }
     #[test]

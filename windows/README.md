@@ -6,7 +6,7 @@
 
 界面由 shared-ui 内嵌 Noto Sans SC，统一中文与英文正文，默认字重400；等宽日志保留等宽字体并使用中文后备。字体与 SIL Open Font License 见 `../shared/ui/assets/fonts/`。
 
-屏幕发布使用上游 moq-video 的 Windows Graphics Capture（WGC）与 H.264。WGC 要求 Windows 10 2004（build 19041）或更新系统及受支持的图形设备；旧系统会明确拒绝采集，不回退到 Desktop Duplication/GDI。默认兼容模式保持显示器原生尺寸，最长边不超过 1920，并由 `Auto` 优先选择 Media Foundation、在硬件 encoder 打开失败时尝试 OpenH264；该兼容规则不新增宽高比限制。可选的原生 QHD 模式当前只接受横屏 2560x1440，并强制使用硬件 H.264；应用在开始共享时验证显示器尺寸和 encoder，失败会明确结束本次发布，绝不降级到 OpenH264。当前应用策略仍不提供竖屏 QHD、4K 或缩放模式；更换采集后端不自动扩大已验证的编码策略。
+屏幕发布使用 moq-video 的 Windows Graphics Capture（WGC）。开播时默认使用 H.264，可为本场共享选择 H.265。WGC 要求 Windows 10 2004（build 19041）或更新系统及受支持的图形设备；旧系统会明确拒绝采集，不回退到 Desktop Duplication/GDI。默认兼容模式保持显示器原生尺寸，最长边不超过 1920，并由 `Auto` 优先选择 Media Foundation、在 H.264 硬件 encoder 打开失败时尝试 OpenH264；该兼容规则不新增宽高比限制。可选的原生 QHD 模式当前只接受横屏 2560x1440，并要求所选格式具有可用的硬件编码器；应用在开始共享时验证显示器尺寸和 encoder，失败会明确结束本次发布，绝不降级到 OpenH264。当前应用策略仍不提供竖屏 QHD、4K 或缩放模式；更换采集后端不自动扩大已验证的编码策略。
 
 系统音频只采集默认 render endpoint 的 WASAPI loopback，不申请或采集麦克风；PCM 被规范化为 48 kHz stereo Opus，并与视频共享 publication Clock。音频采集或编码失败只更新独立音频状态，不结束视频发布。首版安全支持 mono/stereo mix format，多声道输出设备会明确标为不支持而不会按未知 channel mask 静默下混。
 
@@ -16,7 +16,7 @@ WGC 后端已合入 moq-dev main，鼠标由 WGC 的 cursor 设置控制。无�
 
 当前编码尺寸策略只在开始共享时按来源的当前原生尺寸验证。固定的 `moq-video` 会在窗口尺寸变化后于内部重开 WGC 和编码器，但没有向应用暴露重新校验动态尺寸的回调；因此本版本不承诺 resize 后仍持续满足 1920/QHD 上限，也不提供自动缩放。如需强制动态尺寸上限，需要另行评估下层尺寸约束或缩放支持，不能仅靠选源 UI 保证。
 
-依赖固定到 moq-dev main `f8215bc47199b48512d805ae9fc710cc6586de51`，manifest、Cargo.lock 与构建来源保持一致。采集接入上游 `encode::Capture`，实时播放从最新缓存组开始，保留音视频 80ms、纯视频 0ms 的 freshness budget。新基线仍需真机验证。已确认单显示器 Windows 11 25H2 整屏采集正常且鼠标可见；静止画面持续交付、首帧等待竞态、颜色、窗口关闭/最小化/恢复/resize、重复共享及混合 GPU 场景仍需相应真机验证。升级采集后端后请重新确认目标来源，旧 display/window id 不保证对应同一来源。
+依赖固定到 moq-dev main `f8215bc47199b48512d805ae9fc710cc6586de51`，manifest、Cargo.lock 与构建来源保持一致。Windows 通过 Cargo patch 复用同基线的 `../linux/vendor/moq-video`；Media Foundation 解码器先协商输入及 NV12 输出类型，再开始流处理。缺少 HEVC 后端时，观看端自动尝试同一目录中的其他支持轨。采集接入上游 `encode::Capture`，实时播放从最新缓存组开始，保留音视频 80ms、纯视频 0ms 的 freshness budget。新基线仍需真机验证。已确认单显示器 Windows 11 25H2 整屏采集正常且鼠标可见；静止画面持续交付、首帧等待竞态、颜色、窗口关闭/最小化/恢复/resize、重复共享及混合 GPU 场景仍需相应真机验证。升级采集后端后请重新确认目标来源，旧 display/window id 不保证对应同一来源。
 
 ## 启动桌面端
 

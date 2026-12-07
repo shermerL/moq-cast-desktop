@@ -9,6 +9,11 @@ per-selection restore tokens, cancellation-safe grant storage and older Portal
 source-type compatibility, and the X11 MIT-SHM/event-update backend (PR #4749).
 Those implementations now come directly from upstream, rather than backports.
 
+The Windows application also uses this fixed-revision copy. Its Media Foundation
+decoder negotiates the input frame size and NV12 output type before starting
+the transform. This backports the negotiation fix from moq-dev/moq
+`65b1080a506d11859da5dd3f1bb433a08e673718` (#9449) to the pinned decode API.
+
 The retained Linux product patches are:
 
 - The PipeWire portal client uses ashpd's async-io backend. AccessKit also

@@ -237,10 +237,7 @@ pub(crate) fn player_info_snapshot<'a>(
             .width
             .zip(view.height)
             .or_else(|| observed.as_ref().and_then(|r| r.dimensions)),
-        video_codec: view
-            .video_codec
-            .as_deref()
-            .or_else(|| observed.as_ref().and_then(|r| r.codec)),
+        video_codec: view.video_codec.as_deref(),
         decoder: observed
             .as_ref()
             .map_or(view.decoder.as_deref(), |r| r.backend),
