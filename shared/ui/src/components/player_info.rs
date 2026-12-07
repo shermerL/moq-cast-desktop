@@ -692,10 +692,7 @@ mod tests {
 
     #[test]
     fn playback_format_labels_show_the_codec_family() {
-        for (codec, label) in [
-            ("avc3.640015", "H.264"),
-            ("hev1.1.6.L60.90", "H.265"),
-        ] {
+        for (codec, label) in [("avc3.640015", "H.264"), ("hev1.1.6.L60.90", "H.265")] {
             assert_eq!(video_format(codec), label);
         }
     }

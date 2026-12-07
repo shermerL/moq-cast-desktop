@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::watch_session::{WatchSession, WatchStop};
-use moq_mux::catalog::Stream;
 use moq_tokio::moq_net;
 use moqcast_playback_stats::DecoderCounter;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -84,18 +83,21 @@ impl VideoSelection {
         broadcast: &moq_tokio::moq_net::broadcast::Consumer,
         max_age: std::time::Duration,
         video: &hang::catalog::Video,
-        excluded: &video_tracks::Exclusions,
-    ) -> anyhow::Result<moq_video::decode::Consumer> {
+        excluded: &mut video_tracks::Exclusions,
+    ) -> anyhow::Result<Option<moq_video::decode::Consumer>> {
         let mut options = moq_video::decode::Options::new();
         options.start = moq_video::decode::Start::Latest;
         options.max_delay = max_age;
         options.decoder.output = moq_video::Output::Cpu;
-        let (name, decoder) =
-            video_tracks::open(video, &self.name, excluded, broadcast, session, options).await?;
+        let Some((name, decoder)) =
+            video_tracks::open(video, &self.name, excluded, broadcast, session, options).await?
+        else {
+            return Ok(None);
+        };
         if name != self.name {
             *self = Self::from_catalog(video.clone(), Some(name)).expect("opened rendition");
         }
-        Ok(decoder)
+        Ok(Some(decoder))
     }
 }
 
@@ -188,7 +190,7 @@ fn accept_audio_update(
 enum VideoEvent {
     Frame(moq_video::Frame),
     Ended,
-    DecoderRejected(String),
+    DecoderRejected { error: String, recoverable: bool },
     Failed(String),
 }
 
@@ -204,7 +206,7 @@ fn video_event_disposition(event: &VideoEvent) -> VideoEventDisposition {
     match event {
         VideoEvent::Frame(_) => VideoEventDisposition::Frame,
         VideoEvent::Ended => VideoEventDisposition::WaitForCatalog,
-        VideoEvent::DecoderRejected(_) => VideoEventDisposition::TryAlternative,
+        VideoEvent::DecoderRejected { .. } => VideoEventDisposition::TryAlternative,
         VideoEvent::Failed(_) => VideoEventDisposition::FailOwner,
     }
 }
@@ -245,10 +247,14 @@ impl VideoTask {
                     Ok(None) => VideoEvent::Ended,
                     Err(error) => {
                         let rejected = !decoded_any && video_tracks::decoder_rejected(&error);
+                        let recoverable = matches!(error, moq_video::Error::Codec(_));
                         let message = error.to_string();
                         failed.send_replace(Some(message.clone()));
                         if rejected {
-                            VideoEvent::DecoderRejected(message)
+                            VideoEvent::DecoderRejected {
+                                error: message,
+                                recoverable,
+                            }
                         } else {
                             VideoEvent::Failed(message)
                         }
@@ -324,7 +330,7 @@ pub(super) async fn run(
 ) -> anyhow::Result<Option<WatchStop>> {
     let session = &watch.media;
     let view_generation = session.generation();
-    let mut catalog = tokio::select! {
+    let catalog = tokio::select! {
         biased;
         reason = wait_for_cancel(&mut cancel) => return reason.map(Some),
         result = moq_mux::catalog::Consumer::<()>::new(
@@ -332,6 +338,7 @@ pub(super) async fn run(
             moq_mux::catalog::CatalogFormat::Hang,
         ) => result?,
     };
+    let mut catalog = video_tracks::WatchCatalog::new(catalog, watch.source);
     let first = tokio::select! {
         biased;
         reason = wait_for_cancel(&mut cancel) => return reason.map(Some),
@@ -358,23 +365,27 @@ pub(super) async fn run(
         let decoder = tokio::select! {
             biased;
             reason = wait_for_cancel(&mut cancel) => return reason.map(Some),
-            result = video.decoder(session, &broadcast, video_max_age, &latest.video, &excluded_tracks) => result?,
+            result = video.decoder(session, &broadcast, video_max_age, &latest.video, &mut excluded_tracks) => result?,
         };
-        tracing::info!(
-            view_generation,
-            decoder_generation = frames_sequence.decoder_generation,
-            decoder = decoder.name(),
-            track = %video.name,
-            "remote video decoder opened"
-        );
-        let counter = watch.stats.decoder(frames_sequence.decoder_generation);
-        decoder_name = Some(decoder.name().to_owned());
-        video_task = Some(VideoTask::spawn(
-            frames_sequence.decoder_generation,
-            decoder,
-            counter,
-            &video_updates_tx,
-        ));
+        if let Some(decoder) = decoder {
+            tracing::info!(
+                view_generation,
+                decoder_generation = frames_sequence.decoder_generation,
+                decoder = decoder.name(),
+                track = %video.name,
+                "remote video decoder opened"
+            );
+            let counter = watch.stats.decoder(frames_sequence.decoder_generation);
+            decoder_name = Some(decoder.name().to_owned());
+            video_task = Some(VideoTask::spawn(
+                frames_sequence.decoder_generation,
+                decoder,
+                counter,
+                &video_updates_tx,
+            ));
+        } else {
+            selection.video = None;
+        }
     } else {
         tracing::debug!(
             view_generation,
@@ -505,10 +516,14 @@ pub(super) async fn run(
                                 tracing::debug!(view_generation, decoder_generation = frames_sequence.decoder_generation, %error, "replaced decoder ended with an error");
                             }
                             frames_sequence.replace_decoder();
-                            let decoder = tokio::select! {
+                            let Some(decoder) = (tokio::select! {
                                 biased;
                                 reason = wait_for_cancel(&mut cancel) => break reason.map(Some),
-                                result = video.decoder(session, &broadcast, video_max_age, &latest.video, &excluded_tracks) => result?,
+                                result = video.decoder(session, &broadcast, video_max_age, &latest.video, &mut excluded_tracks) => result?,
+                            }) else {
+                                next.video = None;
+                                selection = next;
+                                continue;
                             };
                             tracing::info!(
                                 view_generation,
@@ -579,9 +594,18 @@ pub(super) async fn run(
                             reselect = true;
                         }
                         VideoEventDisposition::TryAlternative => {
-                            let VideoEvent::DecoderRejected(error) = event else { unreachable!("startup rejection carries an error") };
-                            let Some(video) = &selection.video else { anyhow::bail!(error); };
-                            if !video_tracks::try_alternative(&latest.video, &video.name, &mut excluded_tracks) { anyhow::bail!(error); }
+                            let VideoEvent::DecoderRejected { error, recoverable } = event else { unreachable!("startup rejection carries an error") };
+                            // The reader has delivered its terminal result; its failure
+                            // belongs to this configuration, not a later catalog revision.
+                            drop(video_task.take());
+                            if let Some(video) = &selection.video {
+                                video_tracks::reject(&mut excluded_tracks, &video.name, &video.config, recoverable);
+                                if !video_tracks::can_recover(&excluded_tracks)
+                                    && video_tracks::candidate(&latest.video, None, &excluded_tracks).is_none()
+                                {
+                                    anyhow::bail!(error);
+                                }
+                            }
                             tracing::debug!(%error, "trying another rendition after decoder startup failed");
                             reselect = true;
                         }
@@ -642,7 +666,7 @@ mod tests {
         let mut producer = Producer::new(broadcast, catalog, rendition).unwrap();
         let mut encoder = Encoder::new(&config).unwrap();
         let stats = PlaybackStats::default();
-        let session = WatchSession::new(3, moqcast_diagnostics::media::WatchSource::Nearby, &stats);
+        let session = WatchSession::new(3, moqcast_diagnostics::media::WatchSource::Relay, &stats);
         stats.set_sampling(3, true);
         let (cancel, cancelled) = watch::channel(None);
         let (events, mut received) = mpsc::channel(8);

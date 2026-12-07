@@ -195,7 +195,58 @@ async fn live_catalog_eof_and_withdrawal_keep_one_recovery_in_either_order() -> 
 }
 
 #[tokio::test]
-async fn live_video_eof_selects_the_alternative_without_a_new_catalog_update() -> anyhow::Result<()>
+async fn rejected_only_track_recovers_in_the_same_watch_generation() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut watch = Watch::new();
+        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        let mut video = video_track(&broadcast, &catalog, "screen", 160).await?;
+        let valid = catalog.snapshot().video.renditions["screen"].clone();
+        let incomplete = hang::catalog::VideoConfig::new("hvc1.1.6.L30.B0".parse::<hang::catalog::VideoCodec>()?);
+        catalog.mutate(|c| { c.video.renditions.insert("screen".into(), incomplete); })?;
+        let generation = watch.snapshot.begin_watch("", PATH).unwrap();
+        watch.player.start(
+            generation.value(),
+            playback::WatchBroadcast {
+                source: WatchSource::Relay,
+                path: PATH.into(),
+                consumer: broadcast.consume(),
+            },
+            watch.events.clone(),
+            watch.frames.clone(),
+            Arc::new(|| {}),
+        );
+        // Audio state gives each update a deterministic acknowledgement on the real owner.
+        watch.until(|e| matches!(e, PlaybackEvent::Audio { snapshot, .. } if snapshot.phase == playback::AudioPhase::NoAudio)).await;
+        catalog.mutate(|c| {
+            c.video.renditions.get_mut("screen").unwrap().bitrate = Some(1_000_000);
+            c.audio.renditions.insert("pcm".into(), hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 2));
+        })?;
+        watch.until(|e| matches!(e, PlaybackEvent::Audio { snapshot, .. } if snapshot.phase == playback::AudioPhase::Failed)).await;
+        assert!(watch.frames.borrow().is_none());
+        catalog.mutate(|c| { c.video.renditions.insert("screen".into(), valid); })?;
+        publish_frames(&mut video, 160).await?;
+        watch.until(|e| matches!(e, PlaybackEvent::Started { .. })).await;
+        let frame = watch.frames.borrow().clone().unwrap();
+        assert_eq!(frame.identity.view_generation, generation.value());
+        assert_eq!(frame.identity.decoder_generation, 2);
+        assert_eq!((frame.display_width, frame.display_height), (160, 96));
+        video.finish()?;
+        watch.until(|e| matches!(e, PlaybackEvent::VideoCleared { .. })).await;
+        // Changing the advertised dimensions must not bring a finished track back.
+        catalog.mutate(|c| { c.video.renditions.get_mut("screen").unwrap().coded_width = Some(192); })?;
+        let mut other = video_track(&broadcast, &catalog, "z-other", 192).await?;
+        publish_frames(&mut other, 192).await?;
+        watch.until(|e| matches!(e, PlaybackEvent::VideoChanged { width: 192, .. })).await;
+        assert_eq!(watch.frames.borrow().as_ref().unwrap().identity.decoder_generation, 3);
+        stop_watch(&mut watch.snapshot, &mut watch.player, &watch.frames).await;
+        watch.directory.stop().await.map_err(anyhow::Error::msg)?;
+        Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn relay_video_eof_selects_the_alternative_without_a_new_catalog_update() -> anyhow::Result<()>
 {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut watch = Watch::new();
@@ -211,7 +262,18 @@ async fn live_video_eof_selects_the_alternative_without_a_new_catalog_update() -
                 .renditions
                 .insert("middle-disabled".into(), disabled);
         })?;
-        let generation = watch.start(&mut broadcast).await?;
+        let generation = watch.snapshot.begin_watch("", PATH).unwrap();
+        watch.player.start(
+            generation.value(),
+            playback::WatchBroadcast {
+                source: WatchSource::Relay,
+                path: PATH.into(),
+                consumer: broadcast.consume(),
+            },
+            watch.events.clone(),
+            watch.frames.clone(),
+            Arc::new(|| {}),
+        );
         publish_frames(&mut first, 160).await?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Started { .. }))
