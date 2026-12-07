@@ -357,6 +357,10 @@ impl Publication {
             crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
             #[cfg(feature = "software-codecs")]
             crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
+            #[cfg(feature = "software-codecs")]
+            crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
+            #[cfg(feature = "software-codecs")]
+            crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
         };
         encode.kind = moq_video::encode::Kind::Auto;
 

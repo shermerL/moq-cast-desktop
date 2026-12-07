@@ -75,7 +75,7 @@ impl Record {
     /// A known implementation class. A platform wrapper alone cannot establish execution.
     pub fn execution(&self) -> Option<&'static str> {
         match self.backend? {
-            "openh264" | "vpx" | "libaom" => Some("software"),
+            "openh264" | "vpx" | "libaom" | "libvpx" => Some("software"),
             "nvenc" | "nvdec" | "vaapi" => Some("hardware"),
             // The publishing SDK enumerates hardware MFTs. Accepting a D3D manager
             // on the decode side supplies no per-session acceleration verdict.
@@ -147,6 +147,7 @@ impl History {
                 "openh264",
                 "vpx",
                 "libaom",
+                "libvpx",
                 "videotoolbox",
                 "mediafoundation",
                 "nvenc",
@@ -211,6 +212,8 @@ impl Session {
                 Some("avc1" | "avc3" | "H264") => Some("H.264"),
                 Some("hev1" | "hvc1") => Some("H.265"),
                 Some("av01" | "AV1") => Some("AV1"),
+                Some("vp8" | "vp08" | "VP8") => Some("VP8"),
+                Some("vp9" | "vp09" | "VP9") => Some("VP9"),
                 _ if codec == "H.264" => Some("H.264"),
                 _ if codec == "H.265" => Some("H.265"),
                 _ => None,
@@ -428,8 +431,10 @@ mod tests {
         let running = ExportRequest::new(temp.path().join("running.zip"));
         old.stopped();
         let first = Session::watch(11, WatchSource::Nearby);
-        first.format("av01.0.04M.08", None);
-        assert_eq!(watch_record(11).unwrap().codec, Some("AV1"));
+        for (codec, expected) in [("av01.0.04M.08", "AV1"), ("vp8", "VP8"), ("vp09.00", "VP9")] {
+            first.format(codec, None);
+            assert_eq!(watch_record(11).unwrap().codec, Some(expected));
+        }
         tracing::dispatcher::with_default(&subscriber, || {
             first.decoder_span().in_scope(|| {
                 tracing::warn!(target:"moq_video::decode::backend",

@@ -1,8 +1,9 @@
-//! Low-delay AV1 sessions owned by the SDK encoder or decoder worker.
+//! Low-delay libaom/libvpx sessions owned by the SDK encoder or decoder worker.
 use crate::{Color, Error, Frame, I420, Size, Surface, decode, encode};
 use bytes::Bytes;
 use moq_net::Timestamp;
 use std::{
+	borrow::Cow,
 	ffi::{c_int, c_void},
 	ptr::{self, NonNull},
 	slice,
@@ -28,6 +29,7 @@ struct Picture {
 
 unsafe extern "C" {
 	fn desktop_encoder(
+		codec: c_int,
 		width: u32,
 		height: u32,
 		num: c_int,
@@ -47,11 +49,13 @@ unsafe extern "C" {
 
 struct Session {
 	ctx: NonNull<c_void>,
+	name: &'static str,
 }
 impl Session {
-	fn new(ctx: *mut c_void) -> Result<Self, Error> {
-		let ctx = NonNull::new(ctx).ok_or_else(|| Error::Codec(anyhow::anyhow!("libaom initialization failed")))?;
-		Ok(Self { ctx })
+	fn new(ctx: *mut c_void, family: c_int) -> Result<Self, Error> {
+		let name = if family == 0 { "libaom" } else { "libvpx" };
+		let ctx = NonNull::new(ctx).ok_or_else(|| Error::Codec(anyhow::anyhow!("{name} initialization failed")))?;
+		Ok(Self { ctx, name })
 	}
 }
 impl Drop for Session {
@@ -67,12 +71,17 @@ fn kbps(bits: u64) -> Result<u32, Error> {
 pub(crate) struct Encoder {
 	session: Session,
 	index: i64,
+	vp8: bool,
+	color: Color,
 }
 impl Encoder {
 	pub(crate) fn open(config: &encode::Config) -> Result<Box<dyn encode::backend::Backend>, Error> {
-		if config.codec != encode::Codec::Av1 {
-			return Err(Error::Unsupported("libaom encoder requires AV1".into()));
-		}
+		let family = match config.codec {
+			encode::Codec::Av1 => 0,
+			encode::Codec::Vp8 => 1,
+			encode::Codec::Vp9 => 2,
+			_ => return Err(Error::Unsupported("software encoder codec".into())),
+		};
 		let encode::Gop::Keyframe { interval } = config.gop;
 		let rate = |value| {
 			i32::try_from(value).map_err(|_| Error::Unsupported("Software encoder framerate exceeds i32".into()))
@@ -85,6 +94,7 @@ impl Encoder {
 		};
 		let ctx = unsafe {
 			desktop_encoder(
+				family,
 				config.width,
 				config.height,
 				rate(config.framerate.numerator())?,
@@ -96,14 +106,29 @@ impl Encoder {
 			)
 		};
 		Ok(Box::new(Self {
-			session: Session::new(ctx)?,
+			session: Session::new(ctx, family)?,
 			index: 0,
+			vp8: family == 1,
+			color,
 		}))
 	}
 }
 impl encode::backend::Backend for Encoder {
 	fn encode(&mut self, frame: &Frame, cut: bool) -> Result<Vec<encode::Encoded>, Error> {
-		let input = frame.surface.to_i420()?;
+		// VP8 specifies BT.601 studio range. Capture may supply full range or BT.709.
+		let input = if self.vp8 && frame.surface.color().unwrap_or(self.color) != Color::Bt601Limited {
+			let mut conversion = crate::convert::Config::new();
+			conversion.color = Some(frame.surface.color().unwrap_or(self.color));
+			let rgba = frame.surface.to_rgba(&conversion)?;
+			Cow::Owned(I420::from_rgba_in(
+				rgba.data(),
+				rgba.stride() as u32,
+				frame.size(),
+				Color::Bt601Limited,
+			)?)
+		} else {
+			frame.surface.to_i420()?
+		};
 		let mut packet = Packet::default();
 		// The front end checks frame size against the encoder. I420 owns packed even-sized planes.
 		let status = unsafe {
@@ -118,7 +143,7 @@ impl encode::backend::Backend for Encoder {
 		if status != 0 {
 			return Err(Error::Codec(anyhow::anyhow!(
 				"{} failed to encode frame {}",
-				self.name(),
+				self.session.name,
 				self.index
 			)));
 		}
@@ -132,7 +157,10 @@ impl encode::backend::Backend for Encoder {
 	}
 	fn set_bitrate(&mut self, bits: u64) -> Result<(), Error> {
 		if unsafe { desktop_bitrate(self.session.ctx.as_ptr(), kbps(bits)?) } != 0 {
-			return Err(Error::Codec(anyhow::anyhow!("{} refused bitrate {bits}", self.name())));
+			return Err(Error::Codec(anyhow::anyhow!(
+				"{} refused bitrate {bits}",
+				self.session.name
+			)));
 		}
 		Ok(())
 	}
@@ -147,7 +175,7 @@ impl encode::backend::Backend for Encoder {
 		true
 	}
 	fn name(&self) -> &'static str {
-		"libaom"
+		self.session.name
 	}
 }
 
@@ -157,13 +185,13 @@ impl Decoder {
 		if codec != decode::Codec::Av1 {
 			return Err(Error::UnsupportedCodec(format!("{codec:?}")));
 		}
-		Ok(Box::new(Self(Session::new(unsafe { desktop_av1_decoder() })?)))
+		Ok(Box::new(Self(Session::new(unsafe { desktop_av1_decoder() }, 0)?)))
 	}
 }
 impl decode::backend::Backend for Decoder {
 	fn decode(&mut self, data: Bytes, timestamp: Timestamp, _: bool) -> Result<Vec<Frame>, Error> {
 		if data.is_empty() {
-			return Err(Error::Codec(anyhow::anyhow!("empty {} access unit", self.name())));
+			return Err(Error::Codec(anyhow::anyhow!("empty {} access unit", self.0.name)));
 		}
 		let size = u32::try_from(data.len())
 			.map_err(|_| Error::Codec(anyhow::anyhow!("access unit exceeds codec size limit")))?;
@@ -171,7 +199,7 @@ impl decode::backend::Backend for Decoder {
 		if status != 0 {
 			return Err(Error::Codec(anyhow::anyhow!(
 				"{} decode failed ({status})",
-				self.name()
+				self.0.name
 			)));
 		}
 		let mut frames = Vec::new();
@@ -184,7 +212,7 @@ impl decode::backend::Backend for Decoder {
 				_ => {
 					return Err(Error::UnsupportedCodec(format!(
 						"{} requires 8-bit I420 output",
-						self.name()
+						self.0.name
 					)));
 				}
 			}
@@ -197,7 +225,7 @@ impl decode::backend::Backend for Decoder {
 				let height = (pic.height / subsample) as usize;
 				let stride = usize::try_from(pic.strides[i]).unwrap_or(0);
 				if pic.planes[i].is_null() || stride < width {
-					return Err(Error::Codec(anyhow::anyhow!("invalid {} plane {i}", self.name())));
+					return Err(Error::Codec(anyhow::anyhow!("invalid {} plane {i}", self.0.name)));
 				}
 				// Codec owns each padded plane until its next decode. Copy only the visible rows.
 				for y in 0..height {
@@ -215,7 +243,7 @@ impl decode::backend::Backend for Decoder {
 		Ok(Vec::new())
 	}
 	fn name(&self) -> &str {
-		"libaom"
+		self.0.name
 	}
 }
 

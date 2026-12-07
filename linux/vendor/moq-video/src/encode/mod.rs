@@ -1,7 +1,7 @@
 //! Encode captured video and publish it as a moq video track.
 //!
 //! Select a format with [`Codec`]. The `software-codecs` feature adds
-//! libaom AV1 encoding alongside the platform H.264/H.265 backends.
+//! libaom AV1 and libvpx VP8/VP9 encoding alongside the platform H.264/H.265 backends.
 //!
 //! Entry points, high to low level:
 //! - `publish_capture` captures and publishes a webcam (turnkey). Requires the

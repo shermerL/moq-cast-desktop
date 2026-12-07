@@ -49,6 +49,10 @@ async fn watch_card(viewer: &RuntimeOwner, path: &str, format: VideoFormat) -> a
         VideoFormat::H265 => codec.starts_with("hev") || codec.starts_with("hvc"),
         #[cfg(feature = "software-codecs")]
         VideoFormat::Av1 => codec.starts_with("av01"),
+        #[cfg(feature = "software-codecs")]
+        VideoFormat::Vp8 => codec.starts_with("vp8"),
+        #[cfg(feature = "software-codecs")]
+        VideoFormat::Vp9 => codec.starts_with("vp09"),
         VideoFormat::H264 => codec.starts_with("avc"),
     };
     anyhow::ensure!(matches_format, "requested {format:?}, decoded {codec}");
@@ -90,6 +94,10 @@ fn native_codec_window_roundtrip() -> anyhow::Result<()> {
         "H265" => VideoFormat::H265,
         #[cfg(feature = "software-codecs")]
         "AV1" => VideoFormat::Av1,
+        #[cfg(feature = "software-codecs")]
+        "VP8" => VideoFormat::Vp8,
+        #[cfg(feature = "software-codecs")]
+        "VP9" => VideoFormat::Vp9,
         "H264" => VideoFormat::H264,
         _ => anyhow::bail!("unknown or unavailable MOQCAST_TEST_CODEC"),
     };

@@ -6,7 +6,7 @@
 
 界面由 shared-ui 内嵌 Noto Sans SC，统一中文与英文正文，默认字重400；等宽日志保留等宽字体并使用中文后备。字体与 SIL Open Font License 见 `../shared/ui/assets/fonts/`。
 
-屏幕发布使用 moq-video 的 Windows Graphics Capture（WGC）。开播时默认使用 H.264，可为本场共享选择 H.265 或 AV1。WGC 要求 Windows 10 2004（build 19041）或更新系统及受支持的图形设备；旧系统会明确拒绝采集，不回退到 Desktop Duplication/GDI。默认兼容模式保持显示器原生尺寸，最长边不超过 1920，并由 `Auto` 优先选择 Media Foundation、在 H.264 硬件 encoder 打开失败时尝试 OpenH264；该兼容规则不新增宽高比限制。可选的原生 QHD 模式当前只接受横屏 2560x1440，并要求所选格式具有可用的硬件编码器；应用在开始共享时验证显示器尺寸和 encoder，失败会明确结束本次发布，绝不降级到 OpenH264。当前应用策略仍不提供竖屏 QHD、4K 或缩放模式；更换采集后端不自动扩大已验证的编码策略。
+屏幕发布使用 moq-video 的 Windows Graphics Capture（WGC）。开播时默认使用 H.264，可为本场共享选择 H.265、AV1、VP8 或 VP9。WGC 要求 Windows 10 2004（build 19041）或更新系统及受支持的图形设备；旧系统会明确拒绝采集，不回退到 Desktop Duplication/GDI。默认兼容模式保持显示器原生尺寸，最长边不超过 1920，并由 `Auto` 优先选择 Media Foundation、在 H.264 硬件 encoder 打开失败时尝试 OpenH264；该兼容规则不新增宽高比限制。可选的原生 QHD 模式当前只接受横屏 2560x1440，并要求所选格式具有可用的硬件编码器；应用在开始共享时验证显示器尺寸和 encoder，失败会明确结束本次发布，绝不降级到 OpenH264。当前应用策略仍不提供竖屏 QHD、4K 或缩放模式；更换采集后端不自动扩大已验证的编码策略。
 
 系统音频只采集默认 render endpoint 的 WASAPI loopback，不申请或采集麦克风；PCM 被规范化为 48 kHz stereo Opus，并与视频共享 publication Clock。音频采集或编码失败只更新独立音频状态，不结束视频发布。首版安全支持 mono/stereo mix format，多声道输出设备会明确标为不支持而不会按未知 channel mask 静默下混。
 
@@ -77,7 +77,7 @@ Mac 主机上的 UI/状态测试不覆盖 Windows WGC、WASAPI、GPU 或原生�
 
 ## 软件视频格式构建
 
-默认构建把 libaom 3.14.1（AV1）静态链接进应用。H.264 仍是默认共享格式。编译时先按目标安装静态库，并在同一 shell 中载入环境。
+默认构建把 libaom 3.14.1（AV1）和 libvpx 1.16.0（VP8、VP9）静态链接进应用。H.264 仍是默认共享格式。编译时先按目标安装静态库，并在同一 shell 中载入环境。
 
 在能找到 MSBuild、CMake、GNU make、NASM 和 Perl 的 MSYS2 shell 中运行。
 

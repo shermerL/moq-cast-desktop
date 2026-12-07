@@ -156,23 +156,21 @@ fn describes_frame(err: vpx_codec_err_t) -> bool {
 	err == vpx_codec_err_t::VPX_CODEC_CORRUPT_FRAME
 }
 
-/// The color space libvpx reports for a picture, when [`Color`] can name it.
-fn color(codec: Codec, img: &vpx_image_t) -> Option<Color> {
-	let full = img.range == vpx_color_range::VPX_CR_FULL_RANGE;
-	match (codec, img.cs) {
-		// VP8 defines one color space (RFC 6386 section 9.2): BT.601, studio
-		// swing. libvpx leaves `cs` unset for it.
-		(Codec::Vp8, _) => Some(Color::Bt601Limited),
-		(_, vpx_color_space::VPX_CS_BT_601 | vpx_color_space::VPX_CS_SMPTE_170) => Some(match full {
-			true => Color::Bt601Full,
-			false => Color::Bt601Limited,
-		}),
-		(_, vpx_color_space::VPX_CS_BT_709) => Some(match full {
-			true => Color::Bt709Full,
-			false => Color::Bt709Limited,
-		}),
-		_ => None,
+/// Preserve the signalled range; infer a matrix only when VP9 leaves it unspecified.
+fn color(codec: Codec, img: &vpx_image_t) -> Result<Option<Color>, Error> {
+	// VP8 defines BT.601 studio swing (RFC 6386 section 9.2).
+	if codec == Codec::Vp8 {
+		return Ok(Some(Color::Bt601Limited));
 	}
+	let limited = img.range != vpx_color_range::VPX_CR_FULL_RANGE;
+	let matrix = match img.cs {
+		vpx_color_space::VPX_CS_BT_601 | vpx_color_space::VPX_CS_SMPTE_170 => Color::Bt601Limited,
+		vpx_color_space::VPX_CS_BT_709 => Color::Bt709Limited,
+		vpx_color_space::VPX_CS_UNKNOWN if limited => return Ok(None),
+		vpx_color_space::VPX_CS_UNKNOWN => Color::infer(Size::new(img.d_w, img.d_h)),
+		cs => return Err(Error::UnsupportedCodec(format!("unsupported VP9 color space {cs:?}"))),
+	};
+	Ok(Some(matrix.with_range(limited)))
 }
 
 /// Copies one decoded picture out of libvpx's frame buffer.
@@ -193,6 +191,7 @@ fn picture(codec: Codec, img: &vpx_image_t, timestamp: Timestamp) -> Result<Fram
 		)));
 	}
 
+	let color = color(codec, img)?;
 	let (w, h) = (size.width as usize, size.height as usize);
 	let mut data = vec![0u8; I420::len(size)?];
 	let (luma, chroma) = data.split_at_mut(w * h);
@@ -208,7 +207,7 @@ fn picture(codec: Codec, img: &vpx_image_t, timestamp: Timestamp) -> Result<Fram
 	}
 
 	let mut i420 = I420::new(size, data)?;
-	i420.color = color(codec, img);
+	i420.color = color;
 	Ok(Frame::new(Surface::I420(i420), timestamp))
 }
 
@@ -469,6 +468,21 @@ mod tests {
 		};
 		assert_eq!(color(&VP8_64), Some(Color::Bt601Limited));
 		assert_eq!(color(&VP9_64), None);
+	}
+
+	#[test]
+	fn vp9_preserves_unspecified_full_range_and_refuses_bt2020() {
+		let decode_color = |signal| {
+			let mut key = frames(VP9_64.ivf)[0].to_vec();
+			assert_eq!(&key[..4], &[0x82, 0x49, 0x83, 0x42]);
+			// Profile 0: the sync code is followed by three color-space bits and one range bit.
+			key[4] = (key[4] & 0x0f) | signal;
+			open(Codec::Vp9).decode(Bytes::from(key), at(0), true)
+		};
+		let full = decode_color(0x10).unwrap();
+		assert_eq!(full.len(), 1);
+		assert_eq!(full[0].surface.color(), Some(Color::Bt601Full));
+		assert!(matches!(decode_color(0xa0), Err(Error::UnsupportedCodec(_))));
 	}
 
 	/// A keyframe at a new size switches the decoder over without reopening it.

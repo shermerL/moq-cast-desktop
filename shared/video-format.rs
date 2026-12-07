@@ -6,6 +6,10 @@ pub enum VideoFormat {
     H265,
     #[cfg(feature = "software-codecs")]
     Av1,
+    #[cfg(feature = "software-codecs")]
+    Vp8,
+    #[cfg(feature = "software-codecs")]
+    Vp9,
 }
 
 impl VideoFormat {
@@ -14,6 +18,10 @@ impl VideoFormat {
         Self::H265,
         #[cfg(feature = "software-codecs")]
         Self::Av1,
+        #[cfg(feature = "software-codecs")]
+        Self::Vp8,
+        #[cfg(feature = "software-codecs")]
+        Self::Vp9,
     ];
     pub(crate) fn label(self) -> &'static str {
         match self {
@@ -21,6 +29,10 @@ impl VideoFormat {
             Self::H265 => "H.265",
             #[cfg(feature = "software-codecs")]
             Self::Av1 => "AV1",
+            #[cfg(feature = "software-codecs")]
+            Self::Vp8 => "VP8",
+            #[cfg(feature = "software-codecs")]
+            Self::Vp9 => "VP9",
         }
     }
 }

@@ -3,6 +3,7 @@
 //! Accepts raw [`Frame`]s and delegates the actual encode to a
 //! [`Backend`](super::backend::Backend) for the requested codec.
 //! H.264 and H.265 use Annex-B with in-band parameter sets. AV1 uses OBUs.
+//! VP8 and VP9 use coded frames.
 
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -28,6 +29,10 @@ pub enum Codec {
 	H265,
 	/// AV1 temporal units in low-overhead OBU format.
 	Av1,
+	/// VP8 coded frames.
+	Vp8,
+	/// VP9 coded frames.
+	Vp9,
 }
 
 /// Which encoder implementation to use. `#[non_exhaustive]` so new selection

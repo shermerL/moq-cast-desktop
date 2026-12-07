@@ -78,8 +78,11 @@ jobs:
         working-directory: .
         shell: pwsh
         run: |
+          $msbuild = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find MSBuild/Current/Bin/MSBuild.exe | Select-Object -First 1
+          if (!$msbuild) { throw "MSBuild is required" }
+          $env:Path = (Split-Path $msbuild) + ";" + $env:Path
           $env:MSYS2_PATH_TYPE = "inherit"
-          & C:/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm nasm'
+          & C:/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm make nasm diffutils perl'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & C:/msys64/usr/bin/bash.exe -lc 'cd "$(cygpath "$GITHUB_WORKSPACE")" && bash shared/software-codecs/prepare.sh x86_64-pc-windows-msvc "$(cygpath "$RUNNER_TEMP")/codec-build"'
           exit $LASTEXITCODE
@@ -191,7 +194,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p target/release/licenses
-          cp ../shared/software-codecs/licenses/libaom.txt target/release/licenses/
+          cp ../shared/software-codecs/licenses/libaom.txt ../shared/software-codecs/licenses/libvpx.txt target/release/licenses/
       - name: Upload Windows desktop app
         uses: actions/upload-artifact@v4
         with:
@@ -199,5 +202,6 @@ jobs:
           path: |
             windows/target/release/moqcast-windows.exe
             windows/target/release/licenses/libaom.txt
+            windows/target/release/licenses/libvpx.txt
           if-no-files-found: error
           retention-days: 14

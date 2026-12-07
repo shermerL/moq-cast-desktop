@@ -134,7 +134,7 @@ cargo +1.95.0 test --locked --release --lib app::video::tests::benchmark_gpu_pre
 
 ## 软件视频格式构建
 
-默认构建把 libaom 3.14.1（AV1）静态链接进应用。H.264 仍是默认共享格式。编译时先按目标安装静态库，并在同一 shell 中载入环境。
+默认构建把 libaom 3.14.1（AV1）和 libvpx 1.16.0（VP8、VP9）静态链接进应用。H.264 仍是默认共享格式。编译时先按目标安装静态库，并在同一 shell 中载入环境。
 
 Intel 切片将下列目标改为 `x86_64-apple-darwin` 并准备 NASM；两种架构分别构建。
 
