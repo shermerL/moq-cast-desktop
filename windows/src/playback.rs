@@ -518,10 +518,10 @@ impl Selection {
         let Some((name, config)) =
             video_tracks::candidate(&catalog.video, preferred, excluded_tracks)
         else {
+            if let Some(reason) = video_tracks::incompatible(&catalog.video, excluded_tracks) {
+                anyhow::bail!(reason);
+            }
             if !presented_video && !video_tracks::can_recover(excluded_tracks) {
-                if let Some(reason) = video_tracks::incompatible(&catalog.video) {
-                    anyhow::bail!(reason);
-                }
                 // Once a decoder has opened, an all-disabled update may be a
                 // gap between renditions, even before the first frame.
                 anyhow::ensure!(

@@ -111,8 +111,14 @@ pub(crate) fn candidate<'a>(
         })
 }
 
-pub(crate) fn incompatible(video: &Video) -> Option<String> {
+/// Called after selection found no candidate. Ended tracks are no longer an
+/// offer; a missing description is still an offer the publisher can complete.
+pub(crate) fn incompatible(video: &Video, excluded: &Exclusions) -> Option<String> {
+    if can_recover(excluded) {
+        return None;
+    }
     let formats: BTreeSet<_> = enabled_in_broadcast(video)
+        .filter(|(name, _)| !matches!(excluded.get(name.as_str()), Some(Exclusion::TrackEnded)))
         .map(|(_, config)| config.codec.to_string())
         .collect();
     if formats.is_empty() {
@@ -256,6 +262,26 @@ mod tests {
         config.codec = "hev1.1.6.L30.B0".parse().unwrap();
         reject(&mut excluded, "track", &config, true);
         assert!(!can_recover(&excluded));
+    }
+
+    #[test]
+    fn withdrawal_of_the_last_incomplete_offer_exposes_decoder_exhaustion() {
+        let mut before = Video::default();
+        let pending = VideoConfig::new("hvc1.1.6.L30.B0".parse::<VideoCodec>().unwrap());
+        let unavailable = VideoConfig::new("hev1.1.6.L30.B0".parse::<VideoCodec>().unwrap());
+        before.renditions.insert("A".to_owned(), pending);
+        before.renditions.insert("B".to_owned(), unavailable);
+        let mut excluded = Exclusions::new();
+        reject(&mut excluded, "A", &before.renditions["A"], true);
+        reject(&mut excluded, "B", &before.renditions["B"], false);
+        assert!(incompatible(&before, &excluded).is_none());
+        let mut next = before.clone();
+        next.renditions.remove("A");
+        refresh(&mut excluded, &before, &next);
+        assert!(candidate(&next, None, &excluded).is_none());
+        assert!(incompatible(&next, &excluded).unwrap().contains("hev1"));
+        excluded.insert("B".to_owned(), Exclusion::TrackEnded);
+        assert!(incompatible(&next, &excluded).is_none());
     }
 
     #[test]

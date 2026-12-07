@@ -621,7 +621,7 @@ async fn run_inner(
     let mut reselect = false;
     let mut selection = Selection::from_catalog(latest.clone(), None)?;
     if selection.video.is_none()
-        && let Some(reason) = video_tracks::incompatible(&latest.video)
+        && let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks)
     {
         anyhow::bail!(reason);
     }
@@ -787,7 +787,7 @@ async fn run_inner(
                     let mut available = latest.clone();
                     available.video.renditions.retain(|name, _| !excluded_tracks.contains_key(name));
                     let mut next = Selection::from_catalog(available, Some(&selection))?;
-                    if next.video.is_none() && !sequence.started && excluded_tracks.is_empty() && let Some(reason) = video_tracks::incompatible(&latest.video) { anyhow::bail!(reason); }
+                    if next.video.is_none() && let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks) { anyhow::bail!(reason); }
                     let changes = media_changes(&selection, &next, video_task.is_some());
                     if !changes.video && !changes.audio {
                         selection = next;

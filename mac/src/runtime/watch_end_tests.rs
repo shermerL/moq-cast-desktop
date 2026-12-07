@@ -72,6 +72,22 @@ impl Watch {
         Ok(generation)
     }
 
+    fn start_relay(&mut self, broadcast: &net::broadcast::Producer) -> Generation {
+        let generation = self.snapshot.begin_watch("", PATH).unwrap();
+        self.player.start(
+            generation.value(),
+            playback::WatchBroadcast {
+                source: WatchSource::Relay,
+                path: PATH.into(),
+                consumer: broadcast.consume(),
+            },
+            self.events.clone(),
+            self.frames.clone(),
+            Arc::new(|| {}),
+        );
+        generation
+    }
+
     async fn until(&mut self, expected: impl Fn(&PlaybackEvent) -> bool) {
         loop {
             let event = self.inbox.recv().await.unwrap();
@@ -204,18 +220,7 @@ async fn rejected_only_track_recovers_in_the_same_watch_generation() -> anyhow::
         let valid = catalog.snapshot().video.renditions["screen"].clone();
         let incomplete = hang::catalog::VideoConfig::new("hvc1.1.6.L30.B0".parse::<hang::catalog::VideoCodec>()?);
         catalog.mutate(|c| { c.video.renditions.insert("screen".into(), incomplete); })?;
-        let generation = watch.snapshot.begin_watch("", PATH).unwrap();
-        watch.player.start(
-            generation.value(),
-            playback::WatchBroadcast {
-                source: WatchSource::Relay,
-                path: PATH.into(),
-                consumer: broadcast.consume(),
-            },
-            watch.events.clone(),
-            watch.frames.clone(),
-            Arc::new(|| {}),
-        );
+        let generation = watch.start_relay(&broadcast);
         // Audio state gives each update a deterministic acknowledgement on the real owner.
         watch.until(|e| matches!(e, PlaybackEvent::Audio { snapshot, .. } if snapshot.phase == playback::AudioPhase::NoAudio)).await;
         catalog.mutate(|c| {
@@ -246,6 +251,53 @@ async fn rejected_only_track_recovers_in_the_same_watch_generation() -> anyhow::
 }
 
 #[tokio::test]
+async fn relay_removing_incomplete_track_reports_remaining_unsupported_offer() -> anyhow::Result<()>
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut watch = Watch::new();
+        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        let mut playing = video_track(&broadcast, &catalog, "playing", 160).await?;
+        watch.start_relay(&broadcast);
+        publish_frames(&mut playing, 160).await?;
+        watch
+            .until(|e| matches!(e, PlaybackEvent::Started { .. }))
+            .await;
+        let pending = hang::catalog::VideoConfig::new(
+            "hvc1.1.6.L30.B0".parse::<hang::catalog::VideoCodec>()?,
+        );
+        // An unrecognized codec is a definitively unsupported offer on every CI host.
+        let unsupported = hang::catalog::VideoConfig::new("fixture-codec".to_owned());
+        catalog.mutate(|c| {
+            c.video.renditions.remove("playing");
+            c.video.renditions.insert("pending".into(), pending);
+            c.video.renditions.insert("unsupported".into(), unsupported);
+        })?;
+        watch
+            .until(|e| matches!(e, PlaybackEvent::VideoCleared { .. }))
+            .await;
+        catalog.mutate(|c| {
+            c.video.renditions.remove("pending");
+        })?;
+        watch
+            .until(|e| matches!(e, PlaybackEvent::Ended { .. }))
+            .await;
+        assert!(
+            watch
+                .snapshot
+                .media_error
+                .as_deref()
+                .unwrap()
+                .contains("fixture-codec")
+        );
+        stop_watch(&mut watch.snapshot, &mut watch.player, &watch.frames).await;
+        watch.directory.stop().await.map_err(anyhow::Error::msg)?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn relay_video_eof_selects_the_alternative_without_a_new_catalog_update() -> anyhow::Result<()>
 {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -262,18 +314,7 @@ async fn relay_video_eof_selects_the_alternative_without_a_new_catalog_update() 
                 .renditions
                 .insert("middle-disabled".into(), disabled);
         })?;
-        let generation = watch.snapshot.begin_watch("", PATH).unwrap();
-        watch.player.start(
-            generation.value(),
-            playback::WatchBroadcast {
-                source: WatchSource::Relay,
-                path: PATH.into(),
-                consumer: broadcast.consume(),
-            },
-            watch.events.clone(),
-            watch.frames.clone(),
-            Arc::new(|| {}),
-        );
+        let generation = watch.start_relay(&broadcast);
         publish_frames(&mut first, 160).await?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Started { .. }))
