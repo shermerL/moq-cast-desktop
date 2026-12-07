@@ -107,6 +107,7 @@ pub(crate) enum PublicationFailure {
     NativeQhdSourceRequired,
     #[cfg(any(target_os = "windows", test))]
     NativeQhdUnavailable,
+    EncoderUnavailable,
     Unexpected,
 }
 
@@ -133,7 +134,10 @@ impl PublicationFailure {
             }
             #[cfg(any(target_os = "windows", test))]
             Self::NativeQhdUnavailable => {
-                "No hardware H.264 encoder could be opened for native QHD sharing."
+                "No hardware encoder could be opened for native QHD sharing."
+            }
+            Self::EncoderUnavailable => {
+                "No encoder could open for the selected video format and source."
             }
             Self::Unexpected => "Screen publication ended unexpectedly.",
         }
@@ -157,6 +161,7 @@ fn classify_publication_failure(
         (VideoEncodingPolicy::NativeQhdHardware, PublicationErrorKind::NoEncoder) => {
             PublicationFailure::NativeQhdUnavailable
         }
+        (_, PublicationErrorKind::NoEncoder) => PublicationFailure::EncoderUnavailable,
         (_, PublicationErrorKind::SourceUnavailable) => {
             PublicationFailure::CaptureSourceUnavailable
         }
@@ -544,6 +549,7 @@ impl ReadyPublication {
     pub(crate) async fn run(
         self,
         generation: u64,
+        format: crate::video_format::VideoFormat,
         system_audio: bool,
         audio_updates: tokio::sync::watch::Sender<Option<AudioStatusUpdate>>,
         ready: Option<impl std::future::Future<Output = ()>>,
@@ -556,7 +562,16 @@ impl ReadyPublication {
             capture.framerate = Some(moq_video::Rate::new(30, 1).expect("valid frame rate"));
 
             let mut encode = moq_video::encode::Options::default();
-            encode.codec = moq_video::encode::Codec::H264;
+            encode.codec = match format {
+                crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
+                crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+                #[cfg(feature = "software-codecs")]
+                crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
+                #[cfg(feature = "software-codecs")]
+                crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
+                #[cfg(feature = "software-codecs")]
+                crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
+            };
             encode.kind = self.plan.encoder.kind();
 
             tracing::info!(
@@ -565,7 +580,7 @@ impl ReadyPublication {
                 source_width = self.plan.info.width,
                 source_height = self.plan.info.height,
                 encoder_kind = self.plan.encoder.name(),
-                codec = "H.264",
+                codec = format.label(),
                 "screen publication requested"
             );
 
@@ -620,7 +635,7 @@ impl ReadyPublication {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (generation, system_audio, audio_updates, ready, stop);
+            let _ = (generation, format, system_audio, audio_updates, ready, stop);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }
@@ -1199,7 +1214,7 @@ mod tests {
     #[test]
     fn native_qhd_runtime_failure_is_explicit_and_does_not_claim_fallback() {
         let message = PublicationFailure::NativeQhdUnavailable.message();
-        assert!(message.contains("hardware H.264"));
+        assert!(message.contains("hardware encoder"));
         assert!(!message.contains("OpenH264"));
         assert_eq!(
             classify_publication_failure(
@@ -1220,7 +1235,7 @@ mod tests {
                 VideoEncodingPolicy::Compatible,
                 PublicationErrorKind::NoEncoder,
             ),
-            PublicationFailure::Unexpected
+            PublicationFailure::EncoderUnavailable
         );
         assert_eq!(
             classify_publication_failure(

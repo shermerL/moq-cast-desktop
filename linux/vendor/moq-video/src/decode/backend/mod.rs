@@ -106,6 +106,7 @@ pub(crate) trait Backend {
 /// The decode counterpart of [`encode::backend::NAMES`](crate::encode::NAMES),
 /// and platform-complete for the same reason.
 pub const NAMES: &[&str] = &[
+	"libaom",
 	"videotoolbox",
 	"mediafoundation",
 	"mediacodec",
@@ -171,6 +172,12 @@ const HARDWARE: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
+	#[cfg(feature = "software-codecs")]
+	Candidate {
+		name: "libaom",
+		supports: |c| matches!(c, Codec::Av1),
+		open: crate::software::Decoder::open,
+	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,

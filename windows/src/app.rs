@@ -86,6 +86,7 @@ impl Locale {
 
 pub(crate) struct MoqCastApp {
     page: Page,
+    format: crate::video_format::VideoFormat,
     relay_ui: crate::relay::controls::Ui,
     /// The editable Relay request for which the user opted into system audio.
     relay_audio_opt_in: Option<(crate::relay::Generation, u64)>,
@@ -148,6 +149,7 @@ impl MoqCastApp {
         let snapshot = runtime.snapshot();
         Self {
             page: Page::Nearby,
+            format: Default::default(),
             relay_ui: crate::relay::controls::Ui::from_storage(context.storage),
             relay_audio_opt_in: None,
             locale,
@@ -421,6 +423,11 @@ impl eframe::App for MoqCastApp {
             return;
         }
 
+        if !matches!(self.page, Page::RelayShare | Page::ScreenShare)
+            || self.snapshot.media.phase == MediaPhase::Sharing
+        {
+            self.format = Default::default();
+        }
         self.desktop_shell(ui);
         self.relay_ui.memory.flush(app_frame.storage_mut());
         let logs_visible = self.diagnostics.visible();

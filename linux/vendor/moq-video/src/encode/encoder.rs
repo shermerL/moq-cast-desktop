@@ -28,6 +28,9 @@ pub enum Codec {
 	H264,
 	/// H.265 / HEVC, Annex-B with in-band VPS/SPS/PPS (the "hev1" shape).
 	H265,
+	Av1,
+	Vp8,
+	Vp9,
 }
 
 /// Which encoder implementation to use. `#[non_exhaustive]` so new selection
@@ -262,10 +265,17 @@ impl Config {
 			encoded = sink.flush().await?;
 		}
 
-		let annexb: Vec<u8> = encoded.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(&annexb),
-			Codec::H265 => moq_mux::codec::h265::config(&annexb),
+			Codec::H264 | Codec::H265 => {
+				let annexb: Vec<u8> = encoded.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+				if self.codec == Codec::H264 {
+					moq_mux::codec::h264::config(&annexb)
+				} else {
+					moq_mux::codec::h265::config(&annexb)
+				}
+				.map_err(Error::from)
+			}
+			codec => super::producer::probe_packets(codec, &encoded),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::Codec(anyhow::anyhow!(

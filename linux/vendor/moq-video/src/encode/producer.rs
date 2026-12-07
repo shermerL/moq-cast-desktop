@@ -32,7 +32,6 @@ use super::Sink;
 use super::cuts::Cuts;
 #[cfg(any(feature = "capture", test))]
 use super::encoder;
-#[cfg(feature = "capture")]
 use super::encoder::Codec;
 
 /// Last-resort framerate when neither the caller nor the camera reports one.
@@ -59,6 +58,9 @@ fn rendition_hint(rendition: hang::catalog::VideoConfig) -> moq_mux::catalog::Vi
 /// Per-codec splitter + importer pair. Each codec frames its packets and resolves
 /// its catalog rendition differently, so the producer holds one of these.
 enum Codecs {
+	Av1(moq_mux::codec::av1::Import),
+	Vp8(moq_mux::codec::vp8::Import),
+	Vp9(moq_mux::codec::vp9::Import),
 	H264 {
 		split: moq_mux::codec::h264::Split,
 		import: moq_mux::codec::h264::Import,
@@ -67,6 +69,22 @@ enum Codecs {
 		split: moq_mux::codec::h265::Split,
 		import: moq_mux::codec::h265::Import,
 	},
+}
+
+// Feed the probe's actual access units through the same importer as the live track.
+// The catalog is private and exists only until its resolved rendition has been read.
+pub(super) fn probe_packets(codec: Codec, encoded: &[Encoded]) -> Result<hang::catalog::VideoConfig, Error> {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
+	let track = broadcast.create_track("probe", catalog.track_info(hang::catalog::PRIORITY.video))?;
+	let mut producer = Producer::from_hint(codec, track, &catalog, Default::default())?;
+	producer.publish(encoded)?;
+	catalog
+		.snapshot()
+		.video
+		.renditions
+		.remove("probe")
+		.ok_or_else(|| Error::Codec(anyhow::anyhow!("{codec:?} probe produced no decodable keyframe")))
 }
 
 /// Publishes encoded video frames as a moq track (avc3 / hev1 depending on the
@@ -104,6 +122,9 @@ impl<E: CatalogExt> Producer<E> {
 		let suffix = match &rendition.codec {
 			hang::catalog::VideoCodec::H264(_) => ".avc3",
 			hang::catalog::VideoCodec::H265(_) => ".hev1",
+			hang::catalog::VideoCodec::AV1(_) => ".av1",
+			hang::catalog::VideoCodec::VP8 => ".vp8",
+			hang::catalog::VideoCodec::VP9(_) => ".vp9",
 			other => {
 				return Err(Error::Codec(anyhow::anyhow!(
 					"{other} is not a codec this producer can publish"
@@ -123,21 +144,37 @@ impl<E: CatalogExt> Producer<E> {
 		catalog: moq_mux::catalog::Producer<E>,
 		rendition: hang::catalog::VideoConfig,
 	) -> Result<Self, Error> {
-		let codecs = match &rendition.codec {
-			hang::catalog::VideoCodec::H264(_) => Codecs::H264 {
-				split: moq_mux::codec::h264::Split::new(),
-				import: moq_mux::codec::h264::Import::new(track, catalog.reserve(), rendition_hint(rendition))?,
+		let codec = match &rendition.codec {
+			hang::catalog::VideoCodec::H264(_) => Codec::H264,
+			hang::catalog::VideoCodec::H265(_) => Codec::H265,
+			hang::catalog::VideoCodec::AV1(_) => Codec::Av1,
+			hang::catalog::VideoCodec::VP8 => Codec::Vp8,
+			hang::catalog::VideoCodec::VP9(_) => Codec::Vp9,
+			other => return Err(Error::UnsupportedCodec(other.to_string())),
+		};
+		Self::from_hint(codec, track, &catalog, rendition_hint(rendition))
+	}
+
+	fn from_hint(
+		codec: Codec,
+		track: moq_net::track::Producer,
+		catalog: &moq_mux::catalog::Producer<E>,
+		hint: moq_mux::catalog::VideoHint,
+	) -> Result<Self, Error> {
+		use moq_mux::codec::{av1, h264, h265, vp8, vp9};
+		let reserved = catalog.reserve();
+		let codecs = match codec {
+			Codec::H264 => Codecs::H264 {
+				split: h264::Split::new(),
+				import: h264::Import::new(track, reserved, hint)?,
 			},
-			hang::catalog::VideoCodec::H265(_) => Codecs::H265 {
-				split: moq_mux::codec::h265::Split::new(),
-				import: moq_mux::codec::h265::Import::new(track, catalog.reserve(), rendition_hint(rendition))?,
+			Codec::H265 => Codecs::H265 {
+				split: h265::Split::new(),
+				import: h265::Import::new(track, reserved, hint)?,
 			},
-			// Unreachable via `Config::probe`, which only encodes what `Codec` covers.
-			other => {
-				return Err(Error::Codec(anyhow::anyhow!(
-					"{other} is not a codec this producer can publish"
-				)));
-			}
+			Codec::Av1 => Codecs::Av1(av1::Import::new(track, reserved, hint)?),
+			Codec::Vp8 => Codecs::Vp8(vp8::Import::new(track, reserved, hint)?),
+			Codec::Vp9 => Codecs::Vp9(vp9::Import::new(track, reserved, hint)?),
 		};
 		Ok(Self {
 			codecs,
@@ -152,6 +189,9 @@ impl<E: CatalogExt> Producer<E> {
 		match &self.codecs {
 			Codecs::H264 { import, .. } => import.demand(),
 			Codecs::H265 { import, .. } => import.demand(),
+			Codecs::Vp9(import) => import.demand(),
+			Codecs::Vp8(import) => import.demand(),
+			Codecs::Av1(import) => import.demand(),
 		}
 	}
 
@@ -166,6 +206,23 @@ impl<E: CatalogExt> Producer<E> {
 					let mut frames = split.decode(&frame.payload, timestamp)?;
 					frames.extend(split.flush(timestamp)?);
 					import.decode(frames)?;
+					import.flush(frame.timestamp, std::time::Instant::now())?;
+				}
+				Codecs::Av1(import) => {
+					import.decode([moq_mux::container::Frame {
+						timestamp: frame.timestamp,
+						keyframe: frame.keyframe,
+						payload: frame.payload.clone().into(),
+						duration: None,
+					}])?;
+					import.flush(frame.timestamp, std::time::Instant::now())?;
+				}
+				Codecs::Vp8(import) => {
+					import.decode(frame.payload.clone(), timestamp)?;
+					import.flush(frame.timestamp, std::time::Instant::now())?;
+				}
+				Codecs::Vp9(import) => {
+					import.decode(frame.payload.clone(), timestamp)?;
 					import.flush(frame.timestamp, std::time::Instant::now())?;
 				}
 				Codecs::H265 { split, import } => {
@@ -190,6 +247,9 @@ impl<E: CatalogExt> Producer<E> {
 		match &mut self.codecs {
 			Codecs::H264 { import, .. } => import.discontinuity()?,
 			Codecs::H265 { import, .. } => import.discontinuity()?,
+			Codecs::Vp9(import) => import.discontinuity()?,
+			Codecs::Vp8(import) => import.discontinuity()?,
+			Codecs::Av1(import) => import.discontinuity()?,
 		}
 		Ok(())
 	}
@@ -202,6 +262,9 @@ impl<E: CatalogExt> Producer<E> {
 		match &mut self.codecs {
 			Codecs::H264 { import, .. } => import.finish()?,
 			Codecs::H265 { import, .. } => import.finish()?,
+			Codecs::Vp9(import) => import.finish()?,
+			Codecs::Vp8(import) => import.finish()?,
+			Codecs::Av1(import) => import.finish()?,
 		}
 		Ok(())
 	}
@@ -214,6 +277,9 @@ impl<E: CatalogExt> Producer<E> {
 		match self.codecs {
 			Codecs::H264 { import, .. } => import.abort(err),
 			Codecs::H265 { import, .. } => import.abort(err),
+			Codecs::Vp9(import) => import.abort(err),
+			Codecs::Vp8(import) => import.abort(err),
+			Codecs::Av1(import) => import.abort(err),
 		}
 	}
 }
@@ -342,6 +408,9 @@ impl Control {
 		let suffix = match options.encode.codec {
 			Codec::H264 => ".avc3",
 			Codec::H265 => ".hev1",
+			Codec::Av1 => ".av1",
+			Codec::Vp8 => ".vp8",
+			Codec::Vp9 => ".vp9",
 		};
 		let track = broadcast.unique_track(suffix, catalog.track_info(hang::catalog::PRIORITY.video))?;
 		let requests = kio::Producer::new(Requests::default());
@@ -961,6 +1030,16 @@ mod tests {
 			"the first keyframe should confirm the advertised rendition, not correct it"
 		);
 		(name, resolved)
+	}
+
+	#[cfg(feature = "software-codecs")]
+	#[tokio::test]
+	async fn software_formats_publish_the_probed_rendition() {
+		for (codec, suffix) in [(Codec::Av1, ".av1"), (Codec::Vp8, ".vp8"), (Codec::Vp9, ".vp9")] {
+			let (name, rendition) = roundtrip_rendition(codec, encoder::Kind::Software).await;
+			assert!(name.ends_with(suffix));
+			assert_eq!(rendition.coded_width.zip(rendition.coded_height), Some((320, 240)));
+		}
 	}
 
 	/// The catalog's single video rendition, if it has one yet.

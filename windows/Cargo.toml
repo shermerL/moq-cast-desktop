@@ -63,3 +63,10 @@ toml_edit = { version = "0.25.13", default-features = false, features = ["parse"
 
 [patch.crates-io]
 mdns-sd = { path = "../shared/vendor/mdns-sd" }
+
+[patch."https://github.com/moq-dev/moq"]
+moq-video = { path = "../linux/vendor/moq-video" }
+
+[features]
+default = ["software-codecs"]
+software-codecs = ["moq-video/software-codecs"]

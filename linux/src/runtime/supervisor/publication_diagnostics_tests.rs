@@ -120,7 +120,7 @@ fn watch_reopen_resets_sampling_and_exports_its_own_outcome() {
     let first = record("stopped.zip");
     let second = record("failed.zip");
     assert_eq!(first["status"], "stopped");
-    assert_eq!(first["requested"], "software");
+    assert_eq!(first["requested"], "auto");
     assert_eq!(second["status"], "failed");
     assert_eq!(second["requested"], "auto");
     assert_ne!(first["session_id"], second["session_id"]);
@@ -132,7 +132,6 @@ fn watch_reopen_resets_sampling_and_exports_its_own_outcome() {
 async fn exercise_watch_reopen() {
     use super::OperationEvent;
     use moq_tokio::moq_net;
-    use moqcast_diagnostics::media::set_next_software;
     use moqcast_playback_stats::PlaybackStats;
 
     let root = PathBuf::from(std::env::var_os("MOQCAST_TEST_PUBLICATION_DIR").unwrap());
@@ -154,7 +153,6 @@ async fn exercise_watch_reopen() {
         .insert(path.into(), producer.consume());
     supervisor.state.update_remote_screen(path.into(), true);
 
-    set_next_software(true);
     supervisor.start_view(path.into());
     let first = supervisor.state.view_generation;
     stats.set_sampling(first, true);
@@ -169,7 +167,6 @@ async fn exercise_watch_reopen() {
         .prepare_export(root.join("stopped.zip"))()
     .unwrap();
 
-    set_next_software(false);
     supervisor.start_view(path.into());
     let second = supervisor.state.view_generation;
     assert_ne!(first, second);

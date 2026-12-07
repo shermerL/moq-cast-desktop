@@ -366,6 +366,7 @@ fn show_player_info(
         codec_label(locale),
         snapshot
             .video_codec
+            .map(video_format)
             .unwrap_or_else(|| unavailable_label(locale))
             .to_owned(),
     );
@@ -456,6 +457,17 @@ fn info_section(ui: &mut Ui, label: &str) {
         ui.visuals().text_color(),
     ));
     ui.add_space(3.0);
+}
+
+pub(crate) fn video_format(codec: &str) -> &str {
+    match codec.split('.').next() {
+        Some("avc1" | "avc3") => "H.264",
+        Some("hev1" | "hvc1") => "H.265",
+        Some("av01" | "AV1") => "AV1",
+        Some("vp8" | "vp08" | "VP8") => "VP8",
+        Some("vp9" | "vp09" | "VP9") => "VP9",
+        _ => codec,
+    }
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: String) {
@@ -679,6 +691,19 @@ mod tests {
         });
         frame.drop_without_applying_deltas();
         output.expect("information fixture renders")
+    }
+
+    #[test]
+    fn playback_format_labels_show_the_codec_family() {
+        for (codec, label) in [
+            ("avc3.640015", "H.264"),
+            ("hev1.1.6.L60.90", "H.265"),
+            ("av01.0.04M.08", "AV1"),
+            ("vp8", "VP8"),
+            ("vp09.00.20.08", "VP9"),
+        ] {
+            assert_eq!(video_format(codec), label);
+        }
     }
 
     fn snapshot<'a>(

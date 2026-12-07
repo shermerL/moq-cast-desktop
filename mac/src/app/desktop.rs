@@ -610,7 +610,6 @@ impl MoqCastApp {
                             self.diagnostics.hide_window();
                         }
                     }
-                    crate::app::media_diagnostics::settings(ui, self.locale == Locale::Chinese);
                     if self.developer_mode
                         && self.diagnostics.show_developer_settings(ui, self.locale)
                     {
@@ -772,6 +771,13 @@ impl MoqCastApp {
                             });
                         });
                         ui.separator();
+                        if editable {
+                            super::media_diagnostics::sharing_format(
+                                ui,
+                                self.locale == Locale::Chinese,
+                                &mut self.format,
+                            );
+                        }
                         let audio_available = editable
                             && self.picker_kind == capture_picker::Kind::Display
                             && if relay {
@@ -882,13 +888,14 @@ impl MoqCastApp {
                         let gen_id = snapshot.relay.lifecycle.generation();
                         let prefix = crate::relay::PublishPrefix::parse(&self.relay_ui.prefix)
                             .expect("enabled action has a valid prefix");
-                        self.command_error = !self.runtime.start_relay_share(gen_id, prefix);
+                        self.command_error =
+                            !self.runtime.start_relay_share(gen_id, prefix, self.format);
                         if !self.command_error {
                             self.relay_ui.publish_pending =
                                 Some((gen_id, snapshot.relay.publish_request));
                         }
                     } else {
-                        self.command_error = !self.runtime.start_sharing();
+                        self.command_error = !self.runtime.start_sharing(self.format);
                     }
                 }
                 if !relay
@@ -1021,12 +1028,7 @@ impl MoqCastApp {
                 "The action could not be sent. Try again.",
             )
         } else if failed {
-            super::media_diagnostics::software_failure(
-                snapshot.media.generation().value(),
-                self.locale == Locale::Chinese,
-            )
-            .or(snapshot.media_error.as_deref())
-            .unwrap_or(self.text(
+            snapshot.media_error.as_deref().unwrap_or(self.text(
                 "停止当前观看后，可重新选择共享。",
                 "Stop this playback, then choose another broadcast.",
             ))

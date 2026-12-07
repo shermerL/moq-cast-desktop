@@ -120,6 +120,7 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	match codec {
 		Codec::H264 => header & 0x1f == 5,
 		Codec::H265 => (16..=23).contains(&((header >> 1) & 0x3f)),
+		_ => false,
 	}
 }
 
@@ -138,6 +139,7 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 		let slice = match codec {
 			Codec::H264 => (1..=5).contains(&(header & 0x1f)),
 			Codec::H265 => (header >> 1) & 0x3f < 32,
+			_ => false,
 		};
 		if slice {
 			return keyframe_nal(codec, annexb);
@@ -158,6 +160,8 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 /// here, so a rename fails on the platform that renamed it rather than
 /// silently leaving a name nothing answers to.
 pub const NAMES: &[&str] = &[
+	"libvpx",
+	"libaom",
 	"videotoolbox",
 	"mediafoundation",
 	"mediacodec",
@@ -236,6 +240,22 @@ const HARDWARE: &[Candidate] = &[
 /// H.265 is hardware-only. A slice so a build can omit it entirely and future
 /// software codecs can slot in.
 const SOFTWARE: &[Candidate] = &[
+	#[cfg(feature = "software-codecs")]
+	Candidate {
+		name: "libvpx",
+		codecs: &[Codec::Vp8, Codec::Vp9],
+		open: crate::software::Encoder::open,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
+	#[cfg(feature = "software-codecs")]
+	Candidate {
+		name: "libaom",
+		codecs: &[Codec::Av1],
+		open: crate::software::Encoder::open,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,

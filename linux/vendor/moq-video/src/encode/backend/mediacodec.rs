@@ -156,6 +156,7 @@ impl MediaCodec {
 		let mime = match config.codec {
 			Codec::H264 => MIME_H264,
 			Codec::H265 => MIME_H265,
+			_ => return Err(Error::Unsupported("MediaCodec encoder codec".into())),
 		};
 
 		let codec = media_codec::MediaCodec::from_encoder_type(mime)

@@ -121,6 +121,32 @@ async fn native_relay_publish_watch_restart() {
     assert_eq!(sources.len(), 1);
     let source = sources[0].clone();
     let mut generation = state.relay.lifecycle.generation();
+    if std::env::var_os("MOQCAST_TEST_NO_HEVC_ENCODER").is_some() {
+        publisher
+            .tx
+            .send(UserCommand::StartRelayShare {
+                connection: generation,
+                prefix: PublishPrefix::parse("hevc-probe").unwrap(),
+                format: crate::video_format::VideoFormat::H265,
+                system_audio: false,
+                source: source.clone(),
+            })
+            .await
+            .unwrap();
+        let state = publisher
+            .until(|s| s.media == MediaState::Idle && s.last_error.is_some())
+            .await;
+        let reason = state.last_error.as_ref().unwrap();
+        assert!(reason.contains("no usable video encoder"), "{reason}");
+        eprintln!("H.265 request returned to idle: {reason}");
+    }
+    let selected = match std::env::var("MOQCAST_TEST_VIDEO_FORMAT") {
+        Ok(label) => *crate::video_format::VideoFormat::FORMATS
+            .iter()
+            .find(|f| f.label() == label)
+            .expect("fixture codec"),
+        Err(_) => crate::video_format::VideoFormat::H264,
+    };
     let mut previous = None;
     let mut previous_watch = None;
     for (color, rgb) in [("red", [255, 0, 0]), ("blue", [0, 0, 255])] {
@@ -130,6 +156,7 @@ async fn native_relay_publish_watch_restart() {
             .send(UserCommand::StartRelayShare {
                 connection: generation,
                 prefix: PublishPrefix::parse("fixture").unwrap(),
+                format: selected,
                 system_audio: false,
                 source: source.clone(),
             })
@@ -179,6 +206,27 @@ async fn native_relay_publish_watch_restart() {
             .until(|s| matches!(s.media, MediaState::Viewing { .. }))
             .await;
         viewer.decoded(state.view_generation, rgb).await;
+        let prefix = match selected.label() {
+            "AV1" => "av01",
+            "VP8" => "vp8",
+            "VP9" => "vp09",
+            "H.265" => "hev",
+            _ => "avc",
+        };
+        let decoded = viewer
+            .until(|s| {
+                s.remote_video
+                    .codec
+                    .as_deref()
+                    .is_some_and(|c| c.starts_with(prefix))
+            })
+            .await;
+        eprintln!(
+            "requested={} received={:?} decoder={:?}",
+            selected.label(),
+            decoded.remote_video.codec,
+            decoded.remote_video.decoder
+        );
         previous_watch = Some(state.route.clone());
         if let Some(old) = previous.take() {
             assert_ne!(route, old);

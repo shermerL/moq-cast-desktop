@@ -49,3 +49,7 @@ zbus = { version = "5", default-features = false }
 
 [build-dependencies]
 moqcast-build-provenance = { path = "../shared/build-provenance" }
+
+[features]
+default = ["software-codecs"]
+software-codecs = ["moq-video/software-codecs"]

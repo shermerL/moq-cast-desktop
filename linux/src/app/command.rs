@@ -12,6 +12,7 @@ pub enum UserCommand {
         connection: crate::relay::Generation,
         prefix: crate::relay::PublishPrefix,
         system_audio: bool,
+        format: crate::video_format::VideoFormat,
         source: CaptureSource,
     },
     /// Begin looking for LAN peers.
@@ -25,6 +26,7 @@ pub enum UserCommand {
     /// Begin publishing the selected source.
     StartScreenShare {
         system_audio: bool,
+        format: crate::video_format::VideoFormat,
         source: CaptureSource,
     },
     /// Stop the current screen publication while keeping the peer connected.

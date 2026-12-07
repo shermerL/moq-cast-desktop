@@ -12,7 +12,7 @@ SCRIPTS = Path(__file__).resolve().parent
 
 class BuildOutputTests(unittest.TestCase):
     def check_output(self, mode, broken=False):
-        root = Path(tempfile.mkdtemp(prefix="moqcast-package-test-"))
+        root = Path(tempfile.mkdtemp(prefix="moqcast-package-test-")) / "linux"
         self.addCleanup(lambda: print(f"Fixture retained: {root}"))
         for directory in ("scripts", "src", "target/release", "bin", ".cargo"):
             (root / directory).mkdir(parents=True, exist_ok=True)
@@ -36,7 +36,8 @@ class BuildOutputTests(unittest.TestCase):
         (stale.parent / "moqcast-build-info.txt").write_text("source_identity=stale-build\n")
         assets = ["packaging/appimage/AppRun", "packaging/appimage/dev.moq.moqcast.desktop.desktop",
                   "assets/fonts/LICENSE-NOTO", "vendor/moq-video/LICENSE-APACHE",
-                  "vendor/moq-video/LICENSE-MIT", "vendor/libspa/LICENSE"]
+                  "vendor/moq-video/LICENSE-MIT", "vendor/libspa/LICENSE",
+                  "../shared/software-codecs/licenses/libaom.txt", "../shared/software-codecs/licenses/libvpx.txt"]
         assets += [f"assets/icons/hicolor/{n}x{n}/apps/moqcast.png" for n in (16, 24, 32, 48, 64, 128, 256, 512)]
         for asset in assets:
             p = root / asset
@@ -90,6 +91,8 @@ else:
         self.assertEqual(result.returncode, 99, result.stderr)
         packaged = appdir / "usr/bin/moq-cast-desktop"
         self.assertEqual(subprocess.check_output([str(packaged)], text=True).strip(), "fresh-binary")
+        for library in ["libaom", "libvpx"]:
+            self.assertTrue((appdir / f"usr/share/licenses/moqcast/{library}.txt").is_file())
         self.assertIn("source_identity=fresh-build", (appdir / "usr/share/doc/moqcast/build-info.txt").read_text())
 
     def test_default_directory(self):

@@ -6,12 +6,17 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "windows/**"
+      - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
       - "shared/playback-stats/**"
       - "shared/watch-session.rs"
+      - "shared/video-format.rs"
+      - "shared/video-tracks.rs"
+      - "shared/test-media/**"
       - "shared/relay/**"
       - "shared/lan-state/**"
       - "shared/task-cleanup.rs"
@@ -22,12 +27,17 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "windows/**"
+      - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
       - "shared/playback-stats/**"
       - "shared/watch-session.rs"
+      - "shared/video-format.rs"
+      - "shared/video-tracks.rs"
+      - "shared/test-media/**"
       - "shared/relay/**"
       - "shared/lan-state/**"
       - "shared/task-cleanup.rs"
@@ -64,6 +74,18 @@ jobs:
           cargo fmt --all --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
+      - name: Build static video libraries
+        working-directory: .
+        shell: pwsh
+        run: |
+          $msbuild = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -requires Microsoft.Component.MSBuild -find MSBuild/Current/Bin/MSBuild.exe | Select-Object -First 1
+          if (!$msbuild) { throw "MSBuild is required" }
+          $env:Path = (Split-Path $msbuild) + ";" + $env:Path
+          $env:MSYS2_PATH_TYPE = "inherit"
+          & C:/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm make nasm diffutils perl'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & C:/msys64/usr/bin/bash.exe -lc 'cd "$(cygpath "$GITHUB_WORKSPACE")" && bash shared/software-codecs/prepare.sh x86_64-pc-windows-msvc "$(cygpath "$RUNNER_TEMP")/codec-build"'
+          exit $LASTEXITCODE
       - name: Cache Rust dependencies and build outputs
         uses: actions/cache@v6
         with:
@@ -151,7 +173,7 @@ jobs:
           if (-not $source.Success) {
             throw "MoQ dependency must use an exact GitHub revision"
           }
-          $expectedIdentity = "$($source.Groups[1].Value)@$($source.Groups[2].Value)"
+          $expectedIdentity = "$($source.Groups[1].Value)@$($source.Groups[2].Value);vendored/moq-video@$($source.Groups[2].Value)"
           if ($facts["moq_revision"] -ne $source.Groups[2].Value -or $facts["dependency_identity"] -ne $expectedIdentity) {
             throw "dependency provenance does not match the manifest source"
           }
@@ -168,10 +190,15 @@ jobs:
           if ($subsystem -ne 2) {
             throw "$path uses PE subsystem $subsystem instead of Windows GUI (2)"
           }
+      - name: Include codec library notices
+        shell: pwsh
+        run: Copy-Item ../shared/software-codecs/licenses target/release/licenses -Recurse -Force
       - name: Upload Windows desktop app
         uses: actions/upload-artifact@v4
         with:
           name: moqcast-windows-${{ github.sha }}
-          path: windows/target/release/moqcast-windows.exe
+          path: |
+            windows/target/release/moqcast-windows.exe
+            windows/target/release/licenses/*.txt
           if-no-files-found: error
           retention-days: 14

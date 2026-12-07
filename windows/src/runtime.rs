@@ -410,6 +410,7 @@ pub(crate) enum RuntimeCommand {
     StartRelayShare {
         connection: relay::Generation,
         prefix: relay::PublishPrefix,
+        format: crate::video_format::VideoFormat,
         system_audio: bool,
     },
     StartScan,
@@ -419,7 +420,7 @@ pub(crate) enum RuntimeCommand {
         choice: CaptureSourceChoice,
     },
     SetVideoEncodingPolicy(VideoEncodingPolicy),
-    ShareScreen,
+    ShareScreen(crate::video_format::VideoFormat),
     StopSharing(u64),
     WatchScreen {
         path: String,
@@ -1378,6 +1379,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
         RuntimeCommand::StartRelayShare {
             connection,
             prefix,
+            format,
             system_audio,
         } => {
             snapshot.relay.publish_request += 1;
@@ -1392,7 +1394,11 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 start_publication(
                     snapshot,
                     &origin,
-                    PublicationRequest { path, system_audio },
+                    PublicationRequest {
+                        path,
+                        system_audio,
+                        format,
+                    },
                     publication,
                     media_events,
                     audio_updates,
@@ -1460,7 +1466,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             snapshot.media.set_video_encoding_policy(policy);
             false
         }
-        RuntimeCommand::ShareScreen => {
+        RuntimeCommand::ShareScreen(format) => {
             if let Some(active) = services.services.as_ref()
                 && snapshot.access().publish()
                 && let Some(local) = &snapshot.local_id
@@ -1473,6 +1479,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     PublicationRequest {
                         path,
                         system_audio: true,
+                        format,
                     },
                     publication,
                     media_events,
@@ -1720,6 +1727,7 @@ async fn refresh_capture_sources(
 }
 
 struct PublicationRequest {
+    format: crate::video_format::VideoFormat,
     path: String,
     system_audio: bool,
 }
@@ -1748,7 +1756,11 @@ async fn start_publication(
             return;
         }
     };
-    let PublicationRequest { path, system_audio } = request;
+    let PublicationRequest {
+        path,
+        system_audio,
+        format,
+    } = request;
     let Some(generation) = snapshot.media.begin_path(path.clone(), system_audio) else {
         return;
     };
@@ -1783,7 +1795,7 @@ async fn start_publication(
         }
     };
     let info = ready.info();
-    session.format("avc1", Some((info.width, info.height)));
+    session.format(format.label(), Some((info.width, info.height)));
     let local_ready = snapshot.route.is_relay();
     let events = media_events.clone();
     let started = local_ready.then_some(async move {
@@ -1804,6 +1816,7 @@ async fn start_publication(
             |stop| {
                 ready.run(
                     generation,
+                    format,
                     system_audio,
                     audio_updates.clone(),
                     started,
@@ -3042,3 +3055,6 @@ mod relay_publication_tests;
 #[cfg(test)]
 #[path = "runtime/relay_tests.rs"]
 mod relay_tests;
+
+#[cfg(all(test, target_os = "windows"))]
+mod codec_window_tests;

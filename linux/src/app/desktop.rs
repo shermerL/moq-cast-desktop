@@ -332,6 +332,7 @@ impl MoqCastApp {
                                     self.locale,
                                     snapshot,
                                     &mut self.system_audio,
+                                    &mut self.format,
                                     &mut self.selected_source,
                                     prefix,
                                 )

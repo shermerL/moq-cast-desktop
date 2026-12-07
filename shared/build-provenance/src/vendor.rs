@@ -1,11 +1,11 @@
-//! Validates the Linux path dependencies without presenting local patches as upstream code.
+//! Validates the desktop path dependencies without presenting local patches as upstream code.
 
 use super::*;
 
 #[derive(Debug)]
 pub(super) struct Vendor {
     revision: String,
-    libspa_version: String,
+    libspa_version: Option<String>,
     features: String,
 }
 
@@ -26,17 +26,28 @@ impl Vendor {
             .find_map(|(alias, item)| {
                 (dependency_string(item, "package").unwrap_or(alias) == "moq-video").then_some(item)
             });
-        if video.and_then(|item| dependency_string(item, "path")) != Some("vendor/moq-video") {
-            return Ok(None);
-        }
+        let video_patch = manifest
+            .get("patch")
+            .and_then(|patch| patch.get("https://github.com/moq-dev/moq"))
+            .and_then(|patch| patch.get("moq-video"))
+            .and_then(|item| dependency_string(item, "path"));
+        let video_directory = match (
+            video.and_then(|item| dependency_string(item, "path")),
+            video_patch,
+        ) {
+            (Some("vendor/moq-video"), None) => "vendor/moq-video",
+            (None, Some("../linux/vendor/moq-video")) => "../linux/vendor/moq-video",
+            (_, Some(_)) => return Err(Error::new("unrecognized moq-video vendor patch")),
+            _ => return Ok(None),
+        };
         let read = |relative: &str| {
             let path = directory.join(relative);
             println!("cargo:rerun-if-changed={}", path.display());
             read_utf8(&path)
         };
-        let metadata = read("vendor/moq-video/VENDORED.md")?;
+        let metadata = read(&format!("{video_directory}/VENDORED.md"))?;
         let revision = validate_video_metadata(&metadata, inputs)?;
-        let video_manifest = read("vendor/moq-video/Cargo.toml")?;
+        let video_manifest = read(&format!("{video_directory}/Cargo.toml"))?;
         let video_inputs = DependencyInputs::parse(&video_manifest, lock)?;
         if video_inputs.revision != revision
             || video_inputs.repository_identity != inputs.repository_identity
@@ -47,29 +58,34 @@ impl Vendor {
         }
         validate_path_lock(lock, "moq-video", &video_inputs.app_version)?;
 
-        if manifest
-            .get("patch")
-            .and_then(|item| item.get("crates-io"))
-            .and_then(|item| item.get("libspa"))
-            .and_then(|item| dependency_string(item, "path"))
-            != Some("vendor/libspa")
-        {
-            return Err(Error::new("Linux libspa patch must use vendor/libspa"));
-        }
-        let libspa = read("vendor/libspa/Cargo.toml")?
-            .parse::<DocumentMut>()
-            .map_err(|error| Error::new(format!("invalid libspa manifest: {error}")))?;
-        let libspa_version = libspa["package"]["version"]
-            .as_str()
-            .ok_or_else(|| Error::new("libspa manifest has no package.version"))?
-            .to_owned();
-        let libspa_metadata = read("vendor/libspa/VENDORED.md")?;
-        if metadata_value(&libspa_metadata, "source_version")? != libspa_version {
-            return Err(Error::new(
-                "vendored libspa version does not match VENDORED.md",
-            ));
-        }
-        validate_path_lock(lock, "libspa", &libspa_version)?;
+        let libspa_version = if video_patch.is_some() {
+            None
+        } else {
+            if manifest
+                .get("patch")
+                .and_then(|item| item.get("crates-io"))
+                .and_then(|item| item.get("libspa"))
+                .and_then(|item| dependency_string(item, "path"))
+                != Some("vendor/libspa")
+            {
+                return Err(Error::new("Linux libspa patch must use vendor/libspa"));
+            }
+            let libspa = read("vendor/libspa/Cargo.toml")?
+                .parse::<DocumentMut>()
+                .map_err(|error| Error::new(format!("invalid libspa manifest: {error}")))?;
+            let libspa_version = libspa["package"]["version"]
+                .as_str()
+                .ok_or_else(|| Error::new("libspa manifest has no package.version"))?
+                .to_owned();
+            let libspa_metadata = read("vendor/libspa/VENDORED.md")?;
+            if metadata_value(&libspa_metadata, "source_version")? != libspa_version {
+                return Err(Error::new(
+                    "vendored libspa version does not match VENDORED.md",
+                ));
+            }
+            validate_path_lock(lock, "libspa", &libspa_version)?;
+            Some(libspa_version)
+        };
         let mut features = Vec::new();
         for table in tables {
             for (name, item) in table {
@@ -102,9 +118,14 @@ impl Vendor {
     }
 
     pub(super) fn record(&self) -> String {
+        let libspa = self
+            .libspa_version
+            .as_ref()
+            .map(|v| format!("libspa_source=vendored-{v}\n"))
+            .unwrap_or_default();
         format!(
-            "moq_video_source=vendored\nmoq_video_revision={}\nlibspa_source=vendored-{}\ncargo_features={}\n",
-            self.revision, self.libspa_version, self.features
+            "moq_video_source=vendored\nmoq_video_revision={}\n{}cargo_features={}\n",
+            self.revision, libspa, self.features
         )
     }
 }

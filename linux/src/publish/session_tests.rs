@@ -39,6 +39,7 @@ async fn exercise() {
             &path,
             Options {
                 source: CaptureSource::Portal,
+                format: crate::video_format::VideoFormat::H264,
                 system_audio: true,
             },
         )

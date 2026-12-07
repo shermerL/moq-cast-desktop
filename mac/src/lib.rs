@@ -16,6 +16,10 @@ mod watch_session;
 mod app;
 #[cfg(any(feature = "app", test))]
 mod build_info;
+#[cfg(feature = "watch")]
+#[path = "../../shared/video-format.rs"]
+mod video_format;
+
 mod contract;
 #[cfg(feature = "network")]
 mod network;

@@ -321,10 +321,13 @@ async fn disabled_only_catalog_at_startup_reports_no_supported_video() -> anyhow
         ),
     )
     .await?;
-    assert_eq!(result.unwrap_err(), "remote screen has no H.264 rendition");
+    assert_eq!(
+        result.unwrap_err(),
+        "remote screen has no enabled video rendition"
+    );
     assert_eq!(
         terminal(&mut inbox).await.unwrap_err(),
-        "remote screen has no H.264 rendition"
+        "remote screen has no enabled video rendition"
     );
     assert!(received.borrow().is_none());
     Ok(())
@@ -412,4 +415,73 @@ async fn export_watch_exit_reasons() {
         assert!(previous_id.is_none_or(|prior| id > prior), "{sequence:?}");
         previous_id = Some(id);
     }
+}
+
+#[path = "../../../shared/test-media/hevc.rs"]
+mod hevc_reference;
+
+#[tokio::test]
+#[ignore = "requires a Windows HEVC decoder; no capture or encoder is used"]
+async fn watch_external_hevc_reference() -> anyhow::Result<()> {
+    let source = moq_net::broadcast::Info::new().produce();
+    let consumer = source.consume();
+    let feed = hevc_reference::feed(source)?;
+    let session =
+        crate::watch_session::WatchSession::new(1, WatchSource::Nearby, &Default::default());
+    let (events, mut inbox) = mpsc::channel(8);
+    let (frames, mut decoded) = watch::channel(None);
+    let (stop, canceled) = watch::channel(None);
+    let (_volume, volume) = watch::channel(100);
+    let playback = run(
+        session,
+        "reference".into(),
+        consumer,
+        events,
+        frames,
+        canceled,
+        volume,
+    );
+    let observe = async {
+        let mut samples = Vec::new();
+        let mut decoder_info = None;
+        while samples.len() < 8 || decoder_info.is_none() {
+            tokio::select! {
+                event = inbox.recv() => match event {
+                    Some(ViewEvent::DecoderReady { decoder, video_codec, width:160, height:96, .. }) => decoder_info = Some((decoder,video_codec)),
+                    Some(ViewEvent::Ended { result, .. }) => anyhow::bail!("decoder ended: {result:?}"),
+                    None => anyhow::bail!("watcher closed"),
+                    _ => {}
+                },
+                result = decoded.changed() => {
+                    result?;
+                    let Some(frame) = decoded.borrow_and_update().clone() else { continue; };
+                    anyhow::ensure!((frame.width, frame.height) == (160,96));
+                    let pts = frame.timestamp_us;
+                    let level = frame.rgba[0];
+                    let black = (pts / 100_000).is_multiple_of(2);
+                    anyhow::ensure!(if black { level < 40 } else { level > 210 }, "pts={pts} red={level}");
+                    if let Some(&(previous,_)) = samples.last() { anyhow::ensure!(pts > previous); }
+                    samples.push((pts,level));
+                }
+            }
+        }
+        anyhow::ensure!(
+            samples.iter().any(|&(_, y)| y < 40) && samples.iter().any(|&(_, y)| y > 210)
+        );
+        eprintln!("external HEVC 160x96 backend/codec={decoder_info:?} (pts_us,red)={samples:?}");
+        Ok(())
+    };
+    tokio::pin!(playback);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::select! {
+            r = &mut playback => anyhow::bail!("watcher ended: {r:?}"),
+            r = feed => r,
+            r = observe => {
+                r?;
+                stop.send_replace(Some(WatchStop::User));
+                playback.await.map_err(anyhow::Error::msg)
+            }
+        }
+    })
+    .await?
 }

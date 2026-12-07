@@ -63,3 +63,19 @@ UI v2 候选复用 shared-ui 的主题、内嵌字体、品牌、页头、设备
 `./scripts/build-appimage.sh` 显式使用 `linux/target` 作为 Cargo 输出目录，不采用外部 `CARGO_TARGET_DIR` 或 Cargo 配置中的 `build.target-dir`。打包时读取本次 Cargo 报告的可执行文件，以及同一包的构建脚本生成的来源记录。Cargo 显式指定原生 target 时也使用该次构建的产物。`MOQCAST_PACKAGE_DIR` 仍只指定最终打包目录。
 
 `python3 linux/scripts/check-appimage-build.py`（仓库根目录）使用最小 Rust 程序验证默认目录、环境变量和 Cargo 配置指定的目录、显式原生 target 及构建失败路径。它只验证产物选择，不替代 Linux AppImage 构建和运行验收。
+
+## 软件视频格式构建
+
+默认构建把 libaom 3.14.1（AV1）和 libvpx 1.16.0（VP8、VP9）静态链接进应用。H.264 仍是默认共享格式。编译时先按目标安装静态库，并在同一 shell 中载入环境。
+
+x86_64 构建机需要 C/C++ 编译器、CMake、GNU make、Perl 和 NASM。
+
+从仓库根目录运行。
+
+```bash
+bash shared/software-codecs/prepare.sh x86_64-unknown-linux-gnu "${TMPDIR:-/tmp}/moqcast-codecs"
+source "${TMPDIR:-/tmp}/moqcast-codecs/x86_64-unknown-linux-gnu/env.sh"
+cargo build --manifest-path linux/Cargo.toml --locked --release
+```
+
+目标文件和下载缓存可复用；运行成品无需另装软件视频库或命令行转码器。第三方通知保存在 `shared/software-codecs/licenses/`。

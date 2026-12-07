@@ -31,7 +31,7 @@
 //! The shared [`moq_mux::rate`] policy maps a congestion-control bandwidth
 //! estimate onto the encoder's bitrate, which `publish_capture` drives for you.
 
-mod backend;
+pub(crate) mod backend;
 mod encoded;
 mod encoder;
 mod producer;

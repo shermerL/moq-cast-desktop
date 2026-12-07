@@ -9,6 +9,11 @@ per-selection restore tokens, cancellation-safe grant storage and older Portal
 source-type compatibility, and the X11 MIT-SHM/event-update backend (PR #4749).
 Those implementations now come directly from upstream, rather than backports.
 
+The Windows application also uses this fixed-revision copy. Its Media Foundation
+decoder negotiates the input frame size and NV12 output type before starting
+the transform. This backports the negotiation fix from moq-dev/moq
+`65b1080a506d11859da5dd3f1bb433a08e673718` (#9449) to the pinned decode API.
+
 The retained Linux product patches are:
 
 - The PipeWire portal client uses ashpd's async-io backend. AccessKit also
@@ -57,3 +62,13 @@ constants for the supported distribution headers. `LICENSE-APACHE` and `LICENSE-
 come from the source repository root.
 
 AI 修订：gpt-6.2-astra（Linux Portal 的 D-Bus 后端选择）
+
+## Desktop software video backends
+
+The desktop builds use this local copy on macOS, Windows and Linux. The
+`software-codecs` feature adds real-time AV1, VP8 and VP9 encoding on the
+existing capture driver, and AV1 decoding through libaom. VP8 and VP9 use the
+pinned SDK's existing `vpx` decoder. The local probe and live producer use the
+fixed SDK's AV1/VP8/VP9 importers. Build the target archives with
+`shared/software-codecs/prepare.sh`; library versions and source digests are
+pinned there. Native AVC and HEVC backends still own their respective codecs.
