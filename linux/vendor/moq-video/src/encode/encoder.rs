@@ -1,9 +1,8 @@
 //! Video encoder front end.
 //!
 //! Accepts raw [`Frame`]s and delegates the actual encode to a
-//! [`Backend`](super::backend::Backend). The resulting frames carry Annex-B in
-//! the framing the catalog importer for [`Config::codec`] expects: H.264
-//! (`moq_mux::codec::h264`) or H.265 (`moq_mux::codec::h265`).
+//! [`Backend`](super::backend::Backend) for the requested codec.
+//! H.264 and H.265 use Annex-B with in-band parameter sets. AV1 uses OBUs.
 
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -15,8 +14,7 @@ use crate::{Color, Error, Frame, Rate, Size};
 /// Output video codec. `#[non_exhaustive]` so new codecs can be added without
 /// breaking external `match`es.
 ///
-/// Not every codec has a backend on every platform: H.265 is hardware-only
-/// (VideoToolbox on macOS and iOS today). Building an [`Encoder`] returns
+/// Backend availability depends on the platform and enabled features. Building an [`Encoder`] returns
 /// [`Error::NoEncoder`](crate::Error::NoEncoder) when nothing can encode the
 /// requested codec on this machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -28,6 +26,8 @@ pub enum Codec {
 	H264,
 	/// H.265 / HEVC, Annex-B with in-band VPS/SPS/PPS (the "hev1" shape).
 	H265,
+	/// AV1 temporal units in low-overhead OBU format.
+	Av1,
 }
 
 /// Which encoder implementation to use. `#[non_exhaustive]` so new selection
@@ -35,13 +35,12 @@ pub enum Codec {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Kind {
-	/// Prefer a platform hardware encoder, falling back to OpenH264 when the
-	/// `openh264` feature is enabled.
+	/// Prefer hardware and then try the enabled software encoders for the requested codec.
 	#[default]
 	Auto,
 	/// Hardware only; error if none is available.
 	Hardware,
-	/// Software only (OpenH264 for H.264 when its feature is enabled).
+	/// Software only, using a backend enabled for the requested codec.
 	Software,
 	/// A specific backend by name, e.g. `"videotoolbox"`, `"mediacodec"`,
 	/// `"nvenc"`, `"vaapi"`, `"v4l2"`, or `"openh264"`.
@@ -262,10 +261,17 @@ impl Config {
 			encoded = sink.flush().await?;
 		}
 
-		let annexb: Vec<u8> = encoded.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
 		let parsed = match self.codec {
-			Codec::H264 => moq_mux::codec::h264::config(&annexb),
-			Codec::H265 => moq_mux::codec::h265::config(&annexb),
+			Codec::H264 | Codec::H265 => {
+				let annexb: Vec<u8> = encoded.iter().flat_map(|frame| frame.payload.iter().copied()).collect();
+				if self.codec == Codec::H264 {
+					moq_mux::codec::h264::config(&annexb)
+				} else {
+					moq_mux::codec::h265::config(&annexb)
+				}
+				.map_err(Error::from)
+			}
+			codec => super::producer::probe_packets(codec, &encoded),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::Codec(anyhow::anyhow!(

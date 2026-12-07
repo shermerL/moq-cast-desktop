@@ -47,6 +47,8 @@ async fn watch_card(viewer: &RuntimeOwner, path: &str, format: VideoFormat) -> a
     let codec = state.view.video_codec.as_deref().unwrap_or_default();
     let matches_format = match format {
         VideoFormat::H265 => codec.starts_with("hev") || codec.starts_with("hvc"),
+        #[cfg(feature = "software-codecs")]
+        VideoFormat::Av1 => codec.starts_with("av01"),
         VideoFormat::H264 => codec.starts_with("avc"),
     };
     anyhow::ensure!(matches_format, "requested {format:?}, decoded {codec}");
@@ -86,6 +88,8 @@ fn native_codec_window_roundtrip() -> anyhow::Result<()> {
     let id = format!("window:{hwnd}");
     let format = match std::env::var("MOQCAST_TEST_CODEC")?.as_str() {
         "H265" => VideoFormat::H265,
+        #[cfg(feature = "software-codecs")]
+        "AV1" => VideoFormat::Av1,
         "H264" => VideoFormat::H264,
         _ => anyhow::bail!("unknown or unavailable MOQCAST_TEST_CODEC"),
     };

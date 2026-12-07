@@ -10,9 +10,9 @@
 //! hardware candidates (platform-gated: VideoToolbox on macOS and iOS, Media Foundation
 //! / DXVA on Windows, MediaCodec on Android, NVDEC, VAAPI, then V4L2 on Linux) before
 //! the software decoders this build enables (OpenH264 for H.264, libvpx for VP8
-//! and VP9), exactly like the encode side. Only backends that support the
-//! requested codec are considered: there is no software H.265 or AV1 decoder, so
-//! those tracks have no fallback below the hardware path. VP8 / VP9 backends
+//! and VP9, and libaom for AV1 with the software-codecs feature). Only backends
+//! supporting the requested codec are considered. H.265 requires a hardware
+//! backend on this path. VP8 / VP9 backends
 //! take one coded frame per call.
 
 use bytes::Bytes;
@@ -106,6 +106,7 @@ pub(crate) trait Backend {
 /// The decode counterpart of [`encode::backend::NAMES`](crate::encode::NAMES),
 /// and platform-complete for the same reason.
 pub const NAMES: &[&str] = &[
+	"libaom",
 	"videotoolbox",
 	"mediafoundation",
 	"mediacodec",
@@ -171,6 +172,12 @@ const HARDWARE: &[Candidate] = &[
 ];
 
 const SOFTWARE: &[Candidate] = &[
+	#[cfg(feature = "software-codecs")]
+	Candidate {
+		name: "libaom",
+		supports: |c| matches!(c, Codec::Av1),
+		open: crate::software::Decoder::open,
+	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,

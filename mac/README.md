@@ -131,3 +131,21 @@ cargo +1.95.0 test --locked --release --lib app::video::tests::benchmark_gpu_pre
 ```
 
 基准循环使用 8 个真实 VideoToolbox 解码帧，对比旧 CPU RGBA/egui 上传与当前 GPU 呈现器；1080p/4K，各三轮，每轮预热 20 次后测 60 次，并交替两条路径的先后顺序。`submit` 是转换、UI 纹理更新和提交绘制的墙钟耗时；`complete` 额外等待 GPU 完成。解码/网络、桌面窗口合成、显示器扫描、CPU 占用率和持续内存趋势不在此基准范围内。旧 CPU 路径仅作为测试参考，不编入产品呈现逻辑。浮点 GPU 和整数 CPU 转换可能有少量舍入差异，原生导入正确性另与同样本的强制上传路径逐像素比较。
+
+## 软件视频格式构建
+
+默认构建把 libaom 3.14.1（AV1）静态链接进应用。H.264 仍是默认共享格式。编译时先按目标安装静态库，并在同一 shell 中载入环境。
+
+Intel 切片将下列目标改为 `x86_64-apple-darwin` 并准备 NASM；两种架构分别构建。
+
+从仓库根目录运行。
+
+```bash
+codec_target=aarch64-apple-darwin
+rustup target add "$codec_target"
+bash shared/software-codecs/prepare.sh "$codec_target" "${TMPDIR:-/tmp}/moqcast-codecs"
+source "${TMPDIR:-/tmp}/moqcast-codecs/$codec_target/env.sh"
+(cd mac && cargo build --locked --release --target "$codec_target")
+```
+
+目标文件和下载缓存可复用；运行成品无需另装软件视频库或命令行转码器。第三方通知保存在 `shared/software-codecs/licenses/`。

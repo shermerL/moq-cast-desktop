@@ -157,15 +157,23 @@ async fn open(config: &Config, target: Target) -> Result<Stream, Error> {
 	)
 	.await?;
 
-	Ok(Stream::new(
+	Ok(rgb_stream(chan, geometry, Box::new(guard)))
+}
+
+fn rgb_stream(chan: Arc<FrameChannel>, geometry: Geometry, backend: super::Keepalive) -> Stream {
+	// Capture::read converts RGB to I420 at the source size, before encoder scaling.
+	let color = crate::Color::infer(crate::Size::new(geometry.width, geometry.height));
+	let mut stream = Stream::new(
 		chan,
 		geometry.width,
 		geometry.height,
 		geometry.framerate,
 		geometry.label,
 		None,
-		Box::new(guard),
-	))
+		backend,
+	);
+	stream.color = Some(color);
+	stream
 }
 
 #[derive(Clone, Copy)]
@@ -966,6 +974,27 @@ mod tests {
 	use x11rb::protocol::xproto::DestroyNotifyEvent;
 
 	use super::*;
+
+	#[test]
+	fn ultrawide_rgb_keeps_the_source_matrix_after_scaling() {
+		let source = crate::Size::new(5120, 1440);
+		let output = crate::Size::new(1920, 540);
+		let stream = rgb_stream(
+			FrameChannel::new(),
+			Geometry {
+				width: source.width,
+				height: source.height,
+				framerate: None,
+				label: "test display".into(),
+			},
+			Box::new(()),
+		);
+		let rgb = vec![64; source.pixels() as usize * 3];
+		let scaled = I420::from_rgb(&rgb, source).unwrap().resize(output).unwrap();
+		assert_eq!(stream.color(), Some(crate::Color::Bt709Limited));
+		assert_eq!(scaled.color(), stream.color());
+		assert_ne!(scaled.color(), Some(crate::Color::infer(output)));
+	}
 
 	fn monitor(primary: bool) -> Monitor {
 		Monitor {

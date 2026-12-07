@@ -8,11 +8,10 @@
 //! on Linux, OpenH264 as the optional software fallback for H.264, and libvpx as
 //! the optional software decoder for VP8 and VP9).
 //!
-//! H.264 and H.265 are supported, symmetric with what [`encode`](crate::encode)
-//! produces. AV1 is decode-only on NVDEC. H.265 and AV1 are hardware-only (no
-//! software fallback). VP8 and VP9 are decode-only and software-only, behind the
-//! `vpx` feature, and only in 8-bit 4:2:0 (VP9 profile 0). Any other codec
-//! yields [`Error::UnsupportedCodec`](crate::Error).
+//! H.265 requires a platform decoder. AV1 can use NVDEC or, with
+//! `software-codecs`, the bundled libaom decoder for 8-bit 4:2:0. The `vpx`
+//! feature enables libvpx decoding for VP8 and 8-bit 4:2:0 VP9 profile 0.
+//! An unsupported format yields [`Error::UnsupportedCodec`](crate::Error).
 
 // Crate-visible so the NVENC encode backend's round-trip test can decode its
 // output with the software decoder (an in-crate, ffmpeg-free encode->decode

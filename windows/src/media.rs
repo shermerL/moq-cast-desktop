@@ -565,6 +565,8 @@ impl ReadyPublication {
             encode.codec = match format {
                 crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
                 crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+                #[cfg(feature = "software-codecs")]
+                crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
             };
             encode.kind = self.plan.encoder.kind();
 

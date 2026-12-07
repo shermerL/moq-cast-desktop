@@ -100,7 +100,9 @@ pub(crate) fn candidate<'a>(
     enabled_in_broadcast(video)
         .filter(|(name, config)| {
             !excluded.contains_key(name.as_str())
-                && matches!(config.codec, VideoCodec::H264(_) | VideoCodec::H265(_))
+                && (matches!(config.codec, VideoCodec::H264(_) | VideoCodec::H265(_))
+                    || (cfg!(feature = "software-codecs")
+                        && matches!(config.codec, VideoCodec::AV1(_))))
         })
         .min_by_key(|(name, config)| {
             (
@@ -184,7 +186,15 @@ pub(crate) async fn open<'a>(
             &config.codec.to_string(),
             config.coded_width.zip(config.coded_height),
         );
-        match moq_video::decode::Consumer::new(broadcast, config, name.clone(), options.clone())
+        let mut selected = options.clone();
+        // NVDEC can defer its AV1 capability check until the first picture.
+        // The desktop AV1 path uses the bundled decoder verified for this profile.
+        if matches!(config.codec, VideoCodec::AV1(_))
+            && selected.decoder.kind == moq_video::decode::Kind::Auto
+        {
+            selected.decoder.kind = moq_video::decode::Kind::Software;
+        }
+        match moq_video::decode::Consumer::new(broadcast, config, name.clone(), selected)
             .instrument(session.decoder_span())
             .await
         {

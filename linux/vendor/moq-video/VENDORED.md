@@ -62,3 +62,15 @@ constants for the supported distribution headers. `LICENSE-APACHE` and `LICENSE-
 come from the source repository root.
 
 AI 修订：gpt-6.2-astra（Linux Portal 的 D-Bus 后端选择）
+
+## Desktop software video backends
+
+The desktop builds use this local copy on macOS, Windows and Linux. The
+`software-codecs` feature adds AV1 encoding and decoding through libaom.
+The probe and live producer use the same SDK AV1 importer. Build the target
+archive with `shared/software-codecs/prepare.sh`, which pins the source and
+its digest.
+
+AV1 random access requires an in-band sequence header in the key sample.
+The software decoder accepts 8-bit I420 with BT.601, BT.709 or unspecified
+matrix coefficients. An explicitly unsupported matrix is reported at decode.

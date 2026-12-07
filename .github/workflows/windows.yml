@@ -8,6 +8,7 @@ on:
       - "windows/**"
       - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -28,6 +29,7 @@ on:
       - "windows/**"
       - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -72,6 +74,15 @@ jobs:
           cargo fmt --all --check
           cargo test --locked
           cargo clippy --locked --all-targets -- -D warnings
+      - name: Build static video libraries
+        working-directory: .
+        shell: pwsh
+        run: |
+          $env:MSYS2_PATH_TYPE = "inherit"
+          & C:/msys64/usr/bin/bash.exe -lc 'pacman -S --needed --noconfirm nasm'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & C:/msys64/usr/bin/bash.exe -lc 'cd "$(cygpath "$GITHUB_WORKSPACE")" && bash shared/software-codecs/prepare.sh x86_64-pc-windows-msvc "$(cygpath "$RUNNER_TEMP")/codec-build"'
+          exit $LASTEXITCODE
       - name: Cache Rust dependencies and build outputs
         uses: actions/cache@v6
         with:
@@ -176,10 +187,17 @@ jobs:
           if ($subsystem -ne 2) {
             throw "$path uses PE subsystem $subsystem instead of Windows GUI (2)"
           }
+      - name: Include codec library notices
+        shell: bash
+        run: |
+          mkdir -p target/release/licenses
+          cp ../shared/software-codecs/licenses/libaom.txt target/release/licenses/
       - name: Upload Windows desktop app
         uses: actions/upload-artifact@v4
         with:
           name: moqcast-windows-${{ github.sha }}
-          path: windows/target/release/moqcast-windows.exe
+          path: |
+            windows/target/release/moqcast-windows.exe
+            windows/target/release/licenses/libaom.txt
           if-no-files-found: error
           retention-days: 14

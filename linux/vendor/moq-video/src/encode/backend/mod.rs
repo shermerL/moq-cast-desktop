@@ -2,10 +2,8 @@
 //!
 //! [`Backend`] is the seam between frame input prep (capture + color conversion,
 //! owned by [`Encoder`](super::Encoder)) and the codec itself. Every backend
-//! takes a raw [`Frame`] and emits Annex-B with in-band parameter sets (SPS/PPS,
-//! plus VPS for H.265), the framing the matching catalog importer expects. Each
-//! backend produces exactly one codec, so the producer can route its packets to
-//! the right importer.
+//! takes a raw [`Frame`] and emits access units in the format expected by
+//! the requested codec’s catalog importer.
 //!
 //! Output is stamped with the timestamp of the frame it was encoded from, not
 //! whichever frame happened to be going in. A backend that flushes each frame
@@ -14,8 +12,7 @@
 //!
 //! [`open`] picks the best backend for a [`Codec`](super::Codec) +
 //! [`Kind`](super::Kind): only candidates that support the requested codec are
-//! considered, hardware (platform-gated) before the OpenH264 software fallback
-//! when this build enables it.
+//! considered, with eligible hardware backends tried before software.
 
 use super::encoder::{Applied, Codec, Config, Kind};
 use crate::encode::Encoded;
@@ -120,6 +117,7 @@ fn keyframe_nal(codec: Codec, nal: &[u8]) -> bool {
 	match codec {
 		Codec::H264 => header & 0x1f == 5,
 		Codec::H265 => (16..=23).contains(&((header >> 1) & 0x3f)),
+		_ => false,
 	}
 }
 
@@ -138,6 +136,7 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 		let slice = match codec {
 			Codec::H264 => (1..=5).contains(&(header & 0x1f)),
 			Codec::H265 => (header >> 1) & 0x3f < 32,
+			_ => false,
 		};
 		if slice {
 			return keyframe_nal(codec, annexb);
@@ -158,6 +157,7 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 /// here, so a rename fails on the platform that renamed it rather than
 /// silently leaving a name nothing answers to.
 pub const NAMES: &[&str] = &[
+	"libaom",
 	"videotoolbox",
 	"mediafoundation",
 	"mediacodec",
@@ -232,10 +232,16 @@ const HARDWARE: &[Candidate] = &[
 	},
 ];
 
-/// Software fallbacks compiled into this build. Only H.264 (OpenH264) has one;
-/// H.265 is hardware-only. A slice so a build can omit it entirely and future
-/// software codecs can slot in.
+/// Software encoders included by the enabled Cargo features.
 const SOFTWARE: &[Candidate] = &[
+	#[cfg(feature = "software-codecs")]
+	Candidate {
+		name: "libaom",
+		codecs: &[Codec::Av1],
+		open: crate::software::Encoder::open,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
 	#[cfg(feature = "openh264")]
 	Candidate {
 		name: openh264::NAME,

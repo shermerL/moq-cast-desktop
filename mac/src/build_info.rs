@@ -37,7 +37,9 @@ mod tests {
         assert!(GENERATED_RECORD.contains(&format!("target={GENERATED_TARGET}\n")));
         assert_eq!(
             GENERATED_DEPENDENCY_IDENTITY,
-            format!("moq-dev/moq@{GENERATED_MOQ_REVISION}")
+            format!(
+                "moq-dev/moq@{GENERATED_MOQ_REVISION};vendored/moq-video@{GENERATED_MOQ_REVISION}"
+            )
         );
     }
 

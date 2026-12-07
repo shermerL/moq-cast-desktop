@@ -73,6 +73,7 @@ impl VideoToolbox {
 		let codec_type = match config.codec {
 			Codec::H264 => kCMVideoCodecType_H264,
 			Codec::H265 => kCMVideoCodecType_HEVC,
+			_ => return Err(Error::Unsupported("VideoToolbox encoder codec".into())),
 		};
 
 		let mut sink = Box::new(Sink {
