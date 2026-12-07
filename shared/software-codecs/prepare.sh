@@ -69,12 +69,15 @@ fi
     "$vpx/configure" --target="$vpx_target" "${vpx_args[@]}" --prefix="$prefix" \
         --disable-shared --disable-examples --disable-tools --disable-docs \
         --disable-unit-tests --disable-webm-io --disable-libyuv
-    make -j"${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
     if [[ $target == *-msvc ]]; then
+        # The default solution build also compiles Debug and the standalone rate-control library.
+        make NO_LAUNCH_DEVENV=1
+        msbuild.exe vpx.sln -t:vpx -p:Configuration=Release -p:Platform=x64
         mkdir -p "$prefix/include/vpx"
         cp "$vpx"/vpx/*.h "$prefix/include/vpx/"
         cp x64/Release/vpxmd.lib "$prefix/lib/vpx.lib"
     else
+        make -j"${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
         make install
     fi
 )
