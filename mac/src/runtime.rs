@@ -545,10 +545,11 @@ pub(crate) enum RuntimeCommand {
     StopWatching(Generation),
     SelectShareSource(ShareSelection),
     SetShareSystemAudio(bool),
-    StartSharing,
+    StartSharing(crate::video_format::VideoFormat),
     StartRelayShare {
         connection: Generation,
         prefix: relay::PublishPrefix,
+        format: crate::video_format::VideoFormat,
     },
     StopSharing(Generation),
     StopNetwork,
@@ -736,17 +737,24 @@ impl RuntimeOwner {
             .is_ok()
     }
 
-    pub(crate) fn start_sharing(&self) -> bool {
-        self.commands.try_send(RuntimeCommand::StartSharing).is_ok()
+    pub(crate) fn start_sharing(&self, format: crate::video_format::VideoFormat) -> bool {
+        self.commands
+            .try_send(RuntimeCommand::StartSharing(format))
+            .is_ok()
     }
 
     pub(crate) fn start_relay_share(
         &self,
         connection: Generation,
         prefix: relay::PublishPrefix,
+        format: crate::video_format::VideoFormat,
     ) -> bool {
         self.commands
-            .try_send(RuntimeCommand::StartRelayShare { connection, prefix })
+            .try_send(RuntimeCommand::StartRelayShare {
+                connection,
+                prefix,
+                format,
+            })
             .is_ok()
     }
 
@@ -1188,12 +1196,16 @@ async fn run(
             RuntimeInput::Command(Some(RuntimeCommand::SetShareSystemAudio(enabled))) => {
                 snapshot.set_share_system_audio(enabled);
             }
-            RuntimeInput::Command(Some(RuntimeCommand::StartSharing)) => {
+            RuntimeInput::Command(Some(RuntimeCommand::StartSharing(format))) => {
                 if let Some(services) = &services {
-                    start_share(&mut snapshot, services, &mut publication);
+                    start_share(&mut snapshot, services, &mut publication, format);
                 }
             }
-            RuntimeInput::Command(Some(RuntimeCommand::StartRelayShare { connection, prefix })) => {
+            RuntimeInput::Command(Some(RuntimeCommand::StartRelayShare {
+                connection,
+                prefix,
+                format,
+            })) => {
                 snapshot.relay.publish_request = snapshot
                     .relay
                     .publish_request
@@ -1210,13 +1222,14 @@ async fn run(
                         owner.publish_origin(),
                         publication::Destination::Relay(prefix),
                         start.selection,
+                        format,
                         start.system_audio,
                     );
                 }
             }
             RuntimeInput::Command(Some(RuntimeCommand::StopSharing(generation))) => {
                 if snapshot.media.generation() == generation {
-                    stop_share(&mut snapshot, &mut publication);
+                    stop_share(&mut snapshot, &mut publication).await;
                 }
             }
             RuntimeInput::Playback(Some(event)) => {
@@ -1268,7 +1281,7 @@ async fn close_relay(
     let mut errors = crate::cleanup::Errors::default();
     if snapshot.relay_media() {
         match snapshot.media_owner {
-            Some(MediaOwner::Share) => publication.stop(),
+            Some(MediaOwner::Share) => errors.result("publisher", publication.finish().await),
             Some(MediaOwner::Watch) => {
                 errors.result("playback", playback.stop().await);
                 frames.send_replace(None);
@@ -1522,6 +1535,7 @@ fn start_share(
     snapshot: &mut AppSnapshot,
     services: &network::Services,
     publication: &mut publication::Owner,
+    format: crate::video_format::VideoFormat,
 ) {
     if !snapshot.access().publish() {
         return;
@@ -1534,16 +1548,20 @@ fn start_share(
         services.publish_origin(),
         publication::Destination::Nearby(services.local_peer_id().to_owned()),
         start.selection,
+        format,
         start.system_audio,
     );
 }
 
-fn stop_share(snapshot: &mut AppSnapshot, publication: &mut publication::Owner) {
+async fn stop_share(snapshot: &mut AppSnapshot, publication: &mut publication::Owner) {
     let Some(generation) = snapshot.begin_stop_share() else {
         return;
     };
-    publication.stop();
+    let result = publication.finish().await;
     snapshot.finish_stop_media(generation);
+    if let Err(error) = result {
+        snapshot.clear_media(MediaPhase::Failed, Some(error));
+    }
 }
 
 fn apply_publication_event(snapshot: &mut AppSnapshot, event: PublicationEvent) {
@@ -1625,6 +1643,16 @@ fn apply_playback_event(
                     height,
                     "remote screen playback started"
                 );
+            }
+        }
+        PlaybackEvent::VideoCleared { generation } => {
+            if snapshot.media_owner == Some(MediaOwner::Watch)
+                && snapshot.media.generation() == Generation(generation)
+            {
+                snapshot.media_decoder = None;
+                snapshot.media_video_codec = None;
+                snapshot.media_width = None;
+                snapshot.media_height = None;
             }
         }
         PlaybackEvent::VideoChanged {

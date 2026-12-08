@@ -39,6 +39,7 @@ impl From<anyhow::Error> for Failure {
 
 pub(crate) struct Options {
     pub(crate) system_audio: bool,
+    pub(crate) format: crate::video_format::VideoFormat,
     pub(crate) source: CaptureSource,
 }
 
@@ -50,6 +51,8 @@ pub(crate) struct Publication {
     catalog: moq_mux::catalog::Producer,
     #[cfg(target_os = "linux")]
     clock: moq_mux::Clock,
+    #[cfg(target_os = "linux")]
+    format: crate::video_format::VideoFormat,
     #[cfg(target_os = "linux")]
     system_audio: bool,
     #[cfg(target_os = "linux")]
@@ -77,13 +80,20 @@ impl Publication {
                 catalog,
                 clock,
                 system_audio: options.system_audio,
+                format: options.format,
                 source: options.source,
             })
         }
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (origin, path, options.system_audio, options.source);
+            let _ = (
+                origin,
+                path,
+                options.system_audio,
+                options.format,
+                options.source,
+            );
             anyhow::bail!("screen sharing is available only on Linux")
         }
     }
@@ -107,9 +117,9 @@ impl Publication {
         .await
     }
 
-    /// Validate the selected source, open capture, and publish H.264.
+    /// Validate the selected source, open capture, and publish the requested video format.
     pub(crate) async fn run(
-        self,
+        mut self,
         mut cancelled: watch::Receiver<bool>,
         ready: Option<impl std::future::Future<Output = ()>>,
         audio_failed: impl AsyncFnOnce(String),
@@ -131,35 +141,39 @@ impl Publication {
             capture.cleanup = Some(cleanup.handle());
 
             let mut encode = moq_video::encode::Options::default();
-            encode.codec = moq_video::encode::Codec::H264;
+            encode.codec = match self.format {
+                crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
+                crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+            };
             encode.kind = moq_video::encode::Kind::Auto;
             encode.max_size = Some(moq_video::Size::new(1920, 1080));
-            let result = {
-                let media = async {
-                    let mut options = moq_video::encode::Capture::default();
-                    options.capture = capture;
-                    options.encode = encode;
-                    let video = moq_video::encode::publish_capture(
-                        self.broadcast.clone(),
-                        self.catalog.clone(),
-                        options,
-                    );
-                    let video = local_video::run(video, &self.catalog, ready);
-                    self.run_tracks(video, audio_failed)
-                        .await
-                        .map_err(anyhow::Error::from)
-                };
-                let stopped = *cancelled.borrow();
-                if stopped {
-                    Ok(())
-                } else {
+            let result = async {
+                let mut options = moq_video::encode::Capture::default();
+                options.capture = capture;
+                options.encode = encode;
+                let (control, driver) = moq_video::encode::Control::new(
+                    self.broadcast.clone(),
+                    self.catalog.clone(),
+                    options,
+                )?;
+                let video = async {
+                    let run = driver.run();
+                    tokio::pin!(run);
                     tokio::select! {
                         biased;
-                        _ = cancelled.changed() => Ok(()),
-                        result = media => result,
+                        result = &mut run => result,
+                        _ = cancelled.changed() => {
+                            drop(control);
+                            run.await
+                        }
                     }
-                }
-            };
+                };
+                let video = local_video::run(video, &self.catalog, ready);
+                self.run_tracks(video, audio_failed).await?;
+                self.catalog.finish()?;
+                Ok::<(), anyhow::Error>(())
+            }
+            .await;
             // Drop the media future before awaiting the parent-owned portal close.
             let closed = cleanup.finish().await;
             match (result, closed) {

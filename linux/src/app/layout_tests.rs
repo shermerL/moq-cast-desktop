@@ -8,6 +8,7 @@ fn fixture() -> (MoqCastApp, tokio::sync::mpsc::Receiver<UserCommand>) {
     (
         MoqCastApp {
             page: Page::Nearby,
+            format: Default::default(),
             relay_ui: Default::default(),
             selected_peer: None,
             settings_open: false,

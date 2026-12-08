@@ -16,4 +16,7 @@ pub mod app;
 mod network;
 mod publish;
 pub mod runtime;
+#[path = "../../shared/video-format.rs"]
+mod video_format;
+
 mod screen_path;

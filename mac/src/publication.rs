@@ -1,4 +1,4 @@
-//! ScreenCaptureKit source selection and H.264 screen publication ownership.
+//! ScreenCaptureKit source selection and screen publication ownership.
 
 use std::future::{Future, pending};
 use std::pin::Pin;
@@ -96,9 +96,19 @@ pub(crate) enum Event {
     },
 }
 
-type Operation = Pin<Box<dyn Future<Output = Result<Publication, Failure>>>>;
+type Operation = Pin<Box<dyn Future<Output = Result<ActivePublication, Failure>>>>;
 type Running = Pin<Box<dyn Future<Output = Result<(), Failure>>>>;
 type AudioRunning = Pin<Box<dyn Future<Output = Result<(), String>>>>;
+
+struct ActivePublication {
+    path: String,
+    audio: AudioStatus,
+    source_size: (u32, u32),
+    format: crate::video_format::VideoFormat,
+    operation: Running,
+    stop: tokio::sync::oneshot::Sender<()>,
+    audio_events: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
 
 #[derive(Default)]
 enum Stage {
@@ -111,6 +121,7 @@ enum Stage {
     Running {
         generation: u64,
         operation: Running,
+        stop: tokio::sync::oneshot::Sender<()>,
         audio_events: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
     },
 }
@@ -142,6 +153,7 @@ impl Owner {
         origin: moq_net::origin::Producer,
         destination: Destination,
         selection: Selection,
+        format: crate::video_format::VideoFormat,
         system_audio: bool,
     ) {
         self.stop();
@@ -150,10 +162,16 @@ impl Owner {
             SourceKind::Display => Source::Display,
             SourceKind::Window => Source::Window,
         };
-        self.observation = Some(Session::publish(generation, source, false));
+        let session = Session::publish(generation, source, false);
+        let span = session.capture_span();
+        self.observation = Some(session);
         self.stage = Stage::Preparing {
             generation,
-            operation: Box::pin(prepare(origin, destination, selection, system_audio)),
+            operation: Box::pin(async move {
+                let publication =
+                    prepare(origin, destination, selection, format, system_audio).await?;
+                publication.start_video(span).await
+            }),
         };
     }
 
@@ -162,6 +180,26 @@ impl Owner {
         if let Some(session) = self.observation.take() {
             session.stopped();
         }
+    }
+
+    pub(crate) async fn finish(&mut self) -> Result<(), String> {
+        let result = match std::mem::take(&mut self.stage) {
+            Stage::Running {
+                operation, stop, ..
+            } => {
+                let _ = stop.send(());
+                operation.await.map_err(|error| error.message)
+            }
+            Stage::Idle | Stage::Preparing { .. } => Ok(()),
+        };
+        if let Some(session) = self.observation.take() {
+            if result.is_ok() {
+                session.stopped();
+            } else {
+                session.finish(true);
+            }
+        }
+        result
     }
 
     pub(crate) fn connection_lost(&mut self) {
@@ -182,30 +220,22 @@ impl Owner {
                     let generation = *generation;
                     match operation.as_mut().await {
                         Ok(publication) => {
-                            let path = publication.path.clone();
-                            let audio = publication.audio_status();
                             if let Some(session) = &self.observation {
-                                session.format("H.264", Some(publication.source_size));
+                                session.format(
+                                    publication.format.label(),
+                                    Some(publication.source_size),
+                                );
                             }
-                            let (audio_events_tx, audio_events) =
-                                tokio::sync::mpsc::unbounded_channel();
-                            use tracing::Instrument;
-                            let span = self
-                                .observation
-                                .as_ref()
-                                .expect("active publication owns a session")
-                                .capture_span();
                             self.stage = Stage::Running {
                                 generation,
-                                operation: Box::pin(
-                                    publication.run(audio_events_tx).instrument(span),
-                                ),
-                                audio_events: Some(audio_events),
+                                operation: publication.operation,
+                                stop: publication.stop,
+                                audio_events: Some(publication.audio_events),
                             };
                             return Event::Announced {
                                 generation,
-                                path,
-                                audio,
+                                path: publication.path,
+                                audio: publication.audio,
                             };
                         }
                         Err(error) => {
@@ -224,6 +254,7 @@ impl Owner {
                     generation,
                     operation,
                     audio_events,
+                    ..
                 } => {
                     let generation = *generation;
                     if let Some(events) = audio_events.as_mut() {
@@ -258,6 +289,7 @@ struct Publication {
     catalog: moq_mux::catalog::Producer,
     source: moq_video::capture::Source,
     source_size: (u32, u32),
+    format: crate::video_format::VideoFormat,
     audio: AudioPlan,
 }
 
@@ -270,9 +302,49 @@ impl Publication {
         }
     }
 
+    async fn start_video(self, span: tracing::Span) -> Result<ActivePublication, Failure> {
+        use tracing::Instrument;
+        let mut catalog = self
+            .catalog
+            .consume()
+            .map_err(|error| Failure::pipeline(error.to_string()))?;
+        let (tx, audio_events) = tokio::sync::mpsc::unbounded_channel();
+        let path = self.path.clone();
+        let source_size = self.source_size;
+        let format = self.format;
+        let audio = self.audio_status();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let mut operation: Running = Box::pin(self.run(tx, stopped).instrument(span));
+        // Only advertise Sharing to the UI once the requested encoder produced a rendition.
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut operation => {
+                    result?;
+                    return Err(Failure::pipeline("Video sharing ended before its track was ready."));
+                }
+                next = catalog.next() => {
+                    let next = next.map_err(|error| Failure::pipeline(error.to_string()))?
+                        .ok_or_else(|| Failure::pipeline("The local video catalog closed before sharing started."))?;
+                    if !next.video.renditions.is_empty() { break; }
+                }
+            }
+        }
+        Ok(ActivePublication {
+            path,
+            source_size,
+            format,
+            audio,
+            operation,
+            stop,
+            audio_events,
+        })
+    }
+
     async fn run(
-        self,
+        mut self,
         audio_events: tokio::sync::mpsc::UnboundedSender<String>,
+        stopped: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<(), Failure> {
         let mut capture = moq_video::capture::Config::default();
         capture.source = self.source.clone();
@@ -280,7 +352,10 @@ impl Publication {
         capture.cursor = true;
 
         let mut encode = moq_video::encode::Options::default();
-        encode.codec = moq_video::encode::Codec::H264;
+        encode.codec = match self.format {
+            crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
+            crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+        };
         encode.kind = moq_video::encode::Kind::Auto;
 
         let video_broadcast = self.broadcast.clone();
@@ -288,14 +363,37 @@ impl Publication {
         let mut options = moq_video::encode::Capture::default();
         options.capture = capture;
         options.encode = encode;
+        let format = self.format;
         let video: Running = Box::pin(async move {
-            tracing::info!(codec = "H.264", "screen publication requested");
-            moq_video::encode::publish_capture(video_broadcast, video_catalog, options)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, "screen publication ended");
-                    Failure::pipeline("Screen sharing stopped because capture or encoding failed.")
-                })
+            tracing::info!(codec = format.label(), "screen publication requested");
+            let encode = async {
+                let (control, driver) =
+                    moq_video::encode::Control::new(video_broadcast, video_catalog, options)?;
+                let run = driver.run();
+                tokio::pin!(run);
+                tokio::select! {
+                    biased;
+                    result = &mut run => result,
+                    Ok(()) = stopped => {
+                        drop(control);
+                        run.await
+                    }
+                }
+            };
+            encode.await.map_err(|error| {
+                tracing::warn!(%error, "screen publication ended");
+                if matches!(error, moq_video::Error::NoEncoder(_)) {
+                    Failure::pipeline(format!(
+                        "No {} encoder could open for this source.",
+                        format.label()
+                    ))
+                } else {
+                    Failure::pipeline(format!(
+                        "Screen capture or {} encoding failed: {error}",
+                        format.label()
+                    ))
+                }
+            })
         });
 
         let audio = match self.audio {
@@ -328,7 +426,10 @@ impl Publication {
             AudioPlan::Off | AudioPlan::Unavailable(_) => None,
         };
 
-        run_tracks(video, audio, audio_events).await
+        run_tracks(video, audio, audio_events).await?;
+        self.catalog
+            .finish()
+            .map_err(|error| Failure::pipeline(error.to_string()))
     }
 }
 
@@ -369,6 +470,7 @@ async fn prepare(
     origin: moq_net::origin::Producer,
     destination: Destination,
     selection: Selection,
+    format: crate::video_format::VideoFormat,
     system_audio: bool,
 ) -> Result<Publication, Failure> {
     let source_kind = selection.kind();
@@ -402,6 +504,7 @@ async fn prepare(
         catalog,
         source,
         source_size,
+        format,
         audio,
     })
 }
@@ -510,6 +613,7 @@ mod tests {
                 window_id,
                 label: "designated test window".into(),
             },
+            crate::video_format::VideoFormat::H264,
             false,
         );
         let exchange = async {

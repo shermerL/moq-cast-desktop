@@ -11,6 +11,9 @@ enum Sequence {
     AdvertisedAlternative,
     LaterAlternative,
     DisabledOnlyBetweenTracks,
+    DisabledOnlyBeforeFirstFrame,
+    RejectedStartupConfig,
+    RejectedReplacementConfig,
     NoPlayableFrame,
     UnplayedTrackEnds,
     MediaFailure,
@@ -71,13 +74,49 @@ async fn terminal(events: &mut mpsc::Receiver<ViewEvent>) -> Result<(), String> 
     }
 }
 
-fn advertise_disabled_vp8(catalog: &mut moq_mux::catalog::Producer) -> anyhow::Result<()> {
+fn advertise_disabled_vp8(
+    catalog: &mut moq_mux::catalog::Producer,
+    remove_first: bool,
+) -> anyhow::Result<()> {
     let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
     config.enabled = false;
     catalog.mutate(|entry| {
+        if remove_first {
+            entry.video.renditions.remove("a.avc3");
+        }
         entry.video.renditions.insert("disabled-vp8".into(), config);
     })?;
     Ok(())
+}
+
+async fn waiting_for_video(events: &mut mpsc::Receiver<ViewEvent>) {
+    loop {
+        match events.recv().await.expect("waiting for replacement") {
+            ViewEvent::WaitingForVideo { generation } => {
+                assert_eq!(generation, 1);
+                return;
+            }
+            ViewEvent::Ended { result, .. } => {
+                panic!("watch ended while awaiting video: {result:?}")
+            }
+            _ => {}
+        }
+    }
+}
+
+fn omit_avcc(
+    catalog: &mut moq_mux::catalog::Producer,
+) -> anyhow::Result<hang::catalog::VideoConfig> {
+    let working = catalog.snapshot().video.renditions["a.avc3"].clone();
+    catalog.mutate(|entry| {
+        let video = entry.video.renditions.get_mut("a.avc3").unwrap();
+        // The SDK reports Codec before probing a backend for CMAF without avcC.
+        video.container = hang::catalog::Container::Cmaf {
+            init: vec![1].into(),
+        };
+        video.description = None;
+    })?;
+    Ok(working)
 }
 
 async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
@@ -100,6 +139,11 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
         catalog.clone()
     };
     let mut first = track("a.avc3", &media_catalog)?;
+    let working = if sequence == Sequence::RejectedStartupConfig {
+        Some(omit_avcc(&mut catalog)?)
+    } else {
+        None
+    };
     if sequence == Sequence::RemovedReader {
         catalog.mutate(|entry| entry.video = media_catalog.snapshot().video)?;
     }
@@ -121,8 +165,14 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     let (frames, mut received) = watch::channel(None);
     let (stop, cancel) = watch::channel(None);
     let (_volume, volume) = watch::channel(50);
-    let session =
-        crate::watch_session::WatchSession::new(1, WatchSource::Nearby, &Default::default());
+    let source = match sequence {
+        Sequence::AdvertisedAlternative
+        | Sequence::LaterAlternative
+        | Sequence::DisabledOnlyBetweenTracks
+        | Sequence::DisabledOnlyBeforeFirstFrame => WatchSource::Relay,
+        _ => WatchSource::Nearby,
+    };
+    let session = crate::watch_session::WatchSession::new(1, source, &Default::default());
     let subscriber = tokio::spawn(run(
         session,
         "fixture".into(),
@@ -133,16 +183,58 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
         volume,
     ));
 
+    if let Some(working) = working {
+        waiting_for_video(&mut inbox).await;
+        assert!(received.borrow().is_none());
+        catalog.mutate(|entry| {
+            entry.video.renditions.insert("a.avc3".into(), working);
+        })?;
+    }
     first.demand().used().await?;
     if !matches!(
         sequence,
-        Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds
+        Sequence::NoPlayableFrame
+            | Sequence::UnplayedTrackEnds
+            | Sequence::DisabledOnlyBeforeFirstFrame
     ) {
         publish_frames(&mut first, &config, 0)?;
         presented(&mut inbox, &received, 1).await;
     }
     match sequence {
-        Sequence::NoPlayableFrame | Sequence::CatalogFirst => catalog.finish()?,
+        Sequence::NoPlayableFrame | Sequence::CatalogFirst | Sequence::RejectedStartupConfig => {
+            catalog.finish()?;
+        }
+        Sequence::RejectedReplacementConfig => {
+            let working = omit_avcc(&mut catalog)?;
+            waiting_for_video(&mut inbox).await;
+            assert!(received.borrow().is_none());
+            let demand = first.demand();
+            demand.unused().await?;
+            catalog.mutate(|entry| {
+                entry.video.renditions.insert("a.avc3".into(), working);
+            })?;
+            demand.used().await?;
+            publish_frames(&mut first, &config, 30)?;
+            presented(&mut inbox, &received, 2).await;
+            catalog.finish()?;
+        }
+        Sequence::DisabledOnlyBeforeFirstFrame => {
+            // Leave the old media track open: a disabled-only snapshot isn't EOF.
+            advertise_disabled_vp8(&mut catalog, true)?;
+            waiting_for_video(&mut inbox).await;
+            assert!(received.borrow().is_none());
+            assert!(first.demand().is_used());
+            let mut next = track("b.avc3", &catalog)?;
+            next.demand().used().await?;
+            publish_frames(&mut next, &config, 0)?;
+            presented(&mut inbox, &received, 2).await;
+            assert_eq!(
+                received.borrow().as_ref().unwrap().identity.view_generation,
+                1
+            );
+            next.finish()?;
+            catalog.finish()?;
+        }
         Sequence::UnplayedTrackEnds => first.finish()?,
         Sequence::RemovedReader => {
             catalog.mutate(|entry| {
@@ -184,7 +276,7 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
                     .renditions
                     .contains_key("a.avc3")
             );
-            advertise_disabled_vp8(&mut catalog)?;
+            advertise_disabled_vp8(&mut catalog, false)?;
             first.finish()?;
             drop(first);
             loop {
@@ -193,18 +285,7 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
                     break;
                 }
             }
-            loop {
-                match inbox.recv().await.expect("waiting for replacement") {
-                    ViewEvent::WaitingForVideo { generation } => {
-                        assert_eq!(generation, 1);
-                        break;
-                    }
-                    ViewEvent::Ended { result, .. } => {
-                        panic!("disabled-only update ended a live watch: {result:?}")
-                    }
-                    _ => {}
-                }
-            }
+            waiting_for_video(&mut inbox).await;
             assert!(received.borrow().is_none());
             let mut next = track("b.avc3", &catalog)?;
             let demand = next.demand();
@@ -300,10 +381,25 @@ async fn disabled_only_catalog_between_two_h264_tracks_keeps_the_same_watch() {
 }
 
 #[tokio::test]
+async fn disabled_only_catalog_before_first_frame_keeps_the_same_watch() {
+    verify(Sequence::DisabledOnlyBeforeFirstFrame).await;
+}
+
+#[tokio::test]
+async fn rejected_startup_config_recovers_on_the_same_track() {
+    verify(Sequence::RejectedStartupConfig).await;
+}
+
+#[tokio::test]
+async fn rejected_replacement_config_recovers_on_the_same_track() {
+    verify(Sequence::RejectedReplacementConfig).await;
+}
+
+#[tokio::test]
 async fn disabled_only_catalog_at_startup_reports_no_supported_video() -> anyhow::Result<()> {
     let mut broadcast = moq_tokio::origin::spawn().create_broadcast("fixture")?;
     let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
-    advertise_disabled_vp8(&mut catalog)?;
+    advertise_disabled_vp8(&mut catalog, false)?;
     let (events, mut inbox) = mpsc::channel(16);
     let (frames, received) = watch::channel(None);
     let (_stop, cancel) = watch::channel(None);
@@ -321,10 +417,13 @@ async fn disabled_only_catalog_at_startup_reports_no_supported_video() -> anyhow
         ),
     )
     .await?;
-    assert_eq!(result.unwrap_err(), "remote screen has no H.264 rendition");
+    assert_eq!(
+        result.unwrap_err(),
+        "remote screen has no enabled video rendition"
+    );
     assert_eq!(
         terminal(&mut inbox).await.unwrap_err(),
-        "remote screen has no H.264 rendition"
+        "remote screen has no enabled video rendition"
     );
     assert!(received.borrow().is_none());
     Ok(())
@@ -412,4 +511,73 @@ async fn export_watch_exit_reasons() {
         assert!(previous_id.is_none_or(|prior| id > prior), "{sequence:?}");
         previous_id = Some(id);
     }
+}
+
+#[path = "../../../shared/test-media/hevc.rs"]
+mod hevc_reference;
+
+#[tokio::test]
+#[ignore = "requires a Windows HEVC decoder; no capture or encoder is used"]
+async fn watch_external_hevc_reference() -> anyhow::Result<()> {
+    let source = moq_net::broadcast::Info::new().produce();
+    let consumer = source.consume();
+    let feed = hevc_reference::feed(source)?;
+    let session =
+        crate::watch_session::WatchSession::new(1, WatchSource::Nearby, &Default::default());
+    let (events, mut inbox) = mpsc::channel(8);
+    let (frames, mut decoded) = watch::channel(None);
+    let (stop, canceled) = watch::channel(None);
+    let (_volume, volume) = watch::channel(100);
+    let playback = run(
+        session,
+        "reference".into(),
+        consumer,
+        events,
+        frames,
+        canceled,
+        volume,
+    );
+    let observe = async {
+        let mut samples = Vec::new();
+        let mut decoder_info = None;
+        while samples.len() < 8 || decoder_info.is_none() {
+            tokio::select! {
+                event = inbox.recv() => match event {
+                    Some(ViewEvent::DecoderReady { decoder, video_codec, width:160, height:96, .. }) => decoder_info = Some((decoder,video_codec)),
+                    Some(ViewEvent::Ended { result, .. }) => anyhow::bail!("decoder ended: {result:?}"),
+                    None => anyhow::bail!("watcher closed"),
+                    _ => {}
+                },
+                result = decoded.changed() => {
+                    result?;
+                    let Some(frame) = decoded.borrow_and_update().clone() else { continue; };
+                    anyhow::ensure!((frame.width, frame.height) == (160,96));
+                    let pts = frame.timestamp_us;
+                    let level = frame.rgba[0];
+                    let black = (pts / 100_000).is_multiple_of(2);
+                    anyhow::ensure!(if black { level < 40 } else { level > 210 }, "pts={pts} red={level}");
+                    if let Some(&(previous,_)) = samples.last() { anyhow::ensure!(pts > previous); }
+                    samples.push((pts,level));
+                }
+            }
+        }
+        anyhow::ensure!(
+            samples.iter().any(|&(_, y)| y < 40) && samples.iter().any(|&(_, y)| y > 210)
+        );
+        eprintln!("external HEVC 160x96 backend/codec={decoder_info:?} (pts_us,red)={samples:?}");
+        Ok(())
+    };
+    tokio::pin!(playback);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::select! {
+            r = &mut playback => anyhow::bail!("watcher ended: {r:?}"),
+            r = feed => r,
+            r = observe => {
+                r?;
+                stop.send_replace(Some(WatchStop::User));
+                playback.await.map_err(anyhow::Error::msg)
+            }
+        }
+    })
+    .await?
 }

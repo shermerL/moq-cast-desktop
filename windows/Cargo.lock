@@ -3249,7 +3249,6 @@ dependencies = [
 [[package]]
 name = "moq-video"
 version = "0.1.10"
-source = "git+https://github.com/moq-dev/moq?rev=f8215bc47199b48512d805ae9fc710cc6586de51#f8215bc47199b48512d805ae9fc710cc6586de51"
 dependencies = [
  "anyhow",
  "block2 0.6.2",

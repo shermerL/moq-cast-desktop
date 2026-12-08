@@ -1,20 +1,9 @@
 //! Process-local media observations for the explicitly requested local export.
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tracing::field::{Field, Visit};
 
 static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(Default::default);
-static NEXT_SOFTWARE: AtomicBool = AtomicBool::new(false);
-
-/// Select software decoding for the next watch in this process.
-pub fn set_next_software(value: bool) {
-    NEXT_SOFTWARE.store(value, Ordering::Relaxed);
-}
-/// Read the preference without changing a running watch.
-pub fn next_software() -> bool {
-    NEXT_SOFTWARE.load(Ordering::Relaxed)
-}
 
 /// Capture source selected for publication.
 #[derive(Clone, Copy, Debug)]
@@ -75,7 +64,6 @@ pub struct Record {
     pub dimensions: Option<(u32, u32)>,
     /// A scoped SDK observation of hardware refusal for this decoder.
     pub hardware_refused: bool,
-    no_software_decoder: bool,
     observed_backend: bool,
     opens: u32,
     started: i64,
@@ -109,7 +97,7 @@ impl Record {
         "status":self.status,"requested":self.policy,"codec":self.codec,"backend":self.backend,
         "execution":self.execution(),"dimensions":self.dimensions,"backend_opens":self.opens,
         "backend_availability":if self.backend.is_some() {"observed"} else if self.awaiting_backend() {"pending"} else {"unavailable"},
-        "failure_reason":self.no_software_decoder.then_some("no_software_decoder"),
+        "failure_reason":Value::Null,
         "failure_stage": if self.status == "failed" { Some(if self.opens == 0 { "before_first_backend" } else { "after_backend_open" }) } else { None },
         "fallback_reason":self.hardware_refused.then_some("hardware_candidates_refused")})
     }
@@ -133,15 +121,10 @@ impl History {
             generation,
             source,
             policy,
-            codec: if source.is_watch() {
-                None
-            } else {
-                Some("H.264")
-            },
+            codec: None,
             backend: None,
             dimensions: None,
             hardware_refused: false,
-            no_software_decoder: false,
             observed_backend: false,
             opens: 0,
             started: time,
@@ -185,22 +168,15 @@ impl History {
 pub struct Session {
     id: u64,
     generation: u64,
-    software: bool,
 }
 impl Session {
-    /// Freeze the process preference when the watch is accepted.
+    /// Start an automatic decoder selection for this watch.
     pub fn watch(generation: u64, source: WatchSource) -> Self {
-        let software = next_software();
-        let id = HISTORY.lock().unwrap().start(
-            generation,
-            SessionSource::Watch(source),
-            if software { "software" } else { "auto" },
-        );
-        Self {
-            id,
-            generation,
-            software,
-        }
+        let id = HISTORY
+            .lock()
+            .unwrap()
+            .start(generation, SessionSource::Watch(source), "auto");
+        Self { id, generation }
     }
     /// Begin the publisher record before preparing the requested source.
     pub fn publish(generation: u64, source: Source, hardware_only: bool) -> Self {
@@ -209,19 +185,11 @@ impl Session {
             SessionSource::Publish(source),
             if hardware_only { "hardware" } else { "auto" },
         );
-        Self {
-            id,
-            generation,
-            software: false,
-        }
+        Self { id, generation }
     }
     /// Original generation owned by the platform runtime.
     pub fn generation(&self) -> u64 {
         self.generation
-    }
-    /// Strict policy for this watch, including decoder reconstruction.
-    pub fn software(&self) -> bool {
-        self.software
     }
     /// Attribute typed capture-driver observations to the publication future.
     pub fn capture_span(&self) -> tracing::Span {
@@ -242,6 +210,7 @@ impl Session {
                 Some("avc1" | "avc3" | "H264") => Some("H.264"),
                 Some("hev1" | "hvc1") => Some("H.265"),
                 _ if codec == "H.264" => Some("H.264"),
+                _ if codec == "H.265" => Some("H.265"),
                 _ => None,
             };
             r.dimensions = size;
@@ -259,19 +228,6 @@ impl Session {
         {
             record.dimensions = Some((width, height));
             record.observed = now();
-        }
-    }
-    /// Record a typed NoDecoder result when this session explicitly requested software.
-    pub fn no_decoder(&self) {
-        if self.software
-            && let Some(record) = HISTORY
-                .lock()
-                .unwrap()
-                .current
-                .as_mut()
-                .filter(|r| r.id == self.id)
-        {
-            record.no_software_decoder = true;
         }
     }
     /// Record the instance actually opened, independently of the presentation surface.
@@ -311,16 +267,6 @@ pub fn watch_record(generation: u64) -> Option<Record> {
         .filter(|r| r.source.is_watch() && r.generation == generation)
         .cloned()
 }
-/// Whether the displayed terminal watch failed because no strict software decoder opened.
-pub fn software_decoder_failed(generation: u64) -> bool {
-    HISTORY.lock().unwrap().ended.as_ref().is_some_and(|r| {
-        r.generation == generation
-            && r.source.is_watch()
-            && r.status == "failed"
-            && r.no_software_decoder
-    })
-}
-
 /// Read the current local publication.
 pub fn publication() -> Option<Record> {
     HISTORY
@@ -479,9 +425,7 @@ mod tests {
         assert_eq!(publication().unwrap().execution(), Some("software"));
         let running = ExportRequest::new(temp.path().join("running.zip"));
         old.stopped();
-        set_next_software(false);
         let first = Session::watch(11, WatchSource::Nearby);
-        set_next_software(true);
         tracing::dispatcher::with_default(&subscriber, || {
             first.decoder_span().in_scope(|| {
                 tracing::warn!(target:"moq_video::decode::backend",
@@ -489,10 +433,8 @@ mod tests {
             });
         });
         first.decoder("openh264");
-        assert!(!first.software());
         first.finish(false);
         let second = Session::watch(12, WatchSource::Relay);
-        assert!(second.software());
         assert!(watch_record(11).is_none());
         first.decoder("mediafoundation");
         first.finish(true);
@@ -514,8 +456,6 @@ mod tests {
         });
         assert!(!watch_record(12).unwrap().hardware_refused);
         second.decoder("openh264");
-        set_next_software(false);
-        assert!(second.software());
         handle.export(running).unwrap();
         handle
             .export(ExportRequest::new(temp.path().join("pair.zip")))
@@ -537,7 +477,7 @@ mod tests {
         assert_eq!(pair["last_ended"]["source"], "nearby");
         assert_eq!(pair["last_ended"]["status"], "ended");
         assert!(publication().is_none());
-        assert_eq!(pair["current"]["requested"], "software");
+        assert_eq!(pair["current"]["requested"], "auto");
         assert_eq!(pair["last_ended"]["requested"], "auto");
         assert_eq!(
             pair["last_ended"]["fallback_reason"],
@@ -557,21 +497,13 @@ mod tests {
         assert_eq!(record.opens, 5);
         drop(second);
         assert_eq!(snapshot()["last_ended"]["status"], "cancelled");
-        set_next_software(true);
         let failed = Session::watch(13, WatchSource::Relay);
-        set_next_software(false);
-        failed.no_decoder();
         failed.finish(true);
         handle
             .export(ExportRequest::new(temp.path().join("failed.zip")))
             .unwrap();
         let failure = read("failed.zip");
-        assert!(software_decoder_failed(13));
-        assert!(!software_decoder_failed(12));
-        assert_eq!(
-            failure["last_ended"]["failure_reason"],
-            "no_software_decoder"
-        );
+        assert!(failure["last_ended"]["failure_reason"].is_null());
         assert_eq!(failure["version"], 1);
         assert!(failure["current"].is_null());
         assert_eq!(

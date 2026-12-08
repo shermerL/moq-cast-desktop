@@ -2,52 +2,25 @@
 use eframe::egui;
 use moqcast_diagnostics::media;
 
-pub(crate) fn settings(ui: &mut egui::Ui, chinese: bool) {
-    let mut software = media::next_software();
-    moqcast_ui::v2::settings_row(
-        ui,
-        if chinese {
-            "下次观看解码"
-        } else {
-            "Next watch decoder"
-        },
-        |ui| {
-            let automatic = if chinese { "自动" } else { "Auto" };
-            let software_only = if chinese {
-                "仅软件"
-            } else {
-                "Software only"
-            };
-            moqcast_ui::v2::select(
-                ui,
-                egui::ComboBox::from_id_salt("next-watch-decoder").selected_text(if software {
-                    software_only
-                } else {
-                    automatic
-                }),
-                |ui| {
-                    ui.selectable_value(&mut software, false, automatic);
-                    ui.selectable_value(&mut software, true, software_only);
-                },
-            );
-        },
-    );
-    if software != media::next_software() {
-        media::set_next_software(software);
-    }
-    let p = moqcast_ui::v2::Palette::for_ui(ui);
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(if chinese {
-                "下次观看时生效，重启后恢复自动。"
-            } else {
-                "Applies to the next watch. Restarting restores Auto."
-            })
-            .size(12.0)
-            .color(p.muted),
-        )
-        .wrap(),
-    );
+use crate::video_format::VideoFormat;
+
+pub(crate) fn sharing_format(ui: &mut egui::Ui, chinese: bool, selected: &mut VideoFormat) {
+    let label = if chinese {
+        "视频格式"
+    } else {
+        "Video format"
+    };
+    moqcast_ui::v2::settings_row(ui, label, |ui| {
+        moqcast_ui::v2::select(
+            ui,
+            egui::ComboBox::from_id_salt(label).selected_text(selected.label()),
+            |ui| {
+                for &format in VideoFormat::FORMATS {
+                    ui.selectable_value(selected, format, format.label());
+                }
+            },
+        );
+    });
 }
 
 pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool) {
@@ -116,12 +89,4 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool) {
         false,
         render,
     );
-}
-
-pub(crate) fn software_failure(generation: u64, chinese: bool) -> Option<&'static str> {
-    media::software_decoder_failed(generation).then_some(if chinese {
-        "没有可用的软件解码器。可在设置中将下次观看改为自动。"
-    } else {
-        "No software decoder could open this video. Select Auto in Settings for the next watch."
-    })
 }

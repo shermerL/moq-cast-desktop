@@ -491,7 +491,9 @@ fn paint_facts(
     let decoder = info.decoder.unwrap_or(missing);
     let mut facts_text = format!(
         "{res} · {} · {decoder}",
-        info.video_codec.unwrap_or(missing)
+        info.video_codec
+            .map(crate::components::player_info::video_format)
+            .unwrap_or(missing)
     );
     if rebuilt && info.decoder.is_some() {
         facts_text.push_str(t.get(" (已重建)", " (rebuilt)"));

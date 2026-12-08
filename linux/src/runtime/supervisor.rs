@@ -640,6 +640,7 @@ impl Supervisor {
                 connection,
                 prefix,
                 system_audio,
+                format,
                 source,
             } => {
                 self.state.relay.publish_request += 1;
@@ -653,7 +654,7 @@ impl Supervisor {
                     };
                     self.state.media = MediaState::PreparingPublish;
                     self.state.last_error = None;
-                    self.launch_publish(system_audio, source, Some((origin, path)));
+                    self.launch_publish(system_audio, format, source, Some((origin, path)));
                 }
                 LoopAction::Changed
             }
@@ -666,8 +667,9 @@ impl Supervisor {
             UserCommand::RefreshCaptureSources => self.refresh_sources(),
             UserCommand::StartScreenShare {
                 system_audio,
+                format,
                 source,
-            } => self.start_publish(system_audio, source),
+            } => self.start_publish(system_audio, format, source),
             UserCommand::StopScreenShare | UserCommand::StopWatching { .. }
                 if self.state.route.is_relay() =>
             {
@@ -1159,7 +1161,12 @@ impl Supervisor {
         LoopAction::Changed
     }
 
-    fn start_publish(&mut self, system_audio: bool, source: CaptureSource) -> LoopAction {
+    fn start_publish(
+        &mut self,
+        system_audio: bool,
+        format: crate::video_format::VideoFormat,
+        source: CaptureSource,
+    ) -> LoopAction {
         if let Err(error) = self.state.begin_publish() {
             self.state.last_error = Some(error.to_string());
             return LoopAction::Changed;
@@ -1171,12 +1178,13 @@ impl Supervisor {
             .as_ref()
             .zip(self.origins.as_ref())
             .map(|(peer, origins)| (origins.publish.clone(), crate::screen_path::for_peer(peer)));
-        self.launch_publish(system_audio, source, destination)
+        self.launch_publish(system_audio, format, source, destination)
     }
 
     fn launch_publish(
         &mut self,
         system_audio: bool,
+        format: crate::video_format::VideoFormat,
         source: CaptureSource,
         destination: Option<(moq_net::origin::Producer, String)>,
     ) -> LoopAction {
@@ -1189,9 +1197,11 @@ impl Supervisor {
             Source::Display
         };
         let session = Session::publish(generation, category, false);
-        if let CaptureSource::Display { width, height, .. } = &source {
-            session.format("avc1", Some((*width, *height)));
-        }
+        let dimensions = match &source {
+            CaptureSource::Display { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        };
+        session.format(format.label(), dimensions);
         let Some((origin, path)) = destination else {
             session.finish(true);
             self.state
@@ -1205,6 +1215,7 @@ impl Supervisor {
             &path,
             PublishOptions {
                 system_audio,
+                format,
                 source,
             },
         ) {

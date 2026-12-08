@@ -11,6 +11,7 @@ pub(crate) enum WatchStop {
 }
 
 pub(crate) struct WatchSession {
+    pub(crate) source: media::WatchSource,
     pub(crate) media: media::Session,
     pub(crate) stats: moqcast_playback_stats::WatchSession,
 }
@@ -18,6 +19,7 @@ pub(crate) struct WatchSession {
 impl WatchSession {
     pub(crate) fn new(generation: u64, source: media::WatchSource, stats: &PlaybackStats) -> Self {
         Self {
+            source,
             media: media::Session::watch(generation, source),
             stats: stats.begin(generation),
         }

@@ -1,0 +1,313 @@
+//! Select enabled in-broadcast renditions. Keep a working track on catalog updates.
+use hang::catalog::{Video, VideoCodec, VideoConfig};
+use moq_mux::catalog::{Consumer, Stream};
+use moqcast_diagnostics::media::WatchSource;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Apply the entry point's video policy before selecting or opening any decoder.
+/// Audio and video configuration updates pass through the same catalog subscription.
+pub(crate) struct WatchCatalog {
+    stream: Consumer,
+    tracks: VideoTracks,
+}
+
+impl WatchCatalog {
+    pub(crate) fn new(stream: Consumer, source: WatchSource) -> Self {
+        Self {
+            stream,
+            tracks: match source {
+                WatchSource::Nearby => VideoTracks::Nearby { track: None },
+                WatchSource::Relay => VideoTracks::Relay,
+            },
+        }
+    }
+
+    pub(crate) async fn next(
+        &mut self,
+    ) -> moq_mux::Result<Option<moq_mux::catalog::hang::Catalog>> {
+        let mut update = self.stream.next().await?;
+        if let Some(catalog) = &mut update {
+            self.tracks.apply(&mut catalog.video);
+        }
+        Ok(update)
+    }
+}
+
+enum VideoTracks {
+    Nearby { track: Option<String> },
+    Relay,
+}
+
+impl VideoTracks {
+    fn apply(&mut self, video: &mut Video) {
+        let Self::Nearby { track } = self else { return };
+        if track.is_none() {
+            *track = enabled_in_broadcast(video)
+                .next()
+                .map(|(name, _)| name.clone());
+        }
+        if let Some(track) = track {
+            // Keep the single Nearby track for this watch, including same-name config updates.
+            video.renditions.retain(|name, _| name == track);
+        }
+    }
+}
+
+fn enabled_in_broadcast(video: &Video) -> impl Iterator<Item = (&String, &VideoConfig)> {
+    video
+        .renditions
+        .iter()
+        .filter(|(_, config)| config.enabled && config.broadcast.is_none())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Exclusion {
+    TrackEnded,
+    DecoderRejected,
+    AwaitingDescription,
+}
+
+pub(crate) type Exclusions = BTreeMap<String, Exclusion>;
+
+/// EOF belongs to the track. A decoder refusal belongs to its input configuration.
+pub(crate) fn refresh(excluded: &mut Exclusions, previous: &Video, next: &Video) {
+    excluded.retain(|name, cause| {
+        let Some(new) = next.renditions.get(name) else {
+            return false;
+        };
+        match cause {
+            Exclusion::TrackEnded => true,
+            Exclusion::DecoderRejected | Exclusion::AwaitingDescription => {
+                new.enabled
+                    && previous.renditions.get(name).is_some_and(|old| {
+                        old.codec == new.codec
+                            && old.description == new.description
+                            && old.coded_width == new.coded_width
+                            && old.coded_height == new.coded_height
+                            && old.container == new.container
+                            && old.broadcast == new.broadcast
+                    })
+            }
+        }
+    });
+}
+
+pub(crate) fn candidate<'a>(
+    video: &'a Video,
+    preferred: Option<&str>,
+    excluded: &Exclusions,
+) -> Option<(&'a String, &'a VideoConfig)> {
+    enabled_in_broadcast(video)
+        .filter(|(name, config)| {
+            !excluded.contains_key(name.as_str())
+                && matches!(config.codec, VideoCodec::H264(_) | VideoCodec::H265(_))
+        })
+        .min_by_key(|(name, config)| {
+            (
+                Some(name.as_str()) != preferred,
+                !matches!(config.codec, VideoCodec::H264(_)),
+                name.as_str(),
+            )
+        })
+}
+
+/// Called after selection found no candidate. Ended tracks are no longer an
+/// offer; a missing description is still an offer the publisher can complete.
+pub(crate) fn incompatible(video: &Video, excluded: &Exclusions) -> Option<String> {
+    if can_recover(excluded) {
+        return None;
+    }
+    let formats: BTreeSet<_> = enabled_in_broadcast(video)
+        .filter(|(name, _)| !matches!(excluded.get(name.as_str()), Some(Exclusion::TrackEnded)))
+        .map(|(_, config)| config.codec.to_string())
+        .collect();
+    if formats.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "No playable local video rendition ({})",
+        formats.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
+pub(crate) fn decoder_rejected(error: &moq_video::Error) -> bool {
+    matches!(
+        error,
+        moq_video::Error::NoDecoder(_)
+            | moq_video::Error::UnsupportedCodec(_)
+            | moq_video::Error::Codec(_)
+    )
+}
+
+/// Wait only when the catalog is missing setup data required by the decoder.
+/// A complete but undecodable stream should fail promptly when no fallback works.
+pub(crate) fn reject(
+    excluded: &mut Exclusions,
+    name: &str,
+    config: &VideoConfig,
+    codec_error: bool,
+) {
+    let cmaf = matches!(config.container, hang::catalog::Container::Cmaf { .. });
+    let needs_description = match &config.codec {
+        VideoCodec::H264(_) => cmaf,
+        VideoCodec::H265(hevc) => cmaf || !hevc.in_band,
+        _ => false,
+    };
+    let cause = if codec_error && needs_description && config.description.is_none() {
+        Exclusion::AwaitingDescription
+    } else {
+        Exclusion::DecoderRejected
+    };
+    excluded.insert(name.to_owned(), cause);
+}
+
+pub(crate) fn can_recover(excluded: &Exclusions) -> bool {
+    excluded
+        .values()
+        .any(|reason| matches!(reason, Exclusion::AwaitingDescription))
+}
+
+/// Open the actual backend before committing to a selection. Transport errors
+/// belong to the watch and must retain their original cause.
+pub(crate) async fn open<'a>(
+    video: &'a Video,
+    preferred: &str,
+    excluded: &mut Exclusions,
+    broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+    session: &moqcast_diagnostics::media::Session,
+    options: moq_video::decode::Options,
+) -> anyhow::Result<Option<(&'a str, moq_video::decode::Consumer)>> {
+    use tracing::Instrument;
+    let mut last_error = None;
+    while let Some((name, config)) = candidate(video, Some(preferred), excluded) {
+        session.format(
+            &config.codec.to_string(),
+            config.coded_width.zip(config.coded_height),
+        );
+        match moq_video::decode::Consumer::new(broadcast, config, name.clone(), options.clone())
+            .instrument(session.decoder_span())
+            .await
+        {
+            Ok(decoder) => {
+                session.decoder(decoder.name());
+                return Ok(Some((name, decoder)));
+            }
+            Err(error) if decoder_rejected(&error) => {
+                tracing::debug!(codec = %config.codec, %error, "could not open rendition decoder");
+                reject(
+                    excluded,
+                    name,
+                    config,
+                    matches!(error, moq_video::Error::Codec(_)),
+                );
+                last_error = Some(anyhow::anyhow!(
+                    "Could not decode {}: {error}",
+                    config.codec
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if can_recover(excluded) {
+        return Ok(None);
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No playable video rendition")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nearby_keeps_its_one_video_track_while_relay_can_use_an_alternative() {
+        let mut nearby = VideoTracks::Nearby { track: None };
+        let mut relay = VideoTracks::Relay;
+        let mut video = Video::default();
+        nearby.apply(&mut video);
+        video
+            .renditions
+            .insert("screen".into(), VideoConfig::new(VideoCodec::VP8));
+        nearby.apply(&mut video);
+        let h264 = VideoConfig::new("avc1.42c01e".parse::<VideoCodec>().unwrap());
+        video.renditions.insert("alternate".into(), h264.clone());
+
+        let mut direct = video.clone();
+        nearby.apply(&mut direct);
+        let mut via_relay = video.clone();
+        relay.apply(&mut via_relay);
+        assert_eq!(direct.renditions.len(), 1);
+        assert!(direct.renditions.contains_key("screen"));
+        let mut excluded = Exclusions::new();
+        reject(&mut excluded, "screen", &direct.renditions["screen"], false);
+        assert!(candidate(&direct, None, &excluded).is_none());
+        assert!(candidate(&via_relay, None, &excluded).is_some());
+
+        video.renditions.remove("screen");
+        nearby.apply(&mut video);
+        assert!(video.renditions.is_empty());
+        // The same track can return with new decoder parameters.
+        video.renditions.insert("screen".into(), h264.clone());
+        nearby.apply(&mut video);
+        assert_eq!(video.renditions["screen"].codec, h264.codec);
+    }
+
+    #[test]
+    fn only_missing_decoder_setup_waits_without_an_alternative() {
+        let mut config = VideoConfig::new("hvc1.1.6.L30.B0".parse::<VideoCodec>().unwrap());
+        let mut excluded = Exclusions::new();
+        reject(&mut excluded, "track", &config, false);
+        assert!(!can_recover(&excluded));
+        reject(&mut excluded, "track", &config, true);
+        assert!(can_recover(&excluded));
+        config.codec = "hev1.1.6.L30.B0".parse().unwrap();
+        reject(&mut excluded, "track", &config, true);
+        assert!(!can_recover(&excluded));
+    }
+
+    #[test]
+    fn withdrawal_of_the_last_incomplete_offer_exposes_decoder_exhaustion() {
+        let mut before = Video::default();
+        let pending = VideoConfig::new("hvc1.1.6.L30.B0".parse::<VideoCodec>().unwrap());
+        let unavailable = VideoConfig::new("hev1.1.6.L30.B0".parse::<VideoCodec>().unwrap());
+        before.renditions.insert("A".to_owned(), pending);
+        before.renditions.insert("B".to_owned(), unavailable);
+        let mut excluded = Exclusions::new();
+        reject(&mut excluded, "A", &before.renditions["A"], true);
+        reject(&mut excluded, "B", &before.renditions["B"], false);
+        assert!(incompatible(&before, &excluded).is_none());
+        let mut next = before.clone();
+        next.renditions.remove("A");
+        refresh(&mut excluded, &before, &next);
+        assert!(candidate(&next, None, &excluded).is_none());
+        assert!(incompatible(&next, &excluded).unwrap().contains("hev1"));
+        excluded.insert("B".to_owned(), Exclusion::TrackEnded);
+        assert!(incompatible(&next, &excluded).is_none());
+    }
+
+    #[test]
+    fn catalog_reopens_changed_decoder_input_and_preserves_eof() {
+        let mut before = Video::default();
+        let mut config = VideoConfig::new("hev1.1.6.L30.B0".parse::<VideoCodec>().unwrap());
+        config.coded_width = Some(319);
+        for name in ["retry", "ended"] {
+            before.renditions.insert(name.to_owned(), config.clone());
+        }
+        let mut excluded = Exclusions::from([
+            ("ended".to_owned(), Exclusion::TrackEnded),
+            ("retry".to_owned(), Exclusion::DecoderRejected),
+        ]);
+        let mut after = before.clone();
+        after.renditions.get_mut("retry").unwrap().bitrate = Some(1_000_000);
+        refresh(&mut excluded, &before, &after);
+        assert!(candidate(&after, None, &excluded).is_none());
+        for entry in after.renditions.values_mut() {
+            entry.coded_width = Some(320);
+        }
+        refresh(&mut excluded, &before, &after);
+        assert_eq!(candidate(&after, None, &excluded).unwrap().0, "retry");
+        assert!(excluded.contains_key("ended"));
+
+        refresh(&mut excluded, &after, &Video::default());
+        assert!(excluded.is_empty());
+    }
+}

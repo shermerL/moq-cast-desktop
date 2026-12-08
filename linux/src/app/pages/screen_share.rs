@@ -7,6 +7,7 @@ pub(in crate::app) fn show(
     locale: Locale,
     snapshot: &AppSnapshot,
     audio: &mut bool,
+    format: &mut crate::video_format::VideoFormat,
     selected: &mut Option<CaptureSource>,
     relay: Option<Option<crate::relay::PublishPrefix>>,
 ) -> Option<UserCommand> {
@@ -85,6 +86,7 @@ pub(in crate::app) fn show(
                         connection: snapshot.relay.lifecycle.generation(),
                         prefix,
                         system_audio: *audio,
+                        format: *format,
                         source: snapshot
                             .sources
                             .selected(selected.as_ref())
@@ -92,6 +94,7 @@ pub(in crate::app) fn show(
                     },
                     _ => UserCommand::StartScreenShare {
                         system_audio: *audio,
+                        format: *format,
                         source: snapshot
                             .sources
                             .selected(selected.as_ref())
@@ -155,6 +158,7 @@ pub(in crate::app) fn show(
                     .max_height((content.bottom() - ui.cursor().top()).max(0.0))
                     .auto_shrink([false,true]).show(ui, |ui| {
                 crate::app::media_diagnostics::sharing(ui, locale == Locale::Chinese, true);
+                if editable { crate::app::media_diagnostics::sharing_format(ui, locale == Locale::Chinese, format); }
                 v2::settings_row(ui, locale.system_audio(), |ui| {
                     ui.add_enabled_ui(editable, |ui| {
                         v2::switch(ui, audio, locale.system_audio())
@@ -173,7 +177,7 @@ pub(in crate::app) fn show(
                     };
                     v2::notice(ui, StatusTone::Warning, &format!("{label} {reason}"));
                 }
-                if snapshot.last_error.is_some(){v2::notice(ui,StatusTone::Error,locale.operation_failed());}
+                if let Some(reason) = &snapshot.last_error {v2::notice(ui, StatusTone::Error, reason);}
                 });
             });
     });
@@ -199,6 +203,7 @@ mod tests {
                 Locale::English,
                 &snapshot,
                 &mut audio,
+                &mut Default::default(),
                 &mut selected,
                 None,
             );
@@ -228,6 +233,7 @@ mod tests {
                 Locale::English,
                 &snapshot,
                 &mut audio,
+                &mut Default::default(),
                 &mut selected,
                 None,
             );
@@ -263,7 +269,15 @@ mod layout_checks {
             },
             |root| {
                 egui::CentralPanel::default().show(root, |ui| {
-                    command = show(ui, Locale::English, snapshot, &mut false, selected, None);
+                    command = show(
+                        ui,
+                        Locale::English,
+                        snapshot,
+                        &mut false,
+                        &mut Default::default(),
+                        selected,
+                        None,
+                    );
                 });
             },
         );
@@ -374,7 +388,15 @@ mod layout_checks {
                 },
                 |root| {
                     egui::CentralPanel::default().show(root, |ui| {
-                        show(ui, Locale::English, &s, &mut false, &mut selected, None);
+                        show(
+                            ui,
+                            Locale::English,
+                            &s,
+                            &mut false,
+                            &mut Default::default(),
+                            &mut selected,
+                            None,
+                        );
                     });
                 },
             );

@@ -90,7 +90,6 @@ pub(in crate::app) fn show(
             if previous && !*developer {
                 diagnostics.hide_window();
             }
-            crate::app::media_diagnostics::settings(ui, locale == Locale::Chinese);
             if *developer {
                 if diagnostics.dropped_count() > 0 {
                     v2::notice(

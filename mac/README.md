@@ -16,6 +16,8 @@
 
 ## 当前范围
 
+屏幕共享默认使用 H.264。开播前可以为本场选择 H.265，编码和解码由 VideoToolbox 提供。
+
 - Rust 1.95.0、eframe/egui 与独立 Tokio runtime owner。
 - 容量为 32 的 bounded runtime command channel，以及只发布最新状态的 watch channel。
 - `moq-tokio::mdns` Nearby、QUIC listener、fingerprint pin、credential path 与 upstream `should_dial`。

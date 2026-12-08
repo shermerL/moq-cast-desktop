@@ -262,6 +262,11 @@ impl WatchChrome {
                             badge_text = badge_text.variation(b"wght", 600.0);
                         }
                         ui.label(badge_text);
+                        if phase == WatchPhase::Live
+                            && let Some(codec) = snapshot.video_codec
+                        {
+                            ui.label(crate::components::player_info::video_format(codec));
+                        }
                         divider(ui, palette);
                         let playable = phase.allows_audio_control(snapshot.audio_state);
                         let vol = player_volume_control(

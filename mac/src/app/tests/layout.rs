@@ -9,6 +9,7 @@ pub(in crate::app) fn app() -> (MoqCastApp, impl FnMut() -> bool) {
     ));
     let app = MoqCastApp {
         page: Page::Nearby,
+        format: Default::default(),
         relay_ui: relay::Ui::default(),
         locale: Locale::English,
         developer_mode: false,
