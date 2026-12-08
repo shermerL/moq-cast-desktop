@@ -4,6 +4,26 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.8.3 - Unreleased
+
+### 中文
+
+- 通过「附近设备」或 Relay 共享时，开播前可选择 VP8 或 VP9。三端随包提供 libvpx，观看端自动选择可解码的视频轨。默认共享格式仍为 H.264。
+
+### English
+
+- Choose VP8 or VP9 under Video format before sharing via Nearby or a relay. All three platforms include libvpx. The viewer automatically selects a video track it can decode. H.264 remains the default sharing format.
+
+## 0.8.2 - Unreleased
+
+### 中文
+
+- Nearby 与 Relay 共享新增 AV1。开播前可在「视频格式」中选择 AV1，默认仍为 H.264。三端使用随包的 libaom 编解码 AV1，观看端自动选择可播放的视频轨。
+
+### English
+
+- Choose AV1 under Video format before sharing via Nearby or a relay. H.264 remains the default. All three platforms include libaom for AV1 encoding and decoding. The viewer automatically selects a video track it can play.
+
 ## 0.8.1 - 2026-12-08
 
 ### 中文
