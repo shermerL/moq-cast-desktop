@@ -26,7 +26,7 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 
 | 平台 | 主要能力 | 安装包 |
 | --- | --- | --- |
-| Windows | 显示器与窗口共享、鼠标捕获、系统声音、远端播放 | x64 EXE |
+| Windows | 显示器与窗口共享、鼠标捕获、系统声音、远端播放 | x64 ZIP |
 | macOS | 系统选择器中的屏幕与窗口共享、支持来源的系统声音、远端播放 | Universal 2，支持 Apple Silicon 与 Intel |
 | Linux | X11 显示器选择、Wayland 屏幕与窗口共享、系统声音、远端播放 | x86-64 AppImage |
 
@@ -38,17 +38,17 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 
 ## 下载与安装
 
-当前正式版本为 [v0.8.1](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1)。每个运行包都附有同名的 SHA-256 校验文件。
+当前正式版本为 [v0.8.2](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.2)。每个运行包都附有同名的 SHA-256 校验文件。
 
 ### Windows
 
-下载 [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/moqcast-windows-v0.8.1.exe) 并运行。
+下载并解压 [Windows x64 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.2/moqcast-windows-v0.8.2.zip)，保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。
 
 屏幕与窗口采集要求 Windows 10 2004 或更新版本，以及支持采集的图形环境。首次运行时，请允许应用通过防火墙访问所在局域网。
 
 ### macOS
 
-下载 [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/MoQCast-macOS-0.8.1.zip)，解压后打开 MoQCast。
+下载 [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.2/MoQCast-macOS-0.8.2.zip)，解压后打开 MoQCast。
 
 要求 macOS 14.2 或更新版本；同一安装包支持 Apple Silicon 与 Intel。按系统提示授予屏幕录制和相关音频权限。
 
@@ -56,7 +56,7 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 
 ### Linux
 
-在[发行页面](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1)选择与系统匹配的 x86-64 AppImage。可选 Ubuntu 22.04、Ubuntu 24.04、Debian 12 或 Debian 13。
+在[发行页面](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.2)选择与系统匹配的 x86-64 AppImage。可选 Ubuntu 22.04、Ubuntu 24.04、Debian 12 或 Debian 13。
 
 赋予执行权限后运行：
 
