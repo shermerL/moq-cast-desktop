@@ -38,17 +38,17 @@ Audio and source selection differ by platform:
 
 ## Download and install
 
-The current stable release is [v0.8.0](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.0). Each download has a matching SHA-256 checksum file.
+The current stable release is [v0.8.1](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1). Each download has a matching SHA-256 checksum file.
 
 ### Windows
 
-Download and run the [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.0/moqcast-windows-v0.8.0.exe).
+Download and run the [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/moqcast-windows-v0.8.1.exe).
 
 Screen and window capture requires Windows 10 version 2004 or later and a supported graphics environment. Allow the app through the firewall for your local network when prompted.
 
 ### macOS
 
-Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.0/MoQCast-macOS-0.8.0.zip), extract it, and open MoQCast.
+Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/MoQCast-macOS-0.8.1.zip), extract it, and open MoQCast.
 
 Requires macOS 14.2 or later. The same package supports Apple Silicon and Intel. Grant screen recording and related audio permissions when prompted.
 
@@ -56,7 +56,7 @@ The app is currently ad hoc signed and is not notarized by Apple. You may need t
 
 ### Linux
 
-Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.0).
+Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1).
 
 Make the file executable, then run it:
 

@@ -4,6 +4,22 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.8.1
+
+### 中文
+
+通过「附近设备」或 Relay 共享时，现在可以在开播前将「视频格式」选为 **H.265（HEVC）**。默认仍为 **H.264**。观看端会自动选择可解码的视频轨，无需手动设置。
+
+- **H.265 支持。** 共享端需要可用的 H.265 编码器，观看端需要相应的解码器。Linux 版本使用 NVIDIA NVENC 编码、NVDEC 解码。
+- **保存 Relay 服务器。** 点击地址框旁的「保存」，即可记住一台服务器及已填写的 SHA-256 证书指纹。下次打开会自动填入服务器地址。如果地址含路径或查询参数，请补全后再点「连接」。编辑地址后，只有再次点击「保存」才会替换原记录。
+
+### English
+
+When sharing through Nearby or a relay, you can now choose **H.265 (HEVC)** under **Video format** before you start. **H.264** remains the default. The player automatically selects a video track the device can decode.
+
+- **H.265 support.** The sharing device needs an H.265 encoder, and the viewing device needs an H.265 decoder. On Linux, MoQCast uses NVIDIA NVENC for encoding and NVDEC for decoding.
+- **Save a relay server.** Click **Save** next to the address to remember one server and any SHA-256 certificate fingerprint you entered. The server address is filled in the next time you open the app. If it includes a path or query parameters, re-enter them before clicking **Connect**. Edits replace the saved entry only when you click **Save** again.
+
 ## 0.8.0 - 2026-12-04
 
 ### 中文
