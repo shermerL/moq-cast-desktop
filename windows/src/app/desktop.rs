@@ -459,7 +459,11 @@ impl MoqCastApp {
             self.snapshot.relay.lifecycle.generation(),
             self.snapshot.relay.publish_request,
         );
-        let opted_in = self.relay_audio_opt_in == Some(draft);
+        let mut system_audio = if relay {
+            self.relay_audio_opt_in == Some(draft)
+        } else {
+            self.nearby_system_audio
+        };
         let editing = matches!(
             self.snapshot.media.phase,
             MediaPhase::Idle | MediaPhase::Failed
@@ -501,8 +505,15 @@ impl MoqCastApp {
                 .id_salt("sharing-options")
                 .max_height((content.bottom() - ui.cursor().top()).max(0.0))
                 .auto_shrink([false, true])
-                .show(ui, |ui| self.share_options_card(ui, editable));
+                .show(ui, |ui| {
+                    self.share_options_card(ui, editable, &mut system_audio)
+                });
         });
+        if relay {
+            self.relay_audio_opt_in = system_audio.then_some(draft);
+        } else {
+            self.nearby_system_audio = system_audio;
+        }
         ui.scope_builder(UiBuilder::new().max_rect(action_rect), |ui| {
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -568,7 +579,7 @@ impl MoqCastApp {
                         RuntimeCommand::StartRelayShare {
                             connection: self.snapshot.relay.lifecycle.generation(),
                             prefix: prefix.expect("enabled prefix"),
-                            system_audio: opted_in,
+                            system_audio,
                             format: self.format,
                         }
                     } else if self.snapshot.media.phase == MediaPhase::Sharing {
@@ -579,7 +590,10 @@ impl MoqCastApp {
                     ) {
                         RuntimeCommand::StartScan
                     } else {
-                        RuntimeCommand::ShareScreen(self.format)
+                        RuntimeCommand::ShareScreen {
+                            format: self.format,
+                            system_audio,
+                        }
                     };
                     let publishing = matches!(command, RuntimeCommand::StartRelayShare { .. });
                     if self.send(command) && publishing {
@@ -667,7 +681,7 @@ impl MoqCastApp {
         });
     }
 
-    fn share_options_card(&mut self, ui: &mut egui::Ui, editable: bool) {
+    fn share_options_card(&mut self, ui: &mut egui::Ui, editable: bool, system_audio: &mut bool) {
         let p = Palette::for_ui(ui);
         p.card().inner_margin(12).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -718,17 +732,9 @@ impl MoqCastApp {
                 .color(p.muted),
             );
             ui.add_space(12.0);
-            if self.page == Page::RelayShare {
-                let draft = (self.snapshot.relay.lifecycle.generation(), self.snapshot.relay.publish_request);
-                let label = self.text("共享系统声音", "Share system audio");
-                let mut checked = self.relay_audio_opt_in == Some(draft);
-                let switch = ui.add_enabled_ui(editable, |ui| {
-                    v2::switch_with_label(ui, &mut checked, label)
-                });
-                if switch.inner.changed() {
-                    self.relay_audio_opt_in = checked.then_some(draft);
-                }
-            }
+            ui.add_enabled_ui(editable, |ui| {
+                v2::switch_with_label(ui, system_audio, self.text("共享系统声音", "Share system audio"))
+            });
             ui.label(self.text(
                 "系统声音来自整机默认输出，包含所选窗口以外的声音。",
                 "System audio uses the computer’s default output, including sounds from other windows.",
@@ -1179,6 +1185,7 @@ mod tests {
                 page: Page::Nearby,
                 format: Default::default(),
                 relay_ui: Default::default(),
+                nearby_system_audio: true,
                 relay_audio_opt_in: None,
                 locale: Locale::English,
                 developer_mode: false,
@@ -1465,7 +1472,7 @@ mod tests {
             .iter()
             .map(|(_, node)| node)
             .find(|node| node.label() == Some("Share system audio"))
-            .expect("Relay system audio checkbox");
+            .expect("share system audio checkbox");
         assert_eq!(
             checkbox.toggled(),
             Some(egui::accesskit::Toggled::from(checked))
@@ -1512,6 +1519,33 @@ mod tests {
         press(&mut app, egui::Key::Space);
         assert_eq!(app.page, Page::Relay);
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn nearby_publish_command_uses_the_audio_switch_and_selected_format() {
+        let (mut app, mut commands) = relay_share_fixture();
+        app.page = Page::ScreenShare;
+        app.snapshot.discovery = DiscoveryState::Ready;
+        app.snapshot.local_id = Some("local".into());
+        app.format = crate::video_format::VideoFormat::H265;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        assert_share_audio_checkbox(&ctx, &mut app, true, true);
+        for system_audio in [false, true] {
+            click_share_control(&ctx, &mut app, "Share system audio");
+            assert_share_audio_checkbox(&ctx, &mut app, system_audio, true);
+            click_share_control(&ctx, &mut app, "Start sharing");
+            assert_eq!(
+                commands.try_recv().unwrap(),
+                RuntimeCommand::ShareScreen {
+                    format: crate::video_format::VideoFormat::H265,
+                    system_audio,
+                },
+            );
+        }
+        app.page = Page::RelayShare;
+        assert_share_audio_checkbox(&ctx, &mut app, false, true);
     }
 
     #[test]
@@ -2006,9 +2040,10 @@ mod tests {
         click(&ctx, &mut app, size, start.center());
         assert!(matches!(
             commands.try_recv(),
-            Ok(RuntimeCommand::ShareScreen(
-                crate::video_format::VideoFormat::H264
-            ))
+            Ok(RuntimeCommand::ShareScreen {
+                format: crate::video_format::VideoFormat::H264,
+                system_audio: true,
+            })
         ));
     }
     #[test]

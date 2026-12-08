@@ -88,6 +88,7 @@ pub(crate) struct MoqCastApp {
     page: Page,
     format: crate::video_format::VideoFormat,
     relay_ui: crate::relay::controls::Ui,
+    nearby_system_audio: bool,
     /// The editable Relay request for which the user opted into system audio.
     relay_audio_opt_in: Option<(crate::relay::Generation, u64)>,
     locale: Locale,
@@ -151,6 +152,7 @@ impl MoqCastApp {
             page: Page::Nearby,
             format: Default::default(),
             relay_ui: crate::relay::controls::Ui::from_storage(context.storage),
+            nearby_system_audio: true,
             relay_audio_opt_in: None,
             locale,
             developer_mode,

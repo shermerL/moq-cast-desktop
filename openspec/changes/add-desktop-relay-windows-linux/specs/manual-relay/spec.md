@@ -48,11 +48,11 @@ The three applications SHALL use one random UUID v4 generation path for every pu
 
 ### Requirement: Optional system audio
 
-The publisher SHALL keep video on the same publication when optional audio fails. Windows Relay SHALL start with audio off and capture the user’s choice in the request. Nearby SHALL retain its existing audio behavior.
+The publisher SHALL keep video on the same publication when optional audio fails. Windows Relay SHALL start with audio off and capture the user’s choice in the request. Windows Nearby SHALL initially enable system audio and capture the user’s current choice at the start of each publication.
 
 #### Scenario: Disabled, silent and failed audio
 
-- **WHEN** Windows Relay starts with audio disabled
+- **WHEN** a Windows Relay or Nearby publication starts with audio disabled
 - **THEN** no WASAPI device opens and no audio rendition is advertised.
 - **WHEN** the user enables Windows system audio
 - **THEN** the UI explains that the default output includes sounds from other windows and the existing capture path is used.

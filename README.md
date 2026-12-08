@@ -32,7 +32,7 @@ MoQCast is an open-source screen-sharing app built on [Media over QUIC](https://
 
 Audio and source selection differ by platform:
 
-- On Windows, sharing a window still captures system audio from the default output device, rather than audio specific to that window.
+- On Windows, you can turn **Share system audio** on or off before sharing through Nearby or a relay. When enabled, it captures the default output device, including sounds from other windows.
 - On macOS, system audio sharing is currently enabled only for main-display sources allowed by the application.
 - On Linux, system audio uses PipeWire. X11 currently offers display selection; Wayland screens and windows are authorized through the system Portal picker.
 

@@ -420,7 +420,10 @@ pub(crate) enum RuntimeCommand {
         choice: CaptureSourceChoice,
     },
     SetVideoEncodingPolicy(VideoEncodingPolicy),
-    ShareScreen(crate::video_format::VideoFormat),
+    ShareScreen {
+        format: crate::video_format::VideoFormat,
+        system_audio: bool,
+    },
     StopSharing(u64),
     WatchScreen {
         path: String,
@@ -1466,7 +1469,10 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             snapshot.media.set_video_encoding_policy(policy);
             false
         }
-        RuntimeCommand::ShareScreen(format) => {
+        RuntimeCommand::ShareScreen {
+            format,
+            system_audio,
+        } => {
             if let Some(active) = services.services.as_ref()
                 && snapshot.access().publish()
                 && let Some(local) = &snapshot.local_id
@@ -1478,7 +1484,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     active.sessions.publish_origin(),
                     PublicationRequest {
                         path,
-                        system_audio: true,
+                        system_audio,
                         format,
                     },
                     publication,
