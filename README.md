@@ -26,7 +26,7 @@ MoQCast is an open-source screen-sharing app built on [Media over QUIC](https://
 
 | Platform | Capabilities | Package |
 | --- | --- | --- |
-| Windows | Display and window sharing, cursor capture, system audio, remote playback | x64 EXE |
+| Windows | Display and window sharing, cursor capture, system audio, remote playback | x64 ZIP |
 | macOS | Screen and window sharing through the system picker, system audio for supported sources, remote playback | Universal 2 for Apple Silicon and Intel |
 | Linux | X11 display selection, Wayland screen and window sharing, system audio, remote playback | x86-64 AppImage |
 
@@ -38,19 +38,17 @@ Audio and source selection differ by platform:
 
 ## Download and install
 
-The current stable release is [v0.8.1](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1). Each download has a matching SHA-256 checksum file.
-
-This branch builds the v0.8.2 test packages. To test AV1, select it under Video format before sharing via Nearby or a relay.
+The current stable release is [v0.8.2](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.2). Each download has a matching SHA-256 checksum file.
 
 ### Windows
 
-Download and run the [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/moqcast-windows-v0.8.1.exe).
+Download the [Windows x64 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.2/moqcast-windows-v0.8.2.zip), extract it, and run `moqcast-windows.exe` with the `licenses` folder alongside it.
 
 Screen and window capture requires Windows 10 version 2004 or later and a supported graphics environment. Allow the app through the firewall for your local network when prompted.
 
 ### macOS
 
-Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/MoQCast-macOS-0.8.1.zip), extract it, and open MoQCast.
+Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.2/MoQCast-macOS-0.8.2.zip), extract it, and open MoQCast.
 
 Requires macOS 14.2 or later. The same package supports Apple Silicon and Intel. Grant screen recording and related audio permissions when prompted.
 
@@ -58,7 +56,7 @@ The app is currently ad hoc signed and is not notarized by Apple. You may need t
 
 ### Linux
 
-Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1).
+Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.2).
 
 Make the file executable, then run it:
 
