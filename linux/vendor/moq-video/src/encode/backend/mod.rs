@@ -157,6 +157,7 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 /// here, so a rename fails on the platform that renamed it rather than
 /// silently leaving a name nothing answers to.
 pub const NAMES: &[&str] = &[
+	"libvpx",
 	"libaom",
 	"videotoolbox",
 	"mediafoundation",
@@ -234,6 +235,14 @@ const HARDWARE: &[Candidate] = &[
 
 /// Software encoders included by the enabled Cargo features.
 const SOFTWARE: &[Candidate] = &[
+	#[cfg(feature = "software-codecs")]
+	Candidate {
+		name: "libvpx",
+		codecs: &[Codec::Vp8, Codec::Vp9],
+		open: crate::software::Encoder::open,
+		#[cfg(target_os = "linux")]
+		vulkan: false,
+	},
 	#[cfg(feature = "software-codecs")]
 	Candidate {
 		name: "libaom",

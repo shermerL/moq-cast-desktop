@@ -167,7 +167,7 @@ impl Nvenc {
 			// The two codecs' VUI structs are distinct types with identical fields,
 			// so the assignments are written per-arm rather than shared.
 			match config.codec {
-				Codec::Av1 => unreachable!("NVENC candidate only advertises AVC and HEVC"),
+				Codec::Av1 | Codec::Vp8 | Codec::Vp9 => unreachable!("NVENC candidate only advertises AVC and HEVC"),
 				Codec::H264 => {
 					cfg.encodeCodecConfig.h264Config.set_repeatSPSPPS(1);
 					cfg.encodeCodecConfig.h264Config.idrPeriod = interval;

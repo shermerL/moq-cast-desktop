@@ -141,6 +141,10 @@ fn native_relay_window_publish_watch_stop_and_restart() -> anyhow::Result<()> {
                 VideoFormat::H265 => "hev",
                 #[cfg(feature = "software-codecs")]
                 VideoFormat::Av1 => "av01",
+                #[cfg(feature = "software-codecs")]
+                VideoFormat::Vp8 => "vp8",
+                #[cfg(feature = "software-codecs")]
+                VideoFormat::Vp9 => "vp09",
             };
             assert!(codec.starts_with(expected), "requested {format:?}, decoded {codec}");
             eprintln!("round={round} format={codec} path={path} version={:?} decoded={}x{} generation={}", directory.relay.version, frame.display_width, frame.display_height, frame.identity.view_generation);

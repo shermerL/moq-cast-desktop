@@ -13,7 +13,7 @@ keywords = ["quic", "http3", "webtransport", "media", "video"]
 categories = ["multimedia", "multimedia::video", "multimedia::encoding"]
 
 [features]
-software-codecs = ["dep:cc"]
+software-codecs = ["dep:cc", "vpx"]
 # On by default: everything that costs the build nothing beyond cargo. Off by
 # default: every feature that needs libclang or a system library on the build
 # host, however cheap it is on other platforms, since a default is one setting

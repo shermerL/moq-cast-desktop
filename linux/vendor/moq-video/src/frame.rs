@@ -823,9 +823,12 @@ impl I420 {
 	/// [`Surface::rgba`] (tightly packed) and the screen-capture paths, whose
 	/// surfaces carry a driver-chosen row pitch.
 	pub(crate) fn from_rgba(rgba: &[u8], stride: u32, size: Size) -> Result<Self, Error> {
+		Self::from_rgba_in(rgba, stride, size, Color::infer(size))
+	}
+
+	pub(crate) fn from_rgba_in(rgba: &[u8], stride: u32, size: Size, color: Color) -> Result<Self, Error> {
 		size.validate("RGBA frame")?;
 		let Size { width, height } = size;
-		let color = Color::infer(size);
 		let (range, matrix) = color.yuv();
 		let mut planar = YuvPlanarImageMut::alloc(width, height, YuvChromaSubsampling::Yuv420);
 		rgba_to_yuv420(&mut planar, rgba, stride, range, matrix, YuvConversionMode::Balanced)

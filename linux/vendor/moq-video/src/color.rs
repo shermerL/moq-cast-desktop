@@ -47,10 +47,8 @@ impl Color {
 	/// The same matrix as `self` but in the given range, for a caller that knows
 	/// the range and not the matrix.
 	///
-	/// Only a surface whose pixel format spells out its range reaches this, which
-	/// is why it is Apple-only: CoreVideo's video-range and full-range NV12 name
-	/// theirs.
-	#[cfg(apple)]
+	/// CoreVideo pixel formats and VP9 pictures can name the range independently.
+	#[cfg(any(apple, feature = "vpx"))]
 	pub(crate) fn with_range(self, limited: bool) -> Self {
 		match (self, limited) {
 			(Color::Bt601Limited | Color::Bt601Full, true) => Color::Bt601Limited,

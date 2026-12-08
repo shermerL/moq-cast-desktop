@@ -102,7 +102,10 @@ pub(crate) fn candidate<'a>(
             !excluded.contains_key(name.as_str())
                 && (matches!(config.codec, VideoCodec::H264(_) | VideoCodec::H265(_))
                     || (cfg!(feature = "software-codecs")
-                        && matches!(config.codec, VideoCodec::AV1(_))))
+                        && matches!(
+                            config.codec,
+                            VideoCodec::AV1(_) | VideoCodec::VP8 | VideoCodec::VP9(_)
+                        )))
         })
         .min_by_key(|(name, config)| {
             (

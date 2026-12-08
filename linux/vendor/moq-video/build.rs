@@ -20,6 +20,7 @@ fn main() {
 			.compile("desktop_software");
 		println!("cargo:rustc-link-search=native={}", root.join("lib").display());
 		println!("cargo:rustc-link-lib=static=aom");
+		// The SDK vpx decoder already links the same static libvpx for this shim.
 	}
 	// The CoreVideo/VideoToolbox codec, frame, and render paths, which iOS shares
 	// with macOS. Capture stays `target_os = "macos"` (ScreenCaptureKit).

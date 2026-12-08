@@ -66,10 +66,12 @@ AI 修订：gpt-6.2-astra（Linux Portal 的 D-Bus 后端选择）
 ## Desktop software video backends
 
 The desktop builds use this local copy on macOS, Windows and Linux. The
-`software-codecs` feature adds AV1 encoding and decoding through libaom.
-The probe and live producer use the same SDK AV1 importer. Build the target
-archive with `shared/software-codecs/prepare.sh`, which pins the source and
-its digest.
+`software-codecs` feature adds real-time AV1, VP8 and VP9 encoding on the
+existing capture driver, and AV1 decoding through libaom. VP8 and VP9 use the
+pinned SDK's existing `vpx` decoder. The local probe and live producer use the
+fixed SDK's AV1/VP8/VP9 importers. Build the target archives with
+`shared/software-codecs/prepare.sh`; library versions and source digests are
+pinned there. Native AVC and HEVC backends still own their respective codecs.
 
 AV1 random access requires an in-band sequence header in the key sample.
 The software decoder accepts 8-bit I420 with BT.601, BT.709 or unspecified

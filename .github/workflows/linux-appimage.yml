@@ -190,6 +190,7 @@ jobs:
             grep -Fx "$test_name: test"
           cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact
           cargo test --locked -p moq-video --features software-codecs --lib software::tests
+          cargo test --locked -p moq-video --features software-codecs --lib decode::backend::vpx::tests
           test_name=decode::decoder::tests::av1_software_decoder_matches_build_features
           cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact
           cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib "$test_name" -- --exact

@@ -464,6 +464,8 @@ pub(crate) fn video_format(codec: &str) -> &str {
         Some("avc1" | "avc3") => "H.264",
         Some("hev1" | "hvc1") => "H.265",
         Some("av01" | "AV1") => "AV1",
+        Some("vp8" | "vp08" | "VP8") => "VP8",
+        Some("vp9" | "vp09" | "VP9") => "VP9",
         _ => codec,
     }
 }
@@ -697,6 +699,8 @@ mod tests {
             ("avc3.640015", "H.264"),
             ("hev1.1.6.L60.90", "H.265"),
             ("av01.0.04M.08", "AV1"),
+            ("vp8", "VP8"),
+            ("vp09.00.20.08", "VP9"),
         ] {
             assert_eq!(video_format(codec), label);
         }
