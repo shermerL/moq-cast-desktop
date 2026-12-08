@@ -4,23 +4,43 @@
 
 This file documents notable changes to MoQCast Desktop.
 
-## 0.8.1
+## 0.8.1 - 2026-12-08
 
 ### 中文
 
 通过「附近设备」或 Relay 共享时，现在可以在开播前将「视频格式」选为 **H.265（HEVC）**。默认仍为 **H.264**。观看端会自动选择可解码的视频轨，无需手动设置。
 
+#### 更新
+
 - **H.265 支持。** 共享端需要可用的 H.265 编码器，观看端需要相应的解码器。Linux 版本使用 NVIDIA NVENC 编码、NVDEC 解码。
 - **Windows 附近设备系统声音。** 「共享系统声音」默认开启，开播前可手动关闭，只共享画面。开启时会共享整机默认输出的声音，包括其他应用的声音。
 - **保存 Relay 服务器。** 点击地址框旁的「保存」，即可记住一台服务器及已填写的 SHA-256 证书指纹。下次打开会自动填入服务器地址。如果地址含路径或查询参数，请补全后再点「连接」。编辑地址后，只有再次点击「保存」才会替换原记录。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 EXE。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。Relay 共享默认关闭系统声音。开启后会采集默认输出设备上的声音，可能包含其他应用。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple Silicon 和 Intel Mac。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。通过 Relay 共享主显示器时可选择系统声音。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个安装包均附 SHA-256 校验文件。
 
 ### English
 
 When sharing through Nearby or a relay, you can now choose **H.265 (HEVC)** under **Video format** before you start. **H.264** remains the default. The player automatically selects a video track the device can decode.
 
+#### Changes
+
 - **H.265 support.** The sharing device needs an H.265 encoder, and the viewing device needs an H.265 decoder. On Linux, MoQCast uses NVIDIA NVENC for encoding and NVDEC for decoding.
 - **System audio in Nearby on Windows.** **Share system audio** is on by default. Turn it off before sharing to send video only. When enabled, it shares the default output device, including sounds from other apps.
 - **Save a relay server.** Click **Save** next to the address to remember one server and any SHA-256 certificate fingerprint you entered. The server address is filled in the next time you open the app. If it includes a path or query parameters, re-enter them before clicking **Connect**. Edits replace the saved entry only when you click **Save** again.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 EXE. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware. System audio is off by default for relay sharing. Enabling it captures the default output device and may include sound from other apps.
+- **macOS** ships as a Universal 2 app for Apple Silicon and Intel Macs running macOS 14.2 or later. The app is ad hoc signed and has not been notarized by Apple. You may need to approve the first launch or grant screen recording permission again after an update. Relay sharing supports system audio when sharing the main display.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each package includes a SHA-256 checksum file.
 
 ## 0.8.0 - 2026-12-04
 
