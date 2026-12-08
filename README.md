@@ -40,6 +40,8 @@ Audio and source selection differ by platform:
 
 The current stable release is [v0.8.1](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1). Each download has a matching SHA-256 checksum file.
 
+This branch builds the v0.8.2 test packages. To test AV1, select it under Video format before sharing via Nearby or a relay.
+
 ### Windows
 
 Download and run the [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/moqcast-windows-v0.8.1.exe).

@@ -40,6 +40,8 @@ MoQCast 是基于 [Media over QUIC](https://moq.dev) 的开源投屏应用，提
 
 当前正式版本为 [v0.8.1](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.8.1)。每个运行包都附有同名的 SHA-256 校验文件。
 
+本分支构建 v0.8.2 测试包。测试 AV1 时，在「附近设备」或 Relay 开播前的「视频格式」中选择 AV1。
+
 ### Windows
 
 下载 [Windows x64 EXE](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.8.1/moqcast-windows-v0.8.1.exe) 并运行。
