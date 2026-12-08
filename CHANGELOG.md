@@ -4,7 +4,7 @@
 
 This file documents notable changes to MoQCast Desktop.
 
-## 0.8.2 - 2026-12-08
+## 0.8.2 - 2026-12-09
 
 ### 中文
 
