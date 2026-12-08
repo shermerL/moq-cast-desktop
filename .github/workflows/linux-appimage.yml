@@ -9,6 +9,7 @@ on:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -28,6 +29,7 @@ on:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -137,6 +139,9 @@ jobs:
             pkg-config \
             python3
 
+      - name: Build static video libraries
+        working-directory: .
+        run: bash shared/software-codecs/prepare.sh x86_64-unknown-linux-gnu "$RUNNER_TEMP/codec-build"
       - name: Install Rust toolchain
         run: |
           curl --proto '=https' --tlsv1.2 -sSf -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
@@ -177,6 +182,17 @@ jobs:
             grep -Fq 'capture::tests::linux_application_capture_is_refused_without_opening_a_backend: test'
           cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::tests::linux_application_capture_is_refused_without_opening_a_backend -- --exact
 
+      - name: Verify software encoder catalog profiles
+        working-directory: linux
+        run: |
+          test_name=encode::producer::tests::software_formats_publish_the_probed_rendition
+          cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact --list |
+            grep -Fx "$test_name: test"
+          cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact
+          cargo test --locked -p moq-video --features software-codecs --lib software::tests
+          test_name=decode::decoder::tests::av1_software_decoder_matches_build_features
+          cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact
+          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib "$test_name" -- --exact
       - name: Test vendored video capture lifecycle and sizing
         working-directory: linux
         run: |

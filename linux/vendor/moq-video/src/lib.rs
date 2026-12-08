@@ -81,6 +81,8 @@ pub mod encode;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod resize;
+#[cfg(feature = "software-codecs")]
+mod software;
 
 mod color;
 mod error;

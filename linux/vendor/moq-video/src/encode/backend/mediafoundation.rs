@@ -741,6 +741,7 @@ impl OutputFormat {
 				profile: eAVEncH265VProfile_Main_420_8.0 as u32,
 				label: "H.265",
 			},
+			_ => unreachable!("Media Foundation candidate only advertises AVC and HEVC"),
 		}
 	}
 }

@@ -207,6 +207,7 @@ async fn native_relay_publish_watch_restart() {
             .await;
         viewer.decoded(state.view_generation, rgb).await;
         let prefix = match selected.label() {
+            "AV1" => "av01",
             "H.265" => "hev",
             _ => "avc",
         };

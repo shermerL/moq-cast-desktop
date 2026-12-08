@@ -463,6 +463,7 @@ pub(crate) fn video_format(codec: &str) -> &str {
     match codec.split('.').next() {
         Some("avc1" | "avc3") => "H.264",
         Some("hev1" | "hvc1") => "H.265",
+        Some("av01" | "AV1") => "AV1",
         _ => codec,
     }
 }
@@ -692,7 +693,11 @@ mod tests {
 
     #[test]
     fn playback_format_labels_show_the_codec_family() {
-        for (codec, label) in [("avc3.640015", "H.264"), ("hev1.1.6.L60.90", "H.265")] {
+        for (codec, label) in [
+            ("avc3.640015", "H.264"),
+            ("hev1.1.6.L60.90", "H.265"),
+            ("av01.0.04M.08", "AV1"),
+        ] {
             assert_eq!(video_format(codec), label);
         }
     }

@@ -57,6 +57,7 @@ fn codec_guid(codec: Codec) -> GUID {
 	match codec {
 		Codec::H264 => NV_ENC_CODEC_H264_GUID,
 		Codec::H265 => NV_ENC_CODEC_HEVC_GUID,
+		_ => unreachable!("NVENC candidate only advertises AVC and HEVC"),
 	}
 }
 
@@ -166,6 +167,7 @@ impl Nvenc {
 			// The two codecs' VUI structs are distinct types with identical fields,
 			// so the assignments are written per-arm rather than shared.
 			match config.codec {
+				Codec::Av1 => unreachable!("NVENC candidate only advertises AVC and HEVC"),
 				Codec::H264 => {
 					cfg.encodeCodecConfig.h264Config.set_repeatSPSPPS(1);
 					cfg.encodeCodecConfig.h264Config.idrPeriod = interval;

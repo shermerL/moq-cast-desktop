@@ -144,6 +144,8 @@ impl Publication {
             encode.codec = match self.format {
                 crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
                 crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+                #[cfg(feature = "software-codecs")]
+                crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
             };
             encode.kind = moq_video::encode::Kind::Auto;
             encode.max_size = Some(moq_video::Size::new(1920, 1080));

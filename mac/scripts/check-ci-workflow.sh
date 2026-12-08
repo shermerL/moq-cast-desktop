@@ -67,7 +67,7 @@ require_text "iconutil -c iconset"
 require_text 'lipo "$binary" -verify_arch arm64 x86_64'
 require_text 'codesign --verify --deep --strict "$app"'
 require_text 'shasum -a 256 -c "$(basename "$archive").sha256"'
-require_text 'grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision}" "$build_info"'
+require_text 'grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision};vendored/moq-video@${moq_revision}" "$build_info"'
 reject_pattern 'MoQCast-macOS-binary-\*'
 reject_pattern '^[[:space:]]*uses: [^ ]+@v[0-9]'
 reject_pattern 'moq-dev/moq@[0-9a-f]{40}'

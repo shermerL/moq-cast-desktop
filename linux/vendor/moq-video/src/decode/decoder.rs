@@ -727,13 +727,13 @@ mod tests {
 	}
 
 	#[test]
-	fn av1_is_supported_by_hardware_only() {
+	fn av1_software_decoder_matches_build_features() {
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
-		let config = decode_config(super::Kind::Software);
-		let Err(err) = super::Decoder::new(&catalog, &config) else {
-			panic!("software AV1 decode unexpectedly opened");
-		};
-		assert!(matches!(err, crate::Error::NoDecoder(_)));
+		let decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software));
+		#[cfg(feature = "software-codecs")]
+		assert_eq!(decoder.unwrap().name(), "libaom");
+		#[cfg(not(feature = "software-codecs"))]
+		assert!(matches!(decoder, Err(crate::Error::NoDecoder(_))));
 	}
 
 	#[test]

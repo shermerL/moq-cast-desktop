@@ -6,7 +6,9 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "mac/**"
+      - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -25,7 +27,9 @@ on:
     paths:
       - ".github/scripts/prepare-ci-moq-source.py"
       - "mac/**"
+      - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
       - "shared/ui/**"
@@ -96,6 +100,11 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
       - name: Check formatting
         run: cargo fmt --all --check
+      - name: Build static video libraries
+        working-directory: .
+        run: |
+          target=$(rustc -vV | sed -n 's/^host: //p'); if [[ "$target" == x86_64-* ]]; then command -v nasm || brew install nasm; fi
+          bash shared/software-codecs/prepare.sh "$target" "$RUNNER_TEMP/codec-build"
       - name: Prepare locked MoQ sources
         working-directory: .
         run: python3 .github/scripts/prepare-ci-moq-source.py mac/Cargo.lock
@@ -133,6 +142,11 @@ jobs:
           key: macos-cargo-${{ runner.arch }}-rust1.95.0-${{ hashFiles('mac/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
           restore-keys: |
             macos-cargo-${{ runner.arch }}-rust1.95.0-
+      - name: Build static video libraries
+        working-directory: .
+        run: |
+          if [[ "${{ matrix.target }}" == x86_64-* ]]; then command -v nasm || brew install nasm; fi
+          bash shared/software-codecs/prepare.sh "${{ matrix.target }}" "$RUNNER_TEMP/codec-build"
       - name: Prepare locked MoQ sources
         working-directory: .
         run: python3 .github/scripts/prepare-ci-moq-source.py mac/Cargo.lock
@@ -234,7 +248,7 @@ jobs:
           moq_revision="$(sed -n 's/^moq_revision=//p' "$build_info")"
           test "$(printf '%s' "$moq_revision" | wc -c | tr -d ' ')" = "40"
           printf '%s' "$moq_revision" | grep -Eq '^[0-9a-f]{40}$'
-          grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision}" "$build_info"
+          grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision};vendored/moq-video@${moq_revision}" "$build_info"
           test -f "$archive"
           test -f "$archive.sha256"
           cd "$(dirname "$archive")"
