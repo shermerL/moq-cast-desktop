@@ -45,6 +45,8 @@ cargo test --locked --all-targets
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+Windows 的 `cargo test --locked --lib audio::resample::tests` 覆盖重采样分包一致性、启动延迟不重复裁剪、左右声道电平及已有的重置检查；这些测试不打开 WASAPI 设备，也不验证实际输出设备切换。
+
 macOS 上的纯逻辑测试不会编译或运行 WASAPI、WGC、Media Foundation/D3D11/DXVA 或 Windows 音频输出。Windows CI 只能证明 Windows runner 上能够编译和运行自动测试。真实 Found/Updated/Lost、多网卡、IPv4/IPv6、TLS/QUIC、防火墙、GPU codec、系统音频采集、默认输出设备、设备切换、音画表现与 shutdown 行为仍需 Windows 真机和 Android/Linux peer 联调。
 
 ## Nearby 多地址连接

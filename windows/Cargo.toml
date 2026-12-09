@@ -37,7 +37,7 @@ hang = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae
 moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false, features = ["playback"] }
 moq-mux = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }
 moq-video = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false, features = ["capture", "openh264"] }
-rubato = { version = "=5.0.0", default-features = false }
+rubato = { version = "=5.1.0", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
