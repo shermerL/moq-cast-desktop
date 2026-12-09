@@ -4,17 +4,17 @@
 
 This file documents notable changes to MoQCast Desktop.
 
-## 0.9.0 - 2026-12-09
+## 0.9.0 - 2026-12-10
 
 ### 中文
 
-MoQCast 会为所选视频格式优先尝试可用的硬件编解码器，并在需要时尝试该格式的软件后端。新安装的默认共享格式仍为 **H.264**，观看端自动选择解码器。
+通过「附近设备」或 Relay 共享和观看时，MoQCast 优先使用所选视频格式的硬件编码器或解码器。如果硬件无法处理当前格式，且应用有可用的同格式软件实现，就自动回退。新安装仍默认使用 **H.264**。
 
 #### 更新
 
-- **默认格式与本场选择。** 在设置中保存常用的共享格式，也可以在开播前只为本场选择 H.264、H.265、AV1、VP8 或 VP9。观看时可在播放信息中查看实际收到的格式。
-- **会话信息。** 共享和观看都可以直接开始，无需预先检测。开启开发者模式后，可在会话信息中查看实际使用的后端。
-- **桌面操作。** 在 Relay 已连接状态栏点击地址即可复制服务器地址并看到确认提示。附近设备列表可区分同名设备。
+- **默认格式与本场选择。** 在设置中保存常用共享格式，也可以在开播前只为本场选择 H.264、H.265、AV1、VP8 或 VP9。本场选择不会覆盖已保存的默认值。
+- **观看与诊断。** 观看端自动选择解码器，播放信息显示实际收到的视频格式。开发者模式可查看本场使用的编解码后端。编解码检测已拆为可单独从源码构建的诊断工具，直接开播或观看无需先做检测。
+- **设备与地址。** 可用设备短标识区分同名的附近设备。连接 Relay 后，点击状态栏地址即可复制服务器的协议、主机和端口，并看到复制成功提示。
 
 #### 下载与安装
 
@@ -26,13 +26,13 @@ MoQCast 会为所选视频格式优先尝试可用的硬件编解码器，并在
 
 ### English
 
-MoQCast now tries an available hardware codec first and can fall back to a software backend for the same format. **H.264** remains the sharing default on a new installation. The player chooses its decoder automatically.
+When sharing or watching through Nearby or a relay, MoQCast tries a hardware encoder or decoder for the selected video format first. If the hardware cannot handle it, the app falls back to a software implementation for the same format when one is available. **H.264** remains the default on a new installation.
 
 #### Changes
 
-- **Default and per-session formats.** Save your preferred sharing format in Settings, or choose H.264, H.265, AV1, VP8, or VP9 for a single session before starting it. Playback information shows the format received.
-- **Session information.** You can start sharing or watching without running a codec check. In developer mode, session information shows which backend was used.
-- **Desktop controls.** Click the connected relay address to copy the server address and see confirmation. The Nearby list helps distinguish devices with the same name.
+- **Default and per-session formats.** Save a preferred sharing format in Settings, or choose H.264, H.265, AV1, VP8, or VP9 for a single session before sharing. A per-session choice leaves your saved default intact.
+- **Playback and diagnostics.** The player selects the decoder automatically and shows the received video format in playback information. Developer mode shows the codec backend used for the session. The codec checker is a separate tool you can build from source. You can share or watch without running it.
+- **Devices and addresses.** Short device IDs help distinguish nearby devices with the same name. When connected to a relay, click its address in the status bar to copy the scheme, host, and port. A confirmation appears when the address is copied.
 
 #### Downloads and installation
 
