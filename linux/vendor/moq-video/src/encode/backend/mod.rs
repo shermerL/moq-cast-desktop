@@ -92,6 +92,19 @@ pub(crate) trait Backend {
 	/// The encoder name in use, e.g. `"videotoolbox"` (for logging and errors).
 	fn name(&self) -> &'static str;
 
+	/// Class guaranteed by this implementation; optional for platform transforms.
+	fn execution(&self) -> Option<&'static str> {
+		match self.name() {
+			"mediafoundation" | "nvenc" | "vaapi" => Some("hardware"),
+			"libaom" | "libvpx" | "vpx" | "openh264" => Some("software"),
+			_ => None,
+		}
+	}
+
+	fn adapter_id(&self) -> Option<String> {
+		None
+	}
+
 	/// The latency and compression controls this backend applied at open for
 	/// [`Config::preset`](super::Config::preset).
 	///
@@ -145,6 +158,20 @@ fn keyframe_annexb(codec: Codec, mut annexb: &[u8]) -> bool {
 	false
 }
 
+/// Native packet encoders do not always set the clean-point flag. Use the
+/// same AV1 OBU splitter as the transport importer to recognize random access.
+#[cfg(any(test, target_os = "windows", all(target_os = "linux", feature = "nvidia")))]
+fn packet_keyframe(codec: Codec, bytes: &[u8], timestamp: moq_net::Timestamp) -> Result<bool, Error> {
+	if codec == Codec::Av1 {
+		let mut split = moq_mux::codec::av1::Split::new();
+		let mut frames = split.decode(bytes, timestamp).map_err(moq_mux::Error::from)?;
+		frames.extend(split.flush(timestamp).map_err(moq_mux::Error::from)?);
+		Ok(frames.first().is_some_and(|frame| frame.keyframe))
+	} else {
+		Ok(keyframe_annexb(codec, bytes))
+	}
+}
+
 /// Every encoder backend this crate has a name for, on any platform.
 ///
 /// Platform-complete on purpose, where the candidate lists this module selects
@@ -191,7 +218,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(target_os = "windows")]
 	Candidate {
 		name: mediafoundation::NAME,
-		codecs: &[Codec::H264, Codec::H265],
+		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: mediafoundation::MediaFoundation::open,
 		#[cfg(target_os = "linux")]
 		vulkan: false,
@@ -207,7 +234,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	Candidate {
 		name: nvenc::NAME,
-		codecs: &[Codec::H264, Codec::H265],
+		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: nvenc::Nvenc::open,
 		#[cfg(target_os = "linux")]
 		vulkan: true,
@@ -309,6 +336,25 @@ impl<'a> Attempt<'a> {
 	}
 }
 
+#[cfg(feature = "capture")]
+pub(crate) fn is_software(name: &str) -> bool {
+	SOFTWARE.iter().any(|entry| entry.name == name)
+}
+
+/// Whether this build contains a candidate for this request, before inspecting the device.
+pub fn is_integrated(codec: Codec, kind: &Kind) -> bool {
+	let supports = |candidate: &Candidate| candidate.codecs.contains(&codec);
+	match kind {
+		Kind::Auto => HARDWARE.iter().chain(SOFTWARE).any(supports),
+		Kind::Hardware => HARDWARE.iter().any(supports),
+		Kind::Software => SOFTWARE.iter().any(supports),
+		Kind::Named(name) => HARDWARE
+			.iter()
+			.chain(SOFTWARE)
+			.any(|candidate| candidate.name == name && supports(candidate)),
+	}
+}
+
 /// Open the best encoder for `config.codec` + `config.kind`, trying candidates
 /// in priority order and falling back until one succeeds.
 pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
@@ -368,7 +414,8 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 						);
 					} else {
 						tracing::warn!(
-							encoder = name,
+							target: "moq_video::encode::encoder", encoder = name,
+							fallback_reason = "hardware_candidates_refused",
 							refused = %refused.join(", "),
 							"no hardware encoder available, falling back to software"
 						);
@@ -555,6 +602,16 @@ mod tests {
 		fn name(&self) -> &'static str {
 			"stub"
 		}
+	}
+
+	#[test]
+	fn native_av1_packets_distinguish_random_access_from_inter_frames() {
+		let ts = moq_net::Timestamp::from_micros(0).unwrap();
+		let key = [0x12, 0, 0x0a, 1, 0, 0x32, 1, 0];
+		let delta = [0x12, 0, 0x32, 2, 0x20, 0x11];
+		assert!(packet_keyframe(Codec::Av1, &key, ts).unwrap());
+		assert!(!packet_keyframe(Codec::Av1, &delta, ts).unwrap());
+		assert!(!packet_keyframe(Codec::Av1, &[], ts).unwrap());
 	}
 
 	const WORKING: Candidate = Candidate {

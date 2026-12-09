@@ -40,7 +40,7 @@ mod sink;
 #[cfg_attr(not(feature = "capture"), allow(dead_code))]
 mod cuts;
 
-pub use backend::NAMES;
+pub use backend::{NAMES, is_integrated};
 pub use encoded::Encoded;
 pub use encoder::{Applied, Codec, Config, Encoder, Gop, Kind, Preset};
 pub use producer::Producer;

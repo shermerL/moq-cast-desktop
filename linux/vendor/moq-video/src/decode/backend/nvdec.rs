@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 / AV1 decode via NVIDIA NVDEC (`moq-nvenc`'s cuvid table).
+//! Hardware H.264 / H.265 / AV1 / VP8 / VP9 decode via NVIDIA NVDEC (`moq-nvenc`'s cuvid table).
 //!
 //! Linux only, behind the default-on `nvidia` feature. Everything is dlopen'd at
 //! runtime (cudarc loads libcuda, the cuvid table loads libnvcuvid), so the
@@ -116,7 +116,8 @@ impl Nvdec {
 			Codec::H264 => cudaVideoCodec::cudaVideoCodec_H264,
 			Codec::H265 => cudaVideoCodec::cudaVideoCodec_HEVC,
 			Codec::Av1 => cudaVideoCodec::cudaVideoCodec_AV1,
-			other => return Err(codec_err(format!("NVDEC {} decode is not wired", other.label()))),
+			Codec::Vp8 => cudaVideoCodec::cudaVideoCodec_VP8,
+			Codec::Vp9 => cudaVideoCodec::cudaVideoCodec_VP9,
 		};
 
 		// `CudaContext::new` retains the device's primary context, the same one
@@ -225,6 +226,10 @@ impl Backend for Nvdec {
 		let frames = self.parse(&mut packet)?;
 		self.discontinuity = true;
 		Ok(frames)
+	}
+
+	fn adapter_id(&self) -> Option<String> {
+		crate::cuda_adapter_id(&self.state.ctx)
 	}
 
 	fn name(&self) -> &str {

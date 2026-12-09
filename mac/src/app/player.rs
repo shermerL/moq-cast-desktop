@@ -201,7 +201,9 @@ fn player_info_snapshot<'a>(view: &'a PlayerView<'a>, muted: bool) -> PlayerInfo
         presentation: (view.texture.is_some()).then_some("wgpu"),
         requested_policy: observed.as_ref().map(|r| r.policy),
         execution: observed.as_ref().and_then(|r| r.execution()),
-        hardware_refused: observed.as_ref().is_some_and(|r| r.hardware_refused),
+        hardware_refused: observed
+            .as_ref()
+            .is_some_and(|r| r.fallback_reason.is_some()),
         awaiting_backend: observed.as_ref().is_some_and(|r| r.awaiting_backend()),
         stats: Some(view.stats),
         generation: view.generation,

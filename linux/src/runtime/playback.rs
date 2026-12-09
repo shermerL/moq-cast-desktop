@@ -456,7 +456,7 @@ pub(super) async fn run(
                     latest = update;
                     reselect = false;
                     let mut available = latest.clone();
-                    available.video.renditions.retain(|name, _| !excluded_tracks.contains_key(name));
+                    available.video.renditions.retain(|name, _| video_tracks::can_open(&excluded_tracks, name));
                     let mut next = Selection::from_catalog(available, Some(&selection));
                     if next.video.is_none() && let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks) { anyhow::bail!(reason); }
                     let changes = media_changes(&selection, &next, video_task.is_some());
@@ -600,7 +600,7 @@ pub(super) async fn run(
                             // belongs to this configuration, not a later catalog revision.
                             drop(video_task.take());
                             if let Some(video) = &selection.video {
-                                video_tracks::reject(&mut excluded_tracks, &video.name, &video.config, recoverable);
+                                video_tracks::reject_startup(&mut excluded_tracks, &video.name, &video.config, decoder_name.as_deref(), recoverable);
                                 if !video_tracks::can_recover(&excluded_tracks)
                                     && video_tracks::candidate(&latest.video, None, &excluded_tracks).is_none()
                                 {

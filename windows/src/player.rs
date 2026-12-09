@@ -224,7 +224,9 @@ pub(crate) fn player_info_snapshot<'a>(
         presentation: (frame_identity.is_some()).then_some("egui texture"),
         requested_policy: observed.as_ref().map(|r| r.policy),
         execution: observed.as_ref().and_then(|r| r.execution()),
-        hardware_refused: observed.as_ref().is_some_and(|r| r.hardware_refused),
+        hardware_refused: observed
+            .as_ref()
+            .is_some_and(|r| r.fallback_reason.is_some()),
         awaiting_backend: observed.as_ref().is_some_and(|r| r.awaiting_backend()),
         generation: view.generation,
         source,

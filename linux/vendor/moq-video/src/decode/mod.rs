@@ -25,7 +25,7 @@ mod consumer;
 mod decoder;
 mod sink;
 
-pub use backend::{Codec, NAMES};
+pub use backend::{Codec, NAMES, is_integrated, software_fallback_from};
 pub use consumer::{Consumer, Options, Start};
 pub use decoder::{Config, Decoder, Kind};
 pub use sink::Sink;

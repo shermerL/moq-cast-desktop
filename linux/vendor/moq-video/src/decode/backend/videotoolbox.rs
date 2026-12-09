@@ -1,7 +1,8 @@
-//! Hardware H.264 / H.265 decode backend via Apple VideoToolbox
+//! H.264 / H.265 / AV1 / VP9 decode backend via Apple VideoToolbox
 //! (`VTDecompressionSession`).
 //!
-//! The inverse of the encode VideoToolbox backend. We receive Annex-B access
+//! AV1 and VP9 keep the original packet data and use an av1C or vpcC format
+//! description. For H.264 and H.265, we receive Annex-B access
 //! units (parameter sets inline ahead of each keyframe: SPS/PPS for H.264,
 //! VPS/SPS/PPS for H.265), so we:
 //! - pull the parameter sets out of the stream and build a
@@ -25,11 +26,15 @@ use std::ptr::{self, NonNull};
 use bytes::Bytes;
 use moq_mux::codec::annexb::NalIterator;
 use moq_net::Timestamp;
-use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CFRetained, CFString};
+use objc2_core_foundation::{CFData, CFDictionary, CFNumber, CFNumberType, CFRetained, CFString};
 use objc2_core_media::{
 	CMBlockBuffer, CMFormatDescription, CMSampleBuffer, CMSampleTimingInfo, CMTime, CMTimeFlags,
 	CMVideoFormatDescriptionCreateFromH264ParameterSets, CMVideoFormatDescriptionCreateFromHEVCParameterSets,
 	kCMBlockBufferAssureMemoryNowFlag, kCMTimeInvalid,
+};
+use objc2_core_media::{
+	CMVideoFormatDescriptionCreate, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+	kCMVideoCodecType_AV1, kCMVideoCodecType_VP9,
 };
 use objc2_core_video::{
 	CVImageBuffer, CVPixelBuffer, CVPixelBufferGetHeight, CVPixelBufferGetWidth, kCVPixelBufferPixelFormatTypeKey,
@@ -68,6 +73,9 @@ struct Sink {
 }
 
 pub(crate) struct VideoToolbox {
+	require_hardware: bool,
+	execution: Option<&'static str>,
+	adapter_id: Option<String>,
 	/// Which codec's parameter sets and format description to build (H.264 needs
 	/// SPS+PPS; H.265 also needs VPS).
 	codec: Codec,
@@ -92,22 +100,27 @@ pub(crate) struct VideoToolbox {
 }
 
 impl VideoToolbox {
-	/// Open a decoder for `codec` (H.264 or H.265). The session is built lazily
-	/// once the first keyframe's parameter sets arrive.
-	/// `config` is accepted for signature parity; VideoToolbox decodes at the
-	/// stream's native size (callers scale the frames themselves).
-	pub(crate) fn open(codec: Codec, _config: &Config) -> Result<Box<dyn Backend>, Error> {
-		if !matches!(codec, Codec::H264 | Codec::H265) {
-			return Err(Error::Codec(anyhow::anyhow!(
-				"VideoToolbox {} decode is not wired",
-				codec.label()
-			)));
-		}
-		tracing::info!(decoder = NAME, codec = ?codec, "opened video decoder");
-		Ok(Box::new(Self {
+	/// Packet codecs have an out-of-band format description; Annex-B codecs
+	/// initialize from the parameter sets that arrive with the first IDR.
+	pub(crate) fn open(codec: Codec, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		let format = match codec {
+			Codec::H264 | Codec::H265 => None,
+			Codec::Av1 | Codec::Vp9 => {
+				let (size, record) = config
+					.packet_entry
+					.as_ref()
+					.ok_or_else(|| Error::Codec(anyhow::anyhow!("missing packet codec dimensions or configuration")))?;
+				Some(packet_format(codec, *size, record)?)
+			}
+			Codec::Vp8 => return Err(Error::UnsupportedCodec("VP8 VideoToolbox".into())),
+		};
+		let mut decoder = Self {
+			require_hardware: matches!(config.kind, super::super::Kind::Hardware | super::super::Kind::Auto),
+			execution: None,
+			adapter_id: None,
 			codec,
 			session: None,
-			format: None,
+			format,
 			vps: None,
 			sps: None,
 			pps: None,
@@ -115,7 +128,11 @@ impl VideoToolbox {
 			sample_index: 0,
 			pending: VecDeque::new(),
 			sink: Box::new(Sink::default()),
-		}))
+		};
+		if let Some(format) = decoder.format.clone() {
+			decoder.install_session(format)?;
+		}
+		Ok(Box::new(decoder))
 	}
 
 	/// The ordered parameter sets the format description needs, or `None` if any
@@ -153,7 +170,17 @@ impl VideoToolbox {
 		}
 
 		let format = create_format_description(self.codec, &params)?;
+		self.install_session(format)?;
+		self.built_from = Some(params);
+		Ok(true)
+	}
+
+	fn install_session(&mut self, format: CFRetained<CMFormatDescription>) -> Result<(), Error> {
 		let attrs = nv12_output_attributes()?;
+		let hardware = CFDictionary::from_slices(
+			&[unsafe { objc2_video_toolbox::kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder }],
+			&[unsafe { objc2_core_foundation::kCFBooleanTrue }.expect("CFBoolean singleton")],
+		);
 
 		let refcon = (&mut *self.sink as *mut Sink).cast::<c_void>();
 		let record = VTDecompressionOutputCallbackRecord {
@@ -166,7 +193,7 @@ impl VideoToolbox {
 			VTDecompressionSession::create(
 				None,
 				&format,
-				None,
+				self.require_hardware.then_some(hardware.as_opaque()),
 				Some(&attrs),
 				&record,
 				NonNull::new(&mut session_ptr).unwrap(),
@@ -177,10 +204,15 @@ impl VideoToolbox {
 			.map(|p| unsafe { CFRetained::from_raw(p) })
 			.ok_or_else(|| Error::Codec(anyhow::anyhow!("VTDecompressionSessionCreate failed: {status}")))?;
 
+		self.execution = crate::vt_session::execution(&session, unsafe {
+			objc2_video_toolbox::kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder
+		});
+		self.adapter_id = crate::vt_session::adapter_id(&session, unsafe {
+			objc2_video_toolbox::kVTDecompressionPropertyKey_UsingGPURegistryID
+		});
 		self.session = Some(session);
 		self.format = Some(format);
-		self.built_from = Some(params);
-		Ok(true)
+		Ok(())
 	}
 
 	/// Pair one callback time back to the timestamp of its submitted access unit.
@@ -206,8 +238,43 @@ impl VideoToolbox {
 	}
 }
 
+impl VideoToolbox {
+	fn decode_packet(&mut self, packet: &[u8], timestamp: Timestamp) -> Result<Vec<Frame>, Error> {
+		let sample_time = self.sample_index;
+		let format = self.format.as_ref().expect("format ensured above");
+		let sample = make_sample_buffer(packet, format, sample_time)?;
+		let session = self.session.as_ref().expect("session ensured above");
+
+		self.sink.frames.clear();
+		self.sink.error = None;
+
+		let status = unsafe { session.decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut()) };
+		if status != 0 {
+			return Err(Error::Codec(anyhow::anyhow!(
+				"VTDecompressionSessionDecodeFrame failed: {status}"
+			)));
+		}
+
+		if let Some(error) = self.sink.error.take() {
+			return Err(Error::Codec(anyhow::anyhow!(
+				"VideoToolbox decode callback failed: {error}"
+			)));
+		}
+		remember_timestamp(&mut self.pending, sample_time, timestamp);
+		self.sample_index += 1;
+		self.take_frames()
+	}
+}
+
 impl Backend for VideoToolbox {
 	fn decode(&mut self, access_unit: Bytes, timestamp: Timestamp, _keyframe: bool) -> Result<Vec<Frame>, Error> {
+		if matches!(self.codec, Codec::Av1 | Codec::Vp9) {
+			if self.session.is_none() {
+				let format = self.format.clone().expect("packet format retained across drain");
+				self.install_session(format)?;
+			}
+			return self.decode_packet(&access_unit, timestamp);
+		}
 		// Split the Annex-B access unit, pull out any parameter sets, and gather
 		// the slices into length-prefixed (4-byte) form. `NalIterator` yields the
 		// parameter-set NALs as zero-copy `Bytes` (sub-slices of `access_unit`), so
@@ -247,29 +314,7 @@ impl Backend for VideoToolbox {
 			return Ok(Vec::new());
 		}
 
-		let sample_time = self.sample_index;
-		let format = self.format.as_ref().expect("format ensured above");
-		let sample = make_sample_buffer(&avcc, format, sample_time)?;
-		let session = self.session.as_ref().expect("session ensured above");
-
-		self.sink.frames.clear();
-		self.sink.error = None;
-
-		let status = unsafe { session.decode_frame(&sample, VTDecodeFrameFlags(0), ptr::null_mut(), ptr::null_mut()) };
-		if status != 0 {
-			return Err(Error::Codec(anyhow::anyhow!(
-				"VTDecompressionSessionDecodeFrame failed: {status}"
-			)));
-		}
-
-		if let Some(error) = self.sink.error.take() {
-			return Err(Error::Codec(anyhow::anyhow!(
-				"VideoToolbox decode callback failed: {error}"
-			)));
-		}
-		remember_timestamp(&mut self.pending, sample_time, timestamp);
-		self.sample_index += 1;
-		self.take_frames()
+		self.decode_packet(&avcc, timestamp)
 	}
 
 	fn flush(&mut self) -> Result<Vec<Frame>, Error> {
@@ -285,7 +330,9 @@ impl Backend for VideoToolbox {
 		} else {
 			0
 		};
-		self.format = None;
+		if matches!(self.codec, Codec::H264 | Codec::H265) {
+			self.format = None;
+		}
 		self.built_from = None;
 
 		let result = if status != 0 {
@@ -303,6 +350,14 @@ impl Backend for VideoToolbox {
 		self.sink.frames.clear();
 		self.pending.clear();
 		result
+	}
+
+	fn execution(&self) -> Option<&'static str> {
+		self.execution
+	}
+
+	fn adapter_id(&self) -> Option<String> {
+		self.adapter_id.clone()
 	}
 
 	fn name(&self) -> &str {
@@ -357,6 +412,47 @@ unsafe extern "C-unwind" fn output_callback(
 
 	sink.frames
 		.push((PixelBuffer::new(pixel_buffer, width, height), sample_time));
+}
+
+fn packet_format(codec: Codec, size: crate::Size, record: &[u8]) -> Result<CFRetained<CMFormatDescription>, Error> {
+	let (ty, atom) = match codec {
+		Codec::Av1 => (kCMVideoCodecType_AV1, "av1C"),
+		Codec::Vp9 => {
+			#[cfg(target_os = "macos")]
+			unsafe {
+				objc2_video_toolbox::VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)
+			};
+			(kCMVideoCodecType_VP9, "vpcC")
+		}
+		_ => unreachable!("only packet codecs have sample entry atoms"),
+	};
+	let key = CFString::from_str(atom);
+	let data = CFData::from_bytes(record);
+	let atoms = CFDictionary::from_slices(&[&*key], &[&*data]);
+	let extensions = CFDictionary::from_slices(
+		&[unsafe { kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms }],
+		&[&*atoms],
+	);
+	let width = i32::try_from(size.width).ok().filter(|n| *n > 0);
+	let height = i32::try_from(size.height).ok().filter(|n| *n > 0);
+	let (Some(width), Some(height)) = (width, height) else {
+		return Err(Error::Codec(anyhow::anyhow!("invalid packet codec dimensions")));
+	};
+	let mut format = ptr::null();
+	let status = unsafe {
+		CMVideoFormatDescriptionCreate(
+			None,
+			ty,
+			width,
+			height,
+			Some(extensions.as_opaque()),
+			NonNull::from(&mut format),
+		)
+	};
+	NonNull::new(format.cast_mut())
+		.filter(|_| status == 0)
+		.map(|p| unsafe { CFRetained::from_raw(p) })
+		.ok_or_else(|| Error::Codec(anyhow::anyhow!("CMVideoFormatDescriptionCreate failed: {status}")))
 }
 
 /// Build a `CMVideoFormatDescription` from the ordered parameter-set NAL units

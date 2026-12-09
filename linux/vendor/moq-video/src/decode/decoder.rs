@@ -83,6 +83,8 @@ pub struct Config {
 	/// [`Frame::resize`](crate::Frame::resize) to the rest; the hint only lets a
 	/// decoder that can make that a no-op do so.
 	pub scale_hint: Option<Size>,
+	#[cfg(apple)]
+	pub(super) packet_entry: Option<(Size, Bytes)>,
 }
 
 impl Config {
@@ -211,6 +213,17 @@ impl Decoder {
 			size.validate("decoder scale hint")?;
 		}
 
+		#[cfg(apple)]
+		let apple_config = {
+			let mut options = config.clone();
+			options.packet_entry = catalog
+				.coded_width
+				.zip(catalog.coded_height)
+				.and_then(|(w, h)| apple_packet_entry(catalog).map(|entry| (Size::new(w, h), entry)));
+			options
+		};
+		#[cfg(apple)]
+		let config = &apple_config;
 		let backend = backend::open(codec, config)?;
 		tracing::debug!(decoder = backend.name(), "opened video decoder");
 		Ok(Self {
@@ -225,6 +238,17 @@ impl Decoder {
 	/// The decoder backend name in use, e.g. `"videotoolbox"`.
 	pub fn name(&self) -> &str {
 		self.backend.name()
+	}
+
+	/// Execution class of this backend. A Media Foundation transform can negotiate
+	/// a GPU surface while internally decoding in software, so its class is unknown.
+	pub fn execution(&self) -> Option<&'static str> {
+		self.backend.execution()
+	}
+
+	/// Identifier reported by the active codec instance, when its API provides one.
+	pub fn adapter_id(&self) -> Option<String> {
+		self.backend.adapter_id()
 	}
 
 	/// Decode one container frame, returning zero or more raw frames. `timestamp` is
@@ -273,6 +297,46 @@ impl Decoder {
 				.map(|frame| Ok(Frame::new(Surface::I420(frame.surface.into_i420()?), frame.timestamp)))
 				.collect(),
 		}
+	}
+}
+
+#[cfg(apple)]
+fn apple_packet_entry(config: &VideoConfig) -> Option<Bytes> {
+	match &config.codec {
+		VideoCodec::AV1(av1) => {
+			if let Some(description) = &config.description {
+				return (description.len() >= 4 && description[0] == 0x81).then(|| description.clone());
+			}
+			// These paths admit only 8-bit, 4:2:0 streams. Legacy AV1 carries
+			// its sequence header OBU in the random-access sample.
+			Some(
+				vec![
+					0x81,
+					(av1.profile << 5) | av1.level,
+					(u8::from(av1.tier == 'H') << 7) | 0x0c | (av1.chroma_sample_position & 3),
+					0,
+				]
+				.into(),
+			)
+		}
+		VideoCodec::VP9(vp9) => Some(
+			vec![
+				1,
+				0,
+				0,
+				0,
+				vp9.profile,
+				vp9.level,
+				(vp9.bit_depth << 4) | (vp9.chroma_subsampling << 1) | u8::from(vp9.full_range),
+				vp9.color_primaries,
+				vp9.transfer_characteristics,
+				vp9.matrix_coefficients,
+				0,
+				0,
+			]
+			.into(),
+		),
+		_ => None,
 	}
 }
 

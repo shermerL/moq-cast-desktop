@@ -1,18 +1,10 @@
-//! Hardware H.264 / H.265 decode backend via the Media Foundation decoder MFT +
-//! DXVA.
+//! Media Foundation decoding of H.264, HEVC, AV1, VP8 and VP9 through a
+//! synchronous decoder MFT with a Direct3D11 manager. Codec extensions and
+//! driver support determine which input subtypes and NV12 outputs can open.
+//! The transform can use DXVA. Its output texture does not prove that the
+//! decoder itself executed on hardware.
 //!
-//! The inverse of the encode Media Foundation backend, and the Windows
-//! counterpart to the VideoToolbox decode backend. Unlike encoders, the
-//! GPU vendors (NVIDIA especially) don't ship standalone async hardware decoder
-//! MFTs; the portable hardware path is the Microsoft decoder MFT driven
-//! synchronously with a Direct3D11 device manager bound to it, which routes the
-//! actual decode to DXVA (NVDEC / Intel / AMD). We require that device: if it
-//! can't be created (a GPU-less host), `open` fails. H.265 additionally needs an
-//! HEVC decoder MFT present (the inbox HEVC Video Extensions or a vendor MFT);
-//! absent that, `open` fails too. For H.264 the caller then falls back to
-//! openh264; H.265 has no software fallback, so it simply has no decoder.
-//!
-//! Each Annex-B access unit goes in as an `IMFSample`; decoded NV12 comes back as
+//! Each access unit goes in as an `IMFSample`; decoded NV12 comes back as
 //! a GPU texture, which we blit into one of our own and hand out as
 //! [`Surface::Texture`] so the picture stays on the GPU for a renderer or a
 //! re-encode. It is downloaded to I420 only when a consumer asks. The blit is
@@ -44,8 +36,8 @@ use windows::Win32::Media::MediaFoundation::{
 	MFCreateSample, MFMediaType_Video, MFOffset, MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_DECODER,
 	MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
 	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_H264,
-	MFVideoFormat_HEVC, MFVideoFormat_NV12,
+	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea, MFVideoFormat_AV1,
+	MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_VP80, MFVideoFormat_VP90,
 };
 use windows::core::{GUID, Interface};
 
@@ -108,12 +100,9 @@ impl MediaFoundation {
 		let (input_subtype, label) = match codec {
 			Codec::H264 => (MFVideoFormat_H264, "H.264"),
 			Codec::H265 => (MFVideoFormat_HEVC, "H.265"),
-			Codec::Av1 | Codec::Vp8 | Codec::Vp9 => {
-				return Err(Error::Codec(anyhow::anyhow!(
-					"Media Foundation {} decode is not wired",
-					codec.label()
-				)));
-			}
+			Codec::Av1 => (MFVideoFormat_AV1, "AV1"),
+			Codec::Vp8 => (MFVideoFormat_VP80, "VP8"),
+			Codec::Vp9 => (MFVideoFormat_VP90, "VP9"),
 		};
 		let com = ComGuard::new()?;
 		let transform = enumerate_decoder(input_subtype)?;
@@ -532,9 +521,9 @@ fn display_aperture(media: &IMFMediaType) -> Option<(u32, u32)> {
 	(width > 0 && height > 0).then_some((width, height))
 }
 
-/// Pick the first synchronous decoder MFT (`subtype` in, NV12 out). The Microsoft
-/// decoder it returns runs the actual decode on the GPU via DXVA once a D3D
-/// manager is bound.
+/// Pick the first synchronous decoder MFT (`subtype` in, NV12 out). A D3D
+/// manager allows the transform to use DXVA; the negotiated output surface
+/// does not independently identify where it executed the decode.
 fn enumerate_decoder(subtype: GUID) -> Result<IMFTransform, Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Video,

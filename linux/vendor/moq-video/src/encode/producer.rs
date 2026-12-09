@@ -492,7 +492,7 @@ impl<E: CatalogExt> Driver<E> {
 			options,
 			requests,
 		} = self;
-		let Capture { capture, encode } = options;
+		let Capture { capture, mut encode } = options;
 		if let Some(max_size) = encode.max_size {
 			max_size.validate("maximum output size")?;
 		}
@@ -525,7 +525,7 @@ impl<E: CatalogExt> Driver<E> {
 			let (rendition, mut sink) = probe_config.probe_sink().await?;
 			// Learned here so a caller finds out before the first viewer, not on its first cut.
 			learn(&requests, refusal(&mut sink).await?);
-			Ok::<_, Error>(rendition)
+			Ok::<_, Error>((rendition, sink.name().to_owned()))
 		};
 		// Every wait below races the controls closing, so an abandoned publish never holds a camera
 		// or a permission prompt open for an owner that is gone.
@@ -539,7 +539,7 @@ impl<E: CatalogExt> Driver<E> {
 			rendition = rendition => rendition,
 		};
 		let rendition = finish_capture(rendition, wait_capture_cleanup(&capture).await);
-		let rendition = match rendition {
+		let (rendition, probed_backend) = match rendition {
 			Ok(rendition) => rendition,
 			Err(err) => {
 				// A track that already ended has nobody left to tell.
@@ -548,6 +548,12 @@ impl<E: CatalogExt> Driver<E> {
 			}
 		};
 
+		// A native backend that accepted open but failed the first coded output
+		// has already been tried for this publication. Carry the fallback across
+		// its reopen on first subscription, without changing the chosen format.
+		if encode.kind == encoder::Kind::Auto && super::backend::is_software(&probed_backend) {
+			encode.kind = encoder::Kind::Software;
+		}
 		let mut producer = Producer::with_track(track, catalog, rendition)?;
 		let demand = producer.demand();
 
@@ -877,8 +883,9 @@ async fn capture_loop<E: CatalogExt, S: CaptureSource>(
 		// Per encoder, so a reopen forgets the old encoder's last keyframe along with it.
 		let mut forced = Cuts::new(served);
 		let mut observed_output = false;
+		let mut startup_inputs = 0u8;
 
-		loop {
+		'frames: loop {
 			// Race the next frame against the last viewer leaving so we release the
 			// camera promptly when demand drops. `biased` checks demand first so an
 			// unwatched track stops before reading another frame.
@@ -912,8 +919,35 @@ async fn capture_loop<E: CatalogExt, S: CaptureSource>(
 				// Never refused: `Control::cut` stops counting once this encoder is known to.
 				encoder.cut().await?;
 			}
-			let Some(encoded) = wait_capture(demand, encoder.encode(frame)).await? else {
-				break;
+			let frame = std::sync::Arc::new(frame);
+			let encoded = loop {
+				let can_fallback = !observed_output
+					&& encoder_config.kind == encoder::Kind::Auto
+					&& !super::backend::is_software(encoder.name())
+					&& super::is_integrated(encoder_config.codec, &encoder::Kind::Software);
+				let attempt = match wait_capture(demand, encoder.encode(frame.clone())).await {
+					Ok(Some(packets)) if observed_output => break packets,
+					Ok(Some(packets)) => match initial_packets(&packets, &mut startup_inputs) {
+						Ok(true) => break packets,
+						Ok(false) => continue 'frames,
+						Err(err) => err,
+					},
+					Ok(None) => break 'frames,
+					Err(err) => err,
+				};
+				if !can_fallback {
+					return Err(attempt);
+				}
+				tracing::warn!(fallback_reason = "hardware_startup_failed", encoder = encoder.name(), error = %attempt, "first encode failed, trying same-format software");
+				encoder_config.kind = encoder::Kind::Software;
+				let Some(replacement) = wait_capture(demand, Sink::open(&encoder_config)).await? else {
+					break 'frames;
+				};
+				encoder = replacement;
+				startup_inputs = 0;
+				forced = Cuts::new(learn(requests, refusal(&mut encoder).await?));
+				rate = Some((reservation.consumer(), rate::Control::new(rate::Policy::new(ceiling))));
+				tracing::info!(encoder = encoder.name(), device = camera.label(), "capturing");
 			};
 			for unit in encoded.iter().filter(|unit| unit.keyframe) {
 				forced.keyframe(unit.timestamp);
@@ -930,6 +964,8 @@ async fn capture_loop<E: CatalogExt, S: CaptureSource>(
 				};
 				tracing::info!(
 					published_codec = codec,
+					encoder = encoder.name(),
+					execution = encoder.execution().unwrap_or("unknown"),
 					coded_width = encoder_config.width,
 					coded_height = encoder_config.height,
 					"first encoded output published"
@@ -946,6 +982,20 @@ async fn capture_loop<E: CatalogExt, S: CaptureSource>(
 	}
 }
 
+/// Enforce the same random-access start for the primary and replacement encoders.
+/// A bounded number of empty outputs lets a pipelined encoder warm up.
+#[cfg(any(feature = "capture", test))]
+fn initial_packets(packets: &[Encoded], inputs: &mut u8) -> Result<bool, Error> {
+	*inputs += 1;
+	match packets.first() {
+		Some(packet) if packet.keyframe && !packet.payload.is_empty() => Ok(true),
+		None if *inputs < 32 => Ok(false),
+		_ => Err(Error::Codec(anyhow::anyhow!(
+			"encoder produced no initial random-access sample"
+		))),
+	}
+}
+
 #[cfg(feature = "capture")]
 fn map_capture_timestamp(epoch_micros: u64, timestamp: Timestamp) -> Result<Timestamp, Error> {
 	let capture_micros = u64::try_from(timestamp.as_micros()).unwrap_or(u64::MAX);
@@ -955,6 +1005,24 @@ fn map_capture_timestamp(epoch_micros: u64, timestamp: Timestamp) -> Result<Time
 #[cfg(test)]
 mod tests {
 	#![cfg_attr(not(feature = "openh264"), allow(dead_code, unused_imports))]
+
+	#[test]
+	fn initial_output_requires_random_access_and_bounds_warmup() {
+		use bytes::Bytes;
+		let ts = moq_net::Timestamp::from_micros(0).unwrap();
+		let mut inputs = 0;
+		for _ in 0..31 {
+			assert!(!super::initial_packets(&[], &mut inputs).unwrap());
+		}
+		assert!(super::initial_packets(&[], &mut inputs).is_err());
+		let mut replacement_inputs = 0;
+		let key = super::Encoded::new(Bytes::from_static(&[1]), ts, true);
+		assert!(super::initial_packets(&[key], &mut replacement_inputs).unwrap());
+		let delta = super::Encoded::new(Bytes::from_static(&[1]), ts, false);
+		assert!(super::initial_packets(&[delta], &mut 0).is_err());
+		let empty = super::Encoded::new(Bytes::new(), ts, true);
+		assert!(super::initial_packets(&[empty], &mut 0).is_err());
+	}
 
 	use moq_mux::catalog::Stream as _;
 

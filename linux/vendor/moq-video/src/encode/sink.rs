@@ -75,6 +75,11 @@ impl Sink {
 		self.0.name()
 	}
 
+	/// Execution class reported by the underlying codec instance.
+	pub fn execution(&self) -> Option<&'static str> {
+		self.0.execution()
+	}
+
 	/// The latency and compression controls the backend applied, like
 	/// [`Encoder::applied`](super::Encoder::applied).
 	pub fn applied(&self) -> &Applied {
@@ -203,6 +208,7 @@ mod threaded {
 
 	/// What the encode thread reports once its encoder is open.
 	pub struct Opened {
+		execution: Option<&'static str>,
 		name: String,
 		applied: Applied,
 	}
@@ -216,6 +222,7 @@ mod threaded {
 		};
 		// If the awaiting `open` was cancelled, give up before encoding.
 		let opened = Opened {
+			execution: encoder.execution(),
 			name: encoder.name().to_owned(),
 			applied: encoder.applied().clone(),
 		};
@@ -266,12 +273,20 @@ mod threaded {
 	impl Inner {
 		pub async fn open(config: &Config) -> Result<Self, Error> {
 			let config = config.clone();
-			let worker = Worker::open("moq-video-encode", move |ready, requests| run(config, ready, requests)).await?;
+			let span = tracing::Span::current();
+			let worker = Worker::open("moq-video-encode", move |ready, requests| {
+				span.in_scope(|| run(config, ready, requests))
+			})
+			.await?;
 			Ok(Self(worker))
 		}
 
 		pub fn name(&self) -> &str {
 			&self.0.info().name
+		}
+
+		pub fn execution(&self) -> Option<&'static str> {
+			self.0.info().execution
 		}
 
 		pub fn applied(&self) -> &Applied {
@@ -330,6 +345,10 @@ mod inline {
 
 		pub fn name(&self) -> &str {
 			self.0.name()
+		}
+
+		pub fn execution(&self) -> Option<&'static str> {
+			self.0.execution()
 		}
 
 		pub fn applied(&self) -> &Applied {

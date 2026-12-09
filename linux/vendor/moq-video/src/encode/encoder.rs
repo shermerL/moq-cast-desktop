@@ -249,6 +249,26 @@ impl Config {
 	/// [`probe`](Self::probe), handing back the throwaway encoder so the caller can ask it more
 	/// before dropping it.
 	pub(crate) async fn probe_sink(&self) -> Result<(hang::catalog::VideoConfig, super::Sink), Error> {
+		if self.kind == Kind::Auto
+			&& backend::is_integrated(self.codec, &Kind::Hardware)
+			&& backend::is_integrated(self.codec, &Kind::Software)
+		{
+			let mut candidate = self.clone();
+			candidate.kind = Kind::Hardware;
+			match candidate.probe_once().await {
+				Ok(probed) => return Ok(probed),
+				Err(err) => {
+					candidate.kind = Kind::Software;
+					let fallback = candidate.probe_once().await?;
+					tracing::warn!(fallback_reason = "hardware_startup_failed", encoder = fallback.1.name(), codec = ?self.codec, error = %err, "hardware encoder probe failed, using software");
+					return Ok(fallback);
+				}
+			}
+		}
+		self.probe_once().await
+	}
+
+	async fn probe_once(&self) -> Result<(hang::catalog::VideoConfig, super::Sink), Error> {
 		// A `Sink` rather than an `Encoder`: this runs on whatever executor thread the caller is on,
 		// and the Windows backend's COM apartment has to be opened and closed on one thread.
 		let mut sink = super::Sink::open(self).await?;
@@ -375,6 +395,17 @@ impl Encoder {
 	/// The encoder name in use, e.g. `"videotoolbox"`.
 	pub fn name(&self) -> &str {
 		self.backend.name()
+	}
+
+	/// Execution class guaranteed by the opened implementation. A generic platform
+	/// codec with no per-session evidence remains unclassified.
+	pub fn execution(&self) -> Option<&'static str> {
+		self.backend.execution()
+	}
+
+	/// Identifier reported by the active codec instance, when its API provides one.
+	pub fn adapter_id(&self) -> Option<String> {
+		self.backend.adapter_id()
 	}
 
 	/// The latency and compression controls the backend applied for

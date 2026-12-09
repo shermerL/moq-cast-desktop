@@ -65,6 +65,7 @@ pub(crate) enum Exclusion {
     TrackEnded,
     DecoderRejected,
     AwaitingDescription,
+    RetryWithSoftware(&'static str),
 }
 
 pub(crate) type Exclusions = BTreeMap<String, Exclusion>;
@@ -77,7 +78,9 @@ pub(crate) fn refresh(excluded: &mut Exclusions, previous: &Video, next: &Video)
         };
         match cause {
             Exclusion::TrackEnded => true,
-            Exclusion::DecoderRejected | Exclusion::AwaitingDescription => {
+            Exclusion::DecoderRejected
+            | Exclusion::AwaitingDescription
+            | Exclusion::RetryWithSoftware(_) => {
                 new.enabled
                     && previous.renditions.get(name).is_some_and(|old| {
                         old.codec == new.codec
@@ -92,6 +95,13 @@ pub(crate) fn refresh(excluded: &mut Exclusions, previous: &Video, next: &Video)
     });
 }
 
+pub(crate) fn can_open(excluded: &Exclusions, name: &str) -> bool {
+    matches!(
+        excluded.get(name),
+        None | Some(Exclusion::RetryWithSoftware(_))
+    )
+}
+
 pub(crate) fn candidate<'a>(
     video: &'a Video,
     preferred: Option<&str>,
@@ -99,7 +109,7 @@ pub(crate) fn candidate<'a>(
 ) -> Option<(&'a String, &'a VideoConfig)> {
     enabled_in_broadcast(video)
         .filter(|(name, config)| {
-            !excluded.contains_key(name.as_str())
+            can_open(excluded, name)
                 && (matches!(config.codec, VideoCodec::H264(_) | VideoCodec::H265(_))
                     || (cfg!(feature = "software-codecs")
                         && matches!(
@@ -197,6 +207,25 @@ pub(crate) fn reject(
     excluded.insert(name.to_owned(), cause);
 }
 
+/// A native decoder may not learn the actual stream profile until its first
+/// keyframe. Retry the same track in software before dropping the rendition.
+pub(crate) fn reject_startup(
+    excluded: &mut Exclusions,
+    name: &str,
+    config: &VideoConfig,
+    backend: Option<&str>,
+    codec_error: bool,
+) {
+    if let Some(backend) = backend
+        .and_then(|backend| moq_video::decode::software_fallback_from(&config.codec, backend))
+        && !matches!(excluded.get(name), Some(Exclusion::RetryWithSoftware(_)))
+    {
+        excluded.insert(name.to_owned(), Exclusion::RetryWithSoftware(backend));
+    } else {
+        reject(excluded, name, config, codec_error);
+    }
+}
+
 pub(crate) fn can_recover(excluded: &Exclusions) -> bool {
     excluded
         .values()
@@ -222,11 +251,9 @@ pub(crate) async fn open<'a>(
             config.coded_width.zip(config.coded_height),
         );
         let mut selected = options.clone();
-        // NVDEC can defer its AV1 capability check until the first picture.
-        // The desktop AV1 path uses the bundled decoder verified for this profile.
-        if matches!(config.codec, VideoCodec::AV1(_))
-            && selected.decoder.kind == moq_video::decode::Kind::Auto
-        {
+        if let Some(Exclusion::RetryWithSoftware(decoder)) = excluded.get(name) {
+            tracing::warn!(target: "moq_video::decode::backend", parent: &session.decoder_span(), decoder = *decoder, fallback_reason = "hardware_startup_failed",
+                codec = %config.codec, "retrying the same rendition with a software decoder");
             selected.decoder.kind = moq_video::decode::Kind::Software;
         }
         match moq_video::decode::Consumer::new(broadcast, config, name.clone(), selected)
@@ -304,6 +331,47 @@ mod tests {
         video.renditions.insert("screen".into(), h264.clone());
         nearby.apply(&mut video);
         assert_eq!(video.renditions["screen"].codec, h264.codec);
+    }
+
+    #[cfg(feature = "software-codecs")]
+    #[test]
+    fn a_native_first_output_failure_retries_the_same_track_once() {
+        let mut video = Video::default();
+        let av1 = VideoConfig::new("av01.0.04M.08".parse::<VideoCodec>().unwrap());
+        let h264 = VideoConfig::new("avc3.42001e".parse::<VideoCodec>().unwrap());
+        video.renditions.insert("screen".into(), av1.clone());
+        video.renditions.insert("other".into(), h264);
+        let native = if cfg!(target_os = "windows") {
+            "mediafoundation"
+        } else if cfg!(target_os = "macos") {
+            "videotoolbox"
+        } else {
+            "nvdec"
+        };
+        let mut excluded = Exclusions::new();
+        reject_startup(&mut excluded, "screen", &av1, Some(native), true);
+        assert!(matches!(
+            excluded.get("screen"),
+            Some(Exclusion::RetryWithSoftware(_))
+        ));
+        assert_eq!(
+            candidate(&video, Some("screen"), &excluded).unwrap().0,
+            "screen"
+        );
+        refresh(&mut excluded, &video, &video);
+        assert!(matches!(
+            excluded.get("screen"),
+            Some(Exclusion::RetryWithSoftware(_))
+        ));
+        reject_startup(&mut excluded, "screen", &av1, Some("libaom"), true);
+        assert_eq!(
+            candidate(&video, Some("screen"), &excluded).unwrap().0,
+            "other"
+        );
+        let mut resized = video.clone();
+        resized.renditions.get_mut("screen").unwrap().coded_height = Some(720);
+        refresh(&mut excluded, &video, &resized);
+        assert!(excluded.is_empty());
     }
 
     #[test]

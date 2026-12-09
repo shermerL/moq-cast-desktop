@@ -66,6 +66,11 @@ impl Sink {
 		self.0.name()
 	}
 
+	/// Execution class reported by the underlying codec instance.
+	pub fn execution(&self) -> Option<&'static str> {
+		self.0.execution()
+	}
+
 	/// Decode one access unit, waiting for whatever pictures it yields.
 	///
 	/// Otherwise [`Decoder::decode`](super::Decoder::decode): zero or more frames,
@@ -112,13 +117,18 @@ mod threaded {
 
 	/// Build a decoder and serve requests until the channel closes. Runs entirely
 	/// on the decode thread; see [`crate::worker`].
-	fn run(catalog: VideoConfig, config: Config, ready: Ready<String>, mut requests: mpsc::UnboundedReceiver<Request>) {
+	fn run(
+		catalog: VideoConfig,
+		config: Config,
+		ready: Ready<(String, Option<&'static str>)>,
+		mut requests: mpsc::UnboundedReceiver<Request>,
+	) {
 		let mut decoder = match Decoder::new(&catalog, &config) {
 			Ok(decoder) => decoder,
 			Err(err) => return ready.err(err),
 		};
 		// If the awaiting `open` was cancelled, give up before decoding.
-		if !ready.ok(decoder.name().to_owned()) {
+		if !ready.ok((decoder.name().to_owned(), decoder.execution())) {
 			return;
 		}
 
@@ -143,21 +153,26 @@ mod threaded {
 	}
 
 	/// A [`Decoder`] running on its own thread. See the module docs.
-	pub struct Inner(Worker<Request, String>);
+	pub struct Inner(Worker<Request, (String, Option<&'static str>)>);
 
 	impl Inner {
 		pub async fn open(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
 			let catalog = catalog.clone();
 			let config = config.clone();
+			let span = tracing::Span::current();
 			let worker = Worker::open("moq-video-decode", move |ready, requests| {
-				run(catalog, config, ready, requests)
+				span.in_scope(|| run(catalog, config, ready, requests))
 			})
 			.await?;
 			Ok(Self(worker))
 		}
 
 		pub fn name(&self) -> &str {
-			self.0.info()
+			&self.0.info().0
+		}
+
+		pub fn execution(&self) -> Option<&'static str> {
+			self.0.info().1
 		}
 
 		pub async fn decode(
@@ -206,6 +221,10 @@ mod inline {
 
 		pub fn name(&self) -> &str {
 			self.0.name()
+		}
+
+		pub fn execution(&self) -> Option<&'static str> {
+			self.0.execution()
 		}
 
 		/// Async only to match the threaded `Inner`; there's no thread to hand

@@ -76,3 +76,35 @@ pinned there. Native AVC and HEVC backends still own their respective codecs.
 AV1 random access requires an in-band sequence header in the key sample.
 The software decoder accepts 8-bit I420 with BT.601, BT.709 or unspecified
 matrix coefficients. An explicitly unsupported matrix is reported at decode.
+
+## Desktop native codec selection
+
+Automatic selection opens a native candidate before an available software
+candidate for the same video format. The selections available in the shipping
+Desktop builds depend on the platform and the compiled features.
+
+| Platform | Native encoding candidates | Native decoding candidates |
+| --- | --- | --- |
+| macOS | VideoToolbox H.264 and HEVC | VideoToolbox H.264, HEVC, AV1 and VP9 |
+| Windows | Hardware Media Foundation MFT for H.264, HEVC and AV1 | Media Foundation MFT for H.264, HEVC, AV1, VP8 and VP9 |
+| Linux | NVENC for H.264, HEVC and AV1 | NVDEC for H.264, HEVC, AV1, VP8 and VP9 |
+
+A hardware-only or automatic VideoToolbox trial requires an accelerated
+session. A caller naming VideoToolbox directly leaves execution mode to the
+framework. Both read the execution property of the active session. Windows
+encoding enumerates hardware MFTs. The synchronous Windows decoder reports
+unknown execution when the active MFT cannot attest hardware acceleration;
+a D3D output surface by itself establishes only how the picture is delivered.
+NVENC and NVDEC identify the CUDA context they actually opened. Platform
+capabilities vary by installed hardware, driver, stream profile and dimensions.
+
+The packaged software alternatives are OpenH264 for H.264, libaom for AV1
+and libvpx for VP8 and VP9. HEVC requires a working platform backend. A
+publisher tests the first compressed output before advertising the track;
+a native encoder failure before the first live random-access sample also
+allows a same-format software retry. A viewer can retry the same rendition
+in software after an initial native decoding error or bounded warm-up with
+no pictures. Nearby still owns one video track for the session. Relay can
+consider other renditions after the current one exhausts its candidates.
+
+AI 修订：Codex（具体型号未记录，Desktop 硬件与软件编解码候选、执行证据及首帧回退）

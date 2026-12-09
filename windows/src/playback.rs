@@ -810,7 +810,7 @@ pub(crate) async fn run(
                                 None
                             }
                             VideoEvent::DecoderRejected { error, recoverable } => {
-                                video_tracks::reject(&mut excluded_tracks, &selection.name, &selection.config, recoverable);
+                                video_tracks::reject_startup(&mut excluded_tracks, &selection.name, &selection.config, Some(&decoder_name), recoverable);
                                 let has_alternative = video_tracks::candidate(&current_catalog.video, None, &excluded_tracks).is_some();
                                 if !has_alternative && !video_tracks::can_recover(&excluded_tracks) {
                                     return Err(video_tracks::exhausted_decoder(&current_catalog.video, &excluded_tracks, error, recoverable));
@@ -915,10 +915,10 @@ pub(crate) async fn run(
                     }
                     continue;
                 };
-                if accepting_video_frames && next == selection {
+                if accepting_video_frames && video_task.is_some() && next == selection {
                     continue;
                 }
-                let video_changed = !accepting_video_frames || next.name != selection.name
+                let video_changed = video_task.is_none() || !accepting_video_frames || next.name != selection.name
                     || video_config_requires_restart(&selection.config, &next.config)
                     || next.display != selection.display
                     || next.quarter_turns != selection.quarter_turns

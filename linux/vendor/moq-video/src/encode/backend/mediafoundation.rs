@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 backend via a Media Foundation encoder MFT.
+//! Hardware H.264 / H.265 / AV1 backend via a Media Foundation encoder MFT.
 //!
 //! Enumerates a hardware (`MFT_ENUM_FLAG_HARDWARE`) encoder for the requested
 //! codec and drives it through the async-MFT event model. When capture hands us
@@ -6,10 +6,11 @@
 //! a DXGI device manager) and consumes the surface zero-copy; a CPU
 //! [`Surface::I420`] is uploaded into a system-memory NV12 sample instead.
 //!
-//! The MFT emits an Annex-B byte stream with parameter sets inline ahead of each
+//! H.264 and H.265 MFTs emit an Annex-B byte stream with parameter sets inline ahead of each
 //! IDR/IRAP (SPS/PPS for H.264, VPS/SPS/PPS for H.265), which is exactly what
 //! `moq_mux` avc3 / hev1 mode wants, so unlike VideoToolbox there's no
-//! AVCC/HVCC -> Annex-B rewrite. The whole encoder lives on the dedicated encode
+//! AVCC/HVCC -> Annex-B rewrite. AV1 carries OBU temporal units.
+//! The whole encoder lives on the dedicated encode
 //! thread (see `encode::sink`), so its COM apartment stays balanced and its
 //! blocking waits never park a tokio worker.
 
@@ -34,16 +35,17 @@ use windows::Win32::Media::MediaFoundation::{
 	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
 	MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
 	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-	MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_SMPTE170M,
-	MFVideoTransFunc_709, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, eAVEncCommonRateControlMode_CBR,
-	eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
+	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264,
+	MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+	MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+	eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_High,
+	eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_UI4};
 use windows::core::{GUID, Interface};
 
 use super::super::encoder::{Applied, Codec, Config, Gop};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::{Backend, Encoded};
 use crate::frame::{Surface, interleave_uv};
 use crate::mf::{ComGuard, mf_err, pack_2x32};
 use crate::{Color, Error, Frame};
@@ -57,6 +59,7 @@ pub(crate) const NAME: &str = "mediafoundation";
 const HNS_PER_SEC: i64 = 10_000_000;
 
 pub(crate) struct MediaFoundation {
+	adapter_luid: Option<u64>,
 	transform: IMFTransform,
 	events: IMFMediaEventGenerator,
 	codec_api: ICodecAPI,
@@ -106,7 +109,7 @@ impl MediaFoundation {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let format = OutputFormat::for_codec(config.codec);
 		let com = ComGuard::new()?;
-		let transform = enumerate_encoder(format.subtype)?;
+		let (transform, adapter_luid) = enumerate_encoder(format.subtype)?;
 
 		// Unlock the async interface before any other use (hardware MFTs are async).
 		let attrs = unsafe { transform.GetAttributes().map_err(|e| mf_err("MFT GetAttributes", e))? };
@@ -131,6 +134,7 @@ impl MediaFoundation {
 			"opened encoder"
 		);
 		Ok(Box::new(Self {
+			adapter_luid,
 			transform,
 			events,
 			codec_api,
@@ -499,8 +503,9 @@ impl MediaFoundation {
 		let payload = sample_to_bytes(&sample)?;
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
-		let keyframe = keyframe_annexb(self.codec, &payload);
-		Ok(Some(Encoded::new(payload, self.take_timestamp(sample_time), keyframe)))
+		let timestamp = self.take_timestamp(sample_time);
+		let keyframe = super::packet_keyframe(self.codec, &payload, timestamp)?;
+		Ok(Some(Encoded::new(payload, timestamp, keyframe)))
 	}
 
 	/// End the stream and wait the MFT's tail out, returning everything it was
@@ -663,6 +668,10 @@ impl Backend for MediaFoundation {
 		true
 	}
 
+	fn adapter_id(&self) -> Option<String> {
+		self.adapter_luid.map(|id| format!("dxgi:{id:016x}"))
+	}
+
 	fn name(&self) -> &'static str {
 		NAME
 	}
@@ -688,7 +697,7 @@ fn startup_error(stage: &str, e: windows::core::Error) -> Error {
 }
 
 /// Pick the first hardware encoder MFT (NV12 in, `subtype` out).
-fn enumerate_encoder(subtype: GUID) -> Result<IMFTransform, Error> {
+fn enumerate_encoder(subtype: GUID) -> Result<(IMFTransform, Option<u64>), Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Video,
 		guidSubtype: MFVideoFormat_NV12,
@@ -716,13 +725,18 @@ fn enumerate_encoder(subtype: GUID) -> Result<IMFTransform, Error> {
 	}
 
 	let entries = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
-	let mut transform: Option<IMFTransform> = None;
+	let mut transform = None;
 	let mut busy = false;
 	for slot in entries.iter_mut() {
 		let Some(activate) = slot.take() else { continue };
 		if transform.is_none() {
 			match unsafe { activate.ActivateObject::<IMFTransform>() } {
-				Ok(mft) => transform = Some(mft),
+				Ok(mft) => {
+					let luid =
+						unsafe { activate.GetUINT64(&windows::Win32::Media::MediaFoundation::MFT_ENUM_ADAPTER_LUID) }
+							.ok();
+					transform = Some((mft, luid));
+				}
 				Err(e) if encoder_busy(&e) => busy = true,
 				Err(_) => {}
 			}
@@ -763,7 +777,12 @@ impl OutputFormat {
 				profile: eAVEncH265VProfile_Main_420_8.0 as u32,
 				label: "H.265",
 			},
-			_ => unreachable!("Media Foundation candidate only advertises AVC and HEVC"),
+			Codec::Av1 => Self {
+				subtype: MFVideoFormat_AV1,
+				profile: eAVEncAV1VProfile_Main_420_8.0 as u32,
+				label: "AV1",
+			},
+			_ => unreachable!("unsupported Media Foundation encoder candidate"),
 		}
 	}
 }

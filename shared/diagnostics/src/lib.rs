@@ -318,31 +318,48 @@ where
             && fields.field("encoder").is_some();
         let published = metadata.target() == "moq_video::encode::producer"
             && fields.field("published_codec").is_some();
-        let fallback = metadata.target() == "moq_video::decode::backend"
+        let decoded = metadata.target() == "moq_video::decode::consumer"
+            && fields.field("first_decoded_output").is_some();
+        let decoder_fallback = metadata.target() == "moq_video::decode::backend"
             && fields.field("decoder").is_some()
             && fields.field("refused").is_some();
-        if (opened || published || fallback)
+        let encoder_fallback = metadata.target() == "moq_video::encode::backend"
+            && fields.field("encoder").is_some()
+            && fields.field("refused").is_some();
+        let startup_fallback = fields.field("fallback_reason").is_some()
+            && matches!(
+                metadata.target(),
+                "moq_video::encode::producer"
+                    | "moq_video::encode::encoder"
+                    | "moq_video::decode::backend"
+            );
+        let watch =
+            decoded || decoder_fallback || (startup_fallback && fields.field("decoder").is_some());
+        if (opened
+            || published
+            || decoded
+            || decoder_fallback
+            || encoder_fallback
+            || startup_fallback)
             && let Some(scope) = context.event_scope(event)
             && let Some(id) = scope
-                .filter(|span| {
-                    span.name()
-                        == if opened || published {
-                            "publication"
-                        } else {
-                            "decoder_open"
-                        }
-                })
-                .filter_map(|s| s.extensions().get::<media::MediaId>().map(|id| id.0))
-                .next()
+                .filter(|s| s.name() == if watch { "decoder_open" } else { "publication" })
+                .find_map(|s| s.extensions().get::<media::MediaId>().map(|id| id.0))
         {
-            if published {
-                let mut output = media::Published::default();
+            if published || decoded {
+                let mut output = media::FirstOutput::default();
                 event.record(&mut output);
-                output.apply(id);
+                output.apply(id, watch);
             } else if opened {
                 event.record(&mut media::MediaEncoder(id));
+            } else if startup_fallback {
+                let mut fallback = media::Fallback::default();
+                event.record(&mut fallback);
+                if let Some(reason) = fallback.0 {
+                    media::codec_fallback(id, watch, reason);
+                }
             } else {
-                media::decoder_fallback(id);
+                media::codec_fallback(id, watch, "hardware_candidates_refused");
             }
         }
         // The log bridge stores the original target in fields; static metadata

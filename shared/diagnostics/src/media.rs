@@ -66,8 +66,9 @@ pub struct Record {
     pub backend: Option<&'static str>,
     /// Known dimensions from the selected source or rendition.
     pub dimensions: Option<(u32, u32)>,
-    /// A scoped SDK observation of hardware refusal for this decoder.
-    pub hardware_refused: bool,
+    /// Reason reported by the active session for switching codec implementations.
+    pub fallback_reason: Option<&'static str>,
+    output_execution: Option<&'static str>,
     observed_backend: bool,
     opens: u32,
     started: i64,
@@ -78,6 +79,9 @@ pub struct Record {
 impl Record {
     /// A known implementation class. A platform wrapper alone cannot establish execution.
     pub fn execution(&self) -> Option<&'static str> {
+        if let Some(execution) = self.output_execution {
+            return Some(execution);
+        }
         match self.backend? {
             "openh264" | "vpx" | "libaom" | "libvpx" => Some("software"),
             "nvenc" | "nvdec" | "vaapi" => Some("hardware"),
@@ -103,8 +107,26 @@ impl Record {
         "backend_availability":if self.backend.is_some() {"observed"} else if self.awaiting_backend() {"pending"} else {"unavailable"},
         "failure_reason":Value::Null,
         "failure_stage": if self.status == "failed" { Some(if self.opens == 0 { "before_first_backend" } else { "after_backend_open" }) } else { None },
-        "fallback_reason":self.hardware_refused.then_some("hardware_candidates_refused")})
+        "fallback_reason":self.fallback_reason})
     }
+}
+
+fn known_backend(name: &str) -> Option<&'static str> {
+    [
+        "openh264",
+        "vpx",
+        "libaom",
+        "libvpx",
+        "videotoolbox",
+        "mediafoundation",
+        "nvenc",
+        "nvdec",
+        "vaapi",
+        "v4l2",
+        "mediacodec",
+    ]
+    .into_iter()
+    .find(|allowed| *allowed == name)
 }
 
 #[derive(Default)]
@@ -130,7 +152,8 @@ impl History {
             published_size: None,
             backend: None,
             dimensions: None,
-            hardware_refused: false,
+            fallback_reason: None,
+            output_execution: None,
             observed_backend: false,
             opens: 0,
             started: time,
@@ -149,21 +172,8 @@ impl History {
     }
     fn observe(&mut self, id: u64, backend: &str) {
         if let Some(record) = self.current.as_mut().filter(|r| r.id == id) {
-            record.backend = [
-                "openh264",
-                "vpx",
-                "libaom",
-                "libvpx",
-                "videotoolbox",
-                "mediafoundation",
-                "nvenc",
-                "nvdec",
-                "vaapi",
-                "v4l2",
-                "mediacodec",
-            ]
-            .into_iter()
-            .find(|s| *s == backend);
+            record.backend = known_backend(backend);
+            record.output_execution = None;
             record.observed_backend = true;
             record.opens = record.opens.saturating_add(1);
             record.observed = now();
@@ -213,7 +223,8 @@ impl Session {
         if let Some(r) = history.current.as_mut().filter(|r| r.id == self.id) {
             r.backend = None;
             r.observed_backend = false;
-            r.hardware_refused = false;
+            r.fallback_reason = None;
+            r.output_execution = None;
             r.codec = match codec.split('.').next() {
                 Some("avc1" | "avc3" | "H264") => Some("H.264"),
                 Some("hev1" | "hvc1") => Some("H.265"),
@@ -331,14 +342,20 @@ impl Visit for MediaEncoder {
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
 #[derive(Default)]
-pub(crate) struct Published {
+pub(crate) struct FirstOutput {
+    backend: Option<&'static str>,
+    execution: Option<&'static str>,
     codec: Option<&'static str>,
     width: Option<u32>,
     height: Option<u32>,
 }
-impl Visit for Published {
+impl Visit for FirstOutput {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "published_codec" {
+        if matches!(field.name(), "encoder" | "decoder") {
+            self.backend = known_backend(value);
+        } else if field.name() == "execution" {
+            self.execution = ["software", "hardware"].into_iter().find(|v| *v == value);
+        } else if field.name() == "published_codec" {
             self.codec = ["H.264", "H.265", "AV1", "VP8", "VP9"]
                 .into_iter()
                 .find(|f| *f == value);
@@ -353,31 +370,50 @@ impl Visit for Published {
     }
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
-impl Published {
-    pub fn apply(self, id: u64) {
+impl FirstOutput {
+    pub fn apply(self, id: u64, watch: bool) {
         if let Some(r) = HISTORY
             .lock()
             .unwrap()
             .current
             .as_mut()
-            .filter(|r| r.id == id && !r.source.is_watch())
+            .filter(|r| r.id == id && r.source.is_watch() == watch)
         {
-            r.published_codec = self.codec;
-            r.published_size = self.width.zip(self.height);
+            if !watch {
+                r.published_codec = self.codec;
+                r.published_size = self.width.zip(self.height);
+            }
+            if self.backend.is_some() && self.backend == r.backend {
+                r.output_execution = self.execution;
+            }
         }
     }
 }
 pub(crate) struct MediaEncoder(pub u64);
 
-pub(crate) fn decoder_fallback(id: u64) {
+#[derive(Default)]
+pub(crate) struct Fallback(pub Option<&'static str>);
+
+impl Visit for Fallback {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "fallback_reason" {
+            self.0 = ["hardware_startup_failed", "hardware_candidates_refused"]
+                .into_iter()
+                .find(|reason| *reason == value);
+        }
+    }
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+}
+
+pub(crate) fn codec_fallback(id: u64, watch: bool, reason: &'static str) {
     if let Some(r) = HISTORY
         .lock()
         .unwrap()
         .current
         .as_mut()
-        .filter(|r| r.id == id && r.source.is_watch())
+        .filter(|r| r.id == id && r.source.is_watch() == watch)
     {
-        r.hardware_refused = true;
+        r.fallback_reason = Some(reason);
     }
 }
 
@@ -506,7 +542,7 @@ mod tests {
             first.decoder_span().in_scope(warning);
             second.capture_span().in_scope(warning);
         });
-        assert!(!watch_record(12).unwrap().hardware_refused);
+        assert!(watch_record(12).unwrap().fallback_reason.is_none());
         second.decoder("openh264");
         handle.export(running).unwrap();
         handle
@@ -543,6 +579,25 @@ mod tests {
         assert_eq!(watch_record(12).unwrap().execution(), None);
         second.decoder("videotoolbox");
         assert_eq!(watch_record(12).unwrap().execution(), None);
+        tracing::dispatcher::with_default(&subscriber, || {
+            let output = || {
+                tracing::info!(target: "moq_video::decode::consumer",
+                first_decoded_output=true, decoder="videotoolbox", execution="hardware")
+            };
+            first.decoder_span().in_scope(output);
+            second.capture_span().in_scope(output);
+            assert_eq!(watch_record(12).unwrap().execution(), None);
+            second.decoder_span().in_scope(output);
+            assert_eq!(watch_record(12).unwrap().execution(), Some("hardware"));
+            second.decoder_span().in_scope(|| {
+                tracing::warn!(target: "moq_video::decode::backend",
+                decoder="videotoolbox", fallback_reason="hardware_startup_failed")
+            });
+            assert_eq!(
+                watch_record(12).unwrap().fallback_reason,
+                Some("hardware_startup_failed")
+            );
+        });
         second.decoder("https://10.1.2.3/moqcast.screen/token=TEST");
         let record = watch_record(12).unwrap();
         assert!(record.backend.is_none() && !record.awaiting_backend());

@@ -99,6 +99,19 @@ pub(crate) trait Backend {
 
 	/// The decoder name in use, e.g. `"videotoolbox"` (for logging).
 	fn name(&self) -> &str;
+
+	/// Class guaranteed by this implementation; optional for platform transforms.
+	fn execution(&self) -> Option<&'static str> {
+		match self.name() {
+			"nvdec" | "vaapi" => Some("hardware"),
+			"libaom" | "libvpx" | "vpx" | "openh264" => Some("software"),
+			_ => None,
+		}
+	}
+
+	fn adapter_id(&self) -> Option<String> {
+		None
+	}
 }
 
 /// Every decoder backend this crate has a name for, on any platform.
@@ -120,6 +133,40 @@ pub const NAMES: &[&str] = &[
 /// A backend opener: builds a decoder for a codec and config.
 type Open = fn(Codec, &Config) -> Result<Box<dyn Backend>, Error>;
 
+/// True only for a native candidate with a compiled decoder for the same format.
+pub fn software_fallback_from(format: &hang::catalog::VideoCodec, backend: &str) -> Option<&'static str> {
+	use hang::catalog::VideoCodec;
+	let codec = match format {
+		VideoCodec::H264(_) => Codec::H264,
+		VideoCodec::H265(_) => Codec::H265,
+		VideoCodec::AV1(_) => Codec::Av1,
+		VideoCodec::VP8 => Codec::Vp8,
+		VideoCodec::VP9(_) => Codec::Vp9,
+		_ => return None,
+	};
+	if !is_integrated(codec, &Kind::Software) {
+		return None;
+	}
+	HARDWARE
+		.iter()
+		.find(|candidate| candidate.name == backend && (candidate.supports)(codec))
+		.map(|candidate| candidate.name)
+}
+
+/// Whether this build contains a candidate for this request, before inspecting the device.
+pub fn is_integrated(codec: Codec, kind: &Kind) -> bool {
+	let supports = |candidate: &Candidate| (candidate.supports)(codec);
+	match kind {
+		Kind::Auto => HARDWARE.iter().chain(SOFTWARE).any(supports),
+		Kind::Hardware => HARDWARE.iter().any(supports),
+		Kind::Software => SOFTWARE.iter().any(supports),
+		Kind::Named(name) => HARDWARE
+			.iter()
+			.chain(SOFTWARE)
+			.any(|candidate| candidate.name == name && supports(candidate)),
+	}
+}
+
 /// A backend constructor: name, the codecs it can decode, and an opener.
 struct Candidate {
 	name: &'static str,
@@ -133,13 +180,13 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(apple)]
 	Candidate {
 		name: videotoolbox::NAME,
-		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		supports: |c| matches!(c, Codec::H264 | Codec::H265 | Codec::Av1 | Codec::Vp9),
 		open: videotoolbox::VideoToolbox::open,
 	},
 	#[cfg(target_os = "windows")]
 	Candidate {
 		name: mediafoundation::NAME,
-		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		supports: |_| true,
 		open: mediafoundation::MediaFoundation::open,
 	},
 	#[cfg(all(target_os = "android", feature = "mediacodec"))]
@@ -151,7 +198,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(all(target_os = "linux", feature = "nvidia"))]
 	Candidate {
 		name: nvdec::NAME,
-		supports: |c| matches!(c, Codec::H264 | Codec::H265 | Codec::Av1),
+		supports: |_| true,
 		open: nvdec::Nvdec::open,
 	},
 	#[cfg(all(target_os = "linux", feature = "vaapi"))]
@@ -298,6 +345,7 @@ fn select(codec: Codec, attempts: Vec<Attempt>, config: &Config) -> Result<Box<d
 				if !attempt.hardware && !refused.is_empty() {
 					tracing::warn!(
 						decoder = name,
+						fallback_reason = "hardware_candidates_refused",
 						refused = %refused.join(", "),
 						"no hardware decoder available, falling back to software"
 					);

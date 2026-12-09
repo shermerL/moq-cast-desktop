@@ -78,6 +78,12 @@ pub struct Consumer {
 	/// so the codec would otherwise migrate between executor workers and
 	/// unbalance the per-thread COM apartment the Windows backend opens.
 	decoder: Sink,
+	/// Some only for an automatic native trial with a software alternative.
+	/// Zero means no random-access sample has arrived yet.
+	startup_inputs: Option<u8>,
+	/// The first delivered picture belongs to the session that opened this consumer,
+	/// even when its reader runs on a separate task.
+	first_output_span: Option<tracing::Span>,
 	track: moq_mux::container::Consumer<moq_mux::catalog::hang::Container>,
 	/// Frames a single access unit decoded to but `read` hasn't returned yet.
 	/// One AU yields one frame in the low-delay path, but a backend may hand back
@@ -135,8 +141,14 @@ impl Consumer {
 		let container = moq_mux::catalog::hang::Container::try_from(catalog)?;
 		let track = moq_mux::container::Consumer::new(track, container);
 
+		let startup_inputs = (options.decoder.kind == super::Kind::Auto
+			&& super::backend::software_fallback_from(&catalog.codec, decoder.name()).is_some())
+		.then_some(0);
+
 		Ok(Self {
 			decoder,
+			startup_inputs,
+			first_output_span: Some(tracing::Span::current()),
 			track,
 			pending: VecDeque::new(),
 			drained: false,
@@ -160,6 +172,10 @@ impl Consumer {
 	pub async fn read(&mut self) -> Result<Option<Frame>, Error> {
 		loop {
 			if let Some(frame) = self.pending.pop_front() {
+				if let Some(span) = self.first_output_span.take() {
+					tracing::info!(parent: &span, first_decoded_output = true, decoder = self.decoder.name(),
+						execution = self.decoder.execution().unwrap_or("unknown"), "first decoded output");
+				}
 				return Ok(Some(frame));
 			}
 			if self.drained {
@@ -189,6 +205,11 @@ impl Consumer {
 				// error as one lost picture and carries on then spins.
 				self.drained = true;
 				self.pending.extend(tail?);
+				if self.pending.is_empty() && self.startup_inputs.is_some_and(|count| count > 0) {
+					return Err(Error::Codec(anyhow::anyhow!(
+						"native decoder ended without producing a picture"
+					)));
+				}
 				continue;
 			};
 
@@ -197,6 +218,20 @@ impl Consumer {
 					.decode(mux_frame.payload, mux_frame.timestamp, mux_frame.keyframe)
 					.await?,
 			);
+			if let Some(inputs) = self.startup_inputs.as_mut() {
+				if !self.pending.is_empty() {
+					self.startup_inputs = None;
+				} else if *inputs > 0 || mux_frame.keyframe {
+					*inputs += 1;
+					// Allow the native reorder queue to fill, but release a backend
+					// silently discarding a live stream. Resubscription starts at a keyframe.
+					if *inputs >= 32 {
+						return Err(Error::Codec(anyhow::anyhow!(
+							"native decoder produced no initial picture"
+						)));
+					}
+				}
+			}
 		}
 	}
 }

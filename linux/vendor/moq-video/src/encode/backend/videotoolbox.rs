@@ -83,6 +83,10 @@ impl VideoToolbox {
 		});
 		let refcon = (&mut *sink as *mut Sink).cast::<c_void>();
 
+		let hardware = CFDictionary::from_slices(
+			&[unsafe { objc2_video_toolbox::kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder }],
+			&[unsafe { kCFBooleanTrue }.expect("CFBoolean singleton")],
+		);
 		let mut session_ptr: *mut VTCompressionSession = ptr::null_mut();
 		let status = unsafe {
 			VTCompressionSession::create(
@@ -90,7 +94,8 @@ impl VideoToolbox {
 				config.width as i32,
 				config.height as i32,
 				codec_type,
-				None,
+				matches!(config.kind, super::super::Kind::Hardware | super::super::Kind::Auto)
+					.then_some(hardware.as_opaque()),
 				None,
 				None,
 				Some(output_callback),
@@ -271,6 +276,18 @@ impl Backend for VideoToolbox {
 
 	fn can_cut(&self) -> bool {
 		true
+	}
+
+	fn execution(&self) -> Option<&'static str> {
+		crate::vt_session::execution(&self.session, unsafe {
+			objc2_video_toolbox::kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder
+		})
+	}
+
+	fn adapter_id(&self) -> Option<String> {
+		crate::vt_session::adapter_id(&self.session, unsafe {
+			objc2_video_toolbox::kVTCompressionPropertyKey_UsingGPURegistryID
+		})
 	}
 
 	fn name(&self) -> &'static str {

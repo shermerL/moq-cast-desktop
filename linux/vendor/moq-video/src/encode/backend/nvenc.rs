@@ -1,11 +1,12 @@
-//! Hardware H.264 / H.265 backend via NVIDIA NVENC (`moq-nvenc` + cudarc).
+//! Hardware H.264 / H.265 / AV1 backend via NVIDIA NVENC (`moq-nvenc` + cudarc).
 //!
 //! Linux only, always-on (cfg-gated). The NVENC API lives in the driver
 //! (`libnvidia-encode.so`) and cudarc loads CUDA dynamically, so this is not a
 //! build-time dependency on the CUDA toolkit. NVENC emits Annex-B with in-band
 //! parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for H.265), matching the
-//! inline avc3 / hev1 mode directly. The codec is chosen by [`Config::codec`];
-//! only the codec GUID differs, the preset / GOP / rate-control setup is shared.
+//! inline avc3 / hev1 mode directly. AV1 emits sized OBUs with repeat sequence
+//! headers for random access. The codec is chosen by [`Config::codec`];
+//! the preset / GOP / rate-control setup is shared.
 //! [`Config::preset`] picks the NVENC preset (P1, P4, or P7); see [`nvenc_preset`].
 //!
 //! Three hardware details this backend gets right (all verified on a Linux +
@@ -38,14 +39,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cudarc::driver::CudaContext;
 use moq_nvenc::sys::nvEncodeAPI::{
-	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE,
-	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO,
-	NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
+	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_AV1_GUID, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID,
+	NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID,
+	NV_ENC_PRESET_P7_GUID, NV_ENC_TUNING_INFO, NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS,
+	NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
 };
 use moq_nvenc::{Encoder, EncoderInitParams, Session};
 
 use super::super::encoder::{Applied, Codec, Config, Gop, Preset};
-use super::{Backend, Encoded, keyframe_annexb};
+use super::{Backend, Encoded};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
 use crate::{Color, Error, Frame};
 
@@ -57,7 +59,8 @@ fn codec_guid(codec: Codec) -> GUID {
 	match codec {
 		Codec::H264 => NV_ENC_CODEC_H264_GUID,
 		Codec::H265 => NV_ENC_CODEC_HEVC_GUID,
-		_ => unreachable!("NVENC candidate only advertises AVC and HEVC"),
+		Codec::Av1 => NV_ENC_CODEC_AV1_GUID,
+		_ => unreachable!("unsupported NVENC encoder candidate"),
 	}
 }
 
@@ -80,7 +83,7 @@ pub(crate) struct Nvenc {
 	session: Session,
 	applied: Applied,
 	// Keep the CUDA context alive for as long as the session uses it.
-	_cuda: Arc<CudaContext>,
+	cuda: Arc<CudaContext>,
 	timestamp: u64,
 	codec: Codec,
 	size: crate::Size,
@@ -176,7 +179,16 @@ impl Nvenc {
 			// The two codecs' VUI structs are distinct types with identical fields,
 			// so the assignments are written per-arm rather than shared.
 			match config.codec {
-				Codec::Av1 | Codec::Vp8 | Codec::Vp9 => unreachable!("NVENC candidate only advertises AVC and HEVC"),
+				Codec::Vp8 | Codec::Vp9 => unreachable!("unsupported NVENC encoder candidate"),
+				Codec::Av1 => {
+					let av1 = &mut cfg.encodeCodecConfig.av1Config;
+					av1.set_repeatSeqHdr(1);
+					av1.idrPeriod = interval;
+					av1.colorPrimaries = primaries;
+					av1.transferCharacteristics = transfer;
+					av1.matrixCoefficients = matrix;
+					av1.colorRange = u32::from(!color.limited());
+				}
 				Codec::H264 => {
 					cfg.encodeCodecConfig.h264Config.set_repeatSPSPPS(1);
 					cfg.encodeCodecConfig.h264Config.idrPeriod = interval;
@@ -249,7 +261,7 @@ impl Nvenc {
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
 				.transpose()?,
 			size: config.size(),
-			_cuda: cuda,
+			cuda: cuda,
 			timestamp: 0,
 			codec: config.codec,
 		}))
@@ -373,7 +385,7 @@ impl Backend for Nvenc {
 			Vec::new()
 		} else {
 			// moq-nvenc hands back only the bytes, not the picture type it locked them with.
-			let keyframe = keyframe_annexb(self.codec, &data);
+			let keyframe = super::packet_keyframe(self.codec, &data, frame.timestamp)?;
 			vec![Encoded::new(Bytes::from(data), frame.timestamp, keyframe)]
 		})
 	}
@@ -398,6 +410,10 @@ impl Backend for Nvenc {
 
 	fn can_cut(&self) -> bool {
 		true
+	}
+
+	fn adapter_id(&self) -> Option<String> {
+		crate::cuda_adapter_id(&self.cuda)
 	}
 
 	fn name(&self) -> &'static str {

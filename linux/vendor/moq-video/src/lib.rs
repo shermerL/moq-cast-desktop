@@ -98,6 +98,13 @@ mod worker;
 
 #[cfg(target_os = "windows")]
 mod mf;
+#[cfg(apple)]
+mod vt_session;
+#[cfg(all(target_os = "linux", feature = "nvidia"))]
+fn cuda_adapter_id(ctx: &cudarc::driver::CudaContext) -> Option<String> {
+	let uuid = ctx.uuid().ok()?.bytes.map(|v| v as u8);
+	Some(format!("cuda:{:032x}", u128::from_be_bytes(uuid)))
+}
 
 #[cfg(all(target_os = "linux", feature = "v4l2"))]
 mod v4l2;
