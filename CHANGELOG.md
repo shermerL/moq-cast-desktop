@@ -4,25 +4,73 @@
 
 This file documents notable changes to MoQCast Desktop.
 
-## 0.8.3 - Unreleased
+## 0.8.3 - 2026-12-09
 
 ### 中文
 
-- 通过「附近设备」或 Relay 共享时，开播前可选择 VP8 或 VP9。三端随包提供 libvpx，观看端自动选择可解码的视频轨。默认共享格式仍为 H.264。
+通过「附近设备」或 Relay 共享时，现在可以在开播前将「视频格式」选为 **VP8** 或 **VP9**。默认仍为 **H.264**。观看端会自动选择可解码的视频轨。
+
+#### 更新
+
+- **VP8 和 VP9 共享与观看。** Windows、macOS 和 Linux 均随包提供 libvpx，支持这两种格式的软件编解码，无需另外安装编解码器。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
 
 ### English
 
-- Choose VP8 or VP9 under Video format before sharing via Nearby or a relay. All three platforms include libvpx. The viewer automatically selects a video track it can decode. H.264 remains the default sharing format.
+When sharing through Nearby or a relay, you can now choose **VP8** or **VP9** under **Video format** before you start. **H.264** remains the default. The player automatically selects a video track it can decode.
 
-## 0.8.2 - Unreleased
+#### Changes
+
+- **VP8 and VP9 sharing and playback.** Windows, macOS, and Linux include libvpx for software encoding and decoding of both formats. No separate codec installation is required.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
+
+## 0.8.2 - 2026-12-09
 
 ### 中文
 
-- Nearby 与 Relay 共享新增 AV1。开播前可在「视频格式」中选择 AV1，默认仍为 H.264。三端使用随包的 libaom 编解码 AV1，观看端自动选择可播放的视频轨。
+通过「附近设备」或 Relay 共享时，现在可以在开播前将「视频格式」选为 **AV1**。默认仍为 **H.264**。观看端会自动选择可解码的视频轨。
+
+#### 更新
+
+- **AV1 共享与观看。** Windows、macOS 和 Linux 均内置 libaom，可使用软件编码和解码 AV1，无需单独安装编解码器。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
 
 ### English
 
-- Choose AV1 under Video format before sharing via Nearby or a relay. H.264 remains the default. All three platforms include libaom for AV1 encoding and decoding. The viewer automatically selects a video track it can play.
+When sharing through Nearby or a relay, you can now choose **AV1** under **Video format** before you start. **H.264** remains the default. The player automatically selects a video track it can decode.
+
+#### Changes
+
+- **AV1 sharing and playback.** Windows, macOS, and Linux include libaom for software AV1 encoding and decoding. No separate codec installation is required.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
 
 ## 0.8.1 - 2026-12-08
 
