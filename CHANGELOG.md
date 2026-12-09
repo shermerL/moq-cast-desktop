@@ -4,6 +4,44 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.9.0 - 2026-12-09
+
+### 中文
+
+MoQCast 会为所选视频格式优先尝试可用的硬件编解码器，并在需要时尝试该格式的软件后端。新安装的默认共享格式仍为 **H.264**，观看端自动选择解码器。
+
+#### 更新
+
+- **默认格式与本场选择。** 在设置中保存常用的共享格式，也可以在开播前只为本场选择 H.264、H.265、AV1、VP8 或 VP9。观看时可在播放信息中查看实际收到的格式。
+- **本机编解码检测。** 开启开发者模式后可分别检测五种格式的硬件和软件编码、解码，并在本机保存结果。日常共享与观看可直接开始。各设备可用的后端取决于系统、驱动和格式。
+- **桌面操作。** 在 Relay 已连接状态栏点击地址即可复制服务器地址并看到确认提示。附近设备列表可区分同名设备。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
+
+### English
+
+MoQCast now tries an available hardware codec first and can fall back to a software backend for the same format. **H.264** remains the sharing default on a new installation. The player chooses its decoder automatically.
+
+#### Changes
+
+- **Default and per-session formats.** Save your preferred sharing format in Settings, or choose H.264, H.265, AV1, VP8, or VP9 for a single session before starting it. Playback information shows the format received.
+- **Local codec checks.** In developer mode, you can test hardware and software encoding and decoding separately for all five formats and save the results on this computer. You can start sharing or watching immediately in normal use. Available backends depend on the system, driver, and format.
+- **Desktop controls.** Click the connected relay address to copy the server address and see confirmation. The Nearby list helps distinguish devices with the same name.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
+
 ## 0.8.3 - 2026-12-09
 
 ### 中文
