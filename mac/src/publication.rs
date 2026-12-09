@@ -47,6 +47,7 @@ pub(crate) enum SourceKind {
 pub(crate) struct Failure {
     message: String,
     source_unavailable: bool,
+    pub(crate) encoder: Option<crate::video_format::EncoderFailure>,
 }
 
 impl Failure {
@@ -54,6 +55,7 @@ impl Failure {
         Self {
             message: message.into(),
             source_unavailable: false,
+            encoder: None,
         }
     }
 
@@ -61,6 +63,7 @@ impl Failure {
         Self {
             message: "The selected screen is no longer available. Choose it again.".to_owned(),
             source_unavailable: true,
+            encoder: None,
         }
     }
 
@@ -388,16 +391,31 @@ impl Publication {
             };
             encode.await.map_err(|error| {
                 tracing::warn!(%error, "screen publication ended");
-                if matches!(error, moq_video::Error::NoEncoder(_)) {
-                    Failure::pipeline(format!(
-                        "No {} encoder could open for this source.",
-                        format.label()
-                    ))
-                } else {
-                    Failure::pipeline(format!(
+                let kind = match error {
+                    moq_video::Error::NoEncoder(_) => {
+                        Some(crate::video_format::EncoderFailure::Unavailable)
+                    }
+                    moq_video::Error::EncoderBusy(_) => {
+                        Some(crate::video_format::EncoderFailure::Busy)
+                    }
+                    _ => None,
+                };
+                let message = match kind {
+                    Some(crate::video_format::EncoderFailure::Unavailable) => {
+                        format!("No {} encoder could open for this source.", format.label())
+                    }
+                    Some(crate::video_format::EncoderFailure::Busy) => {
+                        format!("The {} encoder is temporarily busy.", format.label())
+                    }
+                    None => format!(
                         "Screen capture or {} encoding failed: {error}",
                         format.label()
-                    ))
+                    ),
+                };
+                Failure {
+                    message,
+                    source_unavailable: false,
+                    encoder: kind,
                 }
             })
         });

@@ -9,6 +9,9 @@ const APP_ICON_SIZE: u32 = 64;
 const APP_ICON_RGBA: &[u8; 64 * 64 * 4] = include_bytes!("../assets/icons/moqcast-window-64.rgba");
 
 fn main() -> anyhow::Result<()> {
+    if moq_cast_desktop::codec_probe::dispatch()? {
+        return Ok(());
+    }
     if std::env::args()
         .skip(1)
         .any(|argument| argument == "--version")

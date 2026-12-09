@@ -60,6 +60,22 @@ impl ServerMemory {
         Ok(())
     }
 
+    pub(crate) fn save_form(
+        &mut self,
+        address: &str,
+        pin: &mut String,
+        endpoint: &mut Option<Endpoint>,
+        pin_cleared: &mut bool,
+    ) -> Result<(), ConfigError> {
+        self.save(address, pin)?;
+        if address.trim().is_empty() {
+            pin.clear();
+            *endpoint = None;
+            *pin_cleared = false;
+        }
+        Ok(())
+    }
+
     pub(crate) fn flush<S: Storage + ?Sized>(&mut self, storage: Option<&mut S>) {
         if self.dirty
             && let Some(storage) = storage
@@ -82,6 +98,7 @@ impl ServerMemory {
         field: v2::TextField<'_>,
         address: &mut String,
         pin: &str,
+        pin_endpoint: Option<&Endpoint>,
     ) -> (egui::Response, bool) {
         let enabled = field.enabled;
         let error = field.error;
@@ -90,9 +107,37 @@ impl ServerMemory {
                 egui::vec2(ui.available_width(), 0.0),
                 egui::Layout::left_to_right(egui::Align::BOTTOM),
                 |ui| {
-                    let button_width = 72.0;
-                    let width = (ui.available_width() - ui.spacing().item_spacing.x - button_width)
-                        .max(1.0);
+                    let palette = v2::Palette::for_ui(ui);
+                    let measure = |ui: &egui::Ui, text: &str| {
+                        egui::WidgetText::from(
+                            egui::RichText::new(text)
+                                .size(14.0)
+                                .line_height(Some(20.0))
+                                .variation(b"wght", 500.0),
+                        )
+                        .into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Extend),
+                            f32::INFINITY,
+                            egui::FontSelection::Default,
+                        )
+                        .size()
+                        .x
+                    };
+                    let saved_label = if chinese {
+                        "✓ 已保存"
+                    } else {
+                        "✓ Saved"
+                    };
+                    let save_label = if chinese { "保存" } else { "Save" };
+                    let clear_label = if chinese { "清除" } else { "Clear" };
+                    let pad = 2.0 * ui.spacing().button_padding.x;
+                    let slot_width = (measure(ui, saved_label) + 16.0)
+                        .max(measure(ui, save_label) + pad)
+                        .max(measure(ui, clear_label) + pad)
+                        .max(72.0);
+                    let width =
+                        (ui.available_width() - ui.spacing().item_spacing.x - slot_width).max(1.0);
                     let input = ui
                         .allocate_ui_with_layout(
                             egui::vec2(width, 0.0),
@@ -109,27 +154,89 @@ impl ServerMemory {
                     let unchanged =
                         Self::draft(address, pin).is_ok_and(|draft| self.record == draft);
                     let saved = self.record.is_some() && unchanged;
-                    let label = match (chinese, saved) {
-                        (true, true) => "已保存",
-                        (false, true) => "Saved",
-                        (true, false) => "保存",
-                        (false, false) => "Save",
+                    let clearing = self.record.is_some() && address.trim().is_empty();
+                    let label = if saved {
+                        saved_label
+                    } else if clearing {
+                        clear_label
+                    } else {
+                        save_label
                     };
-                    let palette = v2::Palette::for_ui(ui);
-                    let color = if saved { palette.muted } else { palette.accent };
-                    let button = ui.add_enabled(
-                        enabled && self.writable && !unchanged,
-                        egui::Button::new(egui::RichText::new(label).size(14.0).color(color))
-                            .min_size(egui::vec2(button_width, 44.0))
-                            .frame_when_inactive(false),
+                    let size = egui::vec2(slot_width, input.rect.height());
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.next_widget_position().x, input.rect.top()),
+                        size,
                     );
+                    if saved {
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                let (slot_rect, response) =
+                                    ui.allocate_exact_size(size, egui::Sense::hover());
+                                let mut job = egui::text::LayoutJob::default();
+                                let font_id = egui::FontId::proportional(14.0);
+                                let check_color = palette.success;
+                                let text_color = palette.muted;
+                                job.append(
+                                    "✓ ",
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color: check_color,
+                                        line_height: Some(20.0),
+                                        ..Default::default()
+                                    },
+                                );
+                                job.append(
+                                    if chinese { "已保存" } else { "Saved" },
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id,
+                                        color: text_color,
+                                        line_height: Some(20.0),
+                                        ..Default::default()
+                                    },
+                                );
+                                let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                                let pos = slot_rect.center() - galley.size() * 0.5;
+                                ui.painter().galley(pos, galley, text_color);
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
+                                });
+                                response.on_hover_text(if chinese {
+                                    "当前服务器设置已保存"
+                                } else {
+                                    "Current server settings are saved"
+                                });
+                            },
+                        );
+                        return (input, false);
+                    }
+                    let button = ui
+                        .scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                            |ui| {
+                                v2::Action {
+                                    label,
+                                    size,
+                                    enabled: enabled && self.writable && !unchanged,
+                                    tone: v2::ActionTone::Neutral,
+                                }
+                                .show(ui)
+                            },
+                        )
+                        .inner;
                     let hint = if !self.writable {
                         if chinese {
                             "本机设置不可用"
                         } else {
                             "Local settings unavailable"
                         }
-                    } else if address.trim().is_empty() && self.record.is_some() {
+                    } else if clearing {
                         if chinese {
                             "清除已保存的服务器"
                         } else {
@@ -144,6 +251,21 @@ impl ServerMemory {
                 },
             )
             .inner;
+        if result.0.has_focus()
+            && !pin.is_empty()
+            && let Some(previous) = pin_endpoint
+            && Config::parse(address, "").is_ok_and(|config| config.endpoint() != *previous)
+        {
+            v2::notice(
+                ui,
+                v2::StatusTone::Warning,
+                if chinese {
+                    "保存新地址时将清除旧指纹。"
+                } else {
+                    "Saving the new address will clear the previous certificate pin."
+                },
+            );
+        }
         if let Some(error) = error {
             v2::notice(ui, v2::StatusTone::Error, error);
         }
@@ -220,6 +342,22 @@ mod tests {
         memory.flush(Some(&mut storage));
         assert!(reopen(&storage).1.is_empty());
         assert_eq!(storage.0, HashMap::from([("theme".into(), "dark".into())]));
+    }
+
+    #[test]
+    fn clearing_the_saved_server_clears_visible_trust_fields_immediately() {
+        let mut storage = Settings::default();
+        let mut memory = reopen(&storage).0;
+        memory.save("https://relay.test", &"AB".repeat(32)).unwrap();
+        memory.flush(Some(&mut storage));
+        let (mut memory, _, mut pin, mut endpoint) = reopen(&storage);
+        let mut pin_cleared = true;
+        memory
+            .save_form(" ", &mut pin, &mut endpoint, &mut pin_cleared)
+            .unwrap();
+        assert!(pin.is_empty() && endpoint.is_none() && !pin_cleared);
+        memory.flush(Some(&mut storage));
+        assert!(reopen(&storage).1.is_empty());
     }
 
     #[test]

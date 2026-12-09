@@ -36,3 +36,15 @@ impl VideoFormat {
         }
     }
 }
+
+/// Recoverable encoder-open failures, reported by the publication owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderFailure {
+    /// No candidate opened for the requested encoding configuration.
+    Unavailable,
+    /// A native encoder reported temporary resource contention.
+    Busy,
+}
+
+/// The publication generation distinguishes this attempt from an older draft.
+pub type FailedEncoder = (u64, EncoderFailure);

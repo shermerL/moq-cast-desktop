@@ -180,6 +180,16 @@ impl MoqCastApp {
                     ui.horizontal_centered(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let active = snapshot.discovery.is_active();
+                            let stops_nearby_media = !snapshot.route.is_relay()
+                                && matches!(
+                                    snapshot.media,
+                                    MediaState::PreparingPublish
+                                        | MediaState::Publishing
+                                        | MediaState::StoppingPublish
+                                        | MediaState::PreparingView { .. }
+                                        | MediaState::Viewing { .. }
+                                        | MediaState::StoppingView { .. }
+                                );
                             if (Action {
                                 label: if snapshot.lan_stopping || self.nearby_turn_off_pending {
                                     self.text("正在关闭", "Turning off")
@@ -191,7 +201,11 @@ impl MoqCastApp {
                                 size: vec2(148.0, 40.0),
                                 enabled: !snapshot.lan_stopping && !self.nearby_turn_off_pending,
                                 tone: if active {
-                                    ActionTone::Danger
+                                    if stops_nearby_media {
+                                        ActionTone::Danger
+                                    } else {
+                                        ActionTone::Neutral
+                                    }
                                 } else {
                                     ActionTone::Accent
                                 },
@@ -312,7 +326,8 @@ impl MoqCastApp {
                         } else {
                             !self.nearby_turn_off_pending && !(active && snapshot.route.is_relay())
                         };
-                        let prefix = relay.then(|| {
+                        let relay_draft = relay && snapshot.media == MediaState::Idle;
+                        let prefix = (relay && !relay_draft).then(|| {
                             self.relay_ui
                                 .prefix_input(ui, self.locale == Locale::Chinese, !active)
                         });
@@ -325,22 +340,49 @@ impl MoqCastApp {
                                 "Sharing locally · Relay visibility unconfirmed",
                             ));
                         }
+                        let locale = self.locale;
                         let command = ui
                             .add_enabled_ui(enabled, |ui| {
-                                pages::screen_share::show(
-                                    ui,
-                                    self.locale,
-                                    snapshot,
-                                    &mut self.system_audio,
-                                    &mut self.format,
-                                    &mut self.selected_source,
-                                    prefix,
-                                )
+                                if relay_draft {
+                                    let mut prefix_ui = |ui: &mut egui::Ui, editable: bool| {
+                                        self.relay_ui.prefix_input(
+                                            ui,
+                                            locale == Locale::Chinese,
+                                            editable,
+                                        )
+                                    };
+                                    pages::screen_share::show_with_prefix_ui(
+                                        ui,
+                                        locale,
+                                        snapshot,
+                                        &mut self.system_audio,
+                                        self.developer_mode,
+                                        &mut self.format,
+                                        &mut self.selected_source,
+                                        Some(&mut prefix_ui),
+                                    )
+                                } else {
+                                    pages::screen_share::show(
+                                        ui,
+                                        locale,
+                                        snapshot,
+                                        &mut self.system_audio,
+                                        self.developer_mode,
+                                        &mut self.format,
+                                        &mut self.selected_source,
+                                        prefix,
+                                    )
+                                }
                             })
                             .inner;
                         if enabled && let Some(command) = command {
                             let publish = matches!(command, UserCommand::StartRelayShare { .. });
+                            let starting =
+                                publish || matches!(command, UserCommand::StartScreenShare { .. });
                             self.send(command);
+                            if starting && self.command_error.is_none() {
+                                self.format.submitted(snapshot.failed_encoder);
+                            }
                             if publish && self.command_error.is_none() {
                                 self.relay_ui.publish_pending = Some((
                                     snapshot.relay.lifecycle.generation(),
@@ -362,6 +404,14 @@ impl MoqCastApp {
         }
         if self.settings_open {
             let result = v2::settings_dialog(root.ctx(), |ui| {
+                if self.format.detail_open() {
+                    return self.format.detail(
+                        ui,
+                        self.locale == Locale::Chinese,
+                        self.developer_mode,
+                    );
+                }
+
                 let close = v2::dialog_header(
                     ui,
                     self.locale.settings(),
@@ -377,11 +427,16 @@ impl MoqCastApp {
                 ) {
                     self.locale = locale;
                 }
-                close || self.diagnostics.visible()
+                (close || self.diagnostics.visible())
+                    .then_some(moqcast_ui::v2::codecs::CodecAction::CloseDialog)
             });
-            if result.should_close() || result.inner {
-                self.settings_open = false;
-            }
+            moqcast_ui::v2::codecs::apply_modal_navigation(
+                root.ctx(),
+                result.should_close(),
+                result.inner,
+                &mut self.settings_open,
+                &mut self.format.page,
+            );
         }
         if let Some(id) = self.selected_peer.clone() {
             let result = egui::Modal::new(egui::Id::new("v2-peer-details"))
@@ -398,7 +453,14 @@ impl MoqCastApp {
                         .max_height((root.ctx().content_rect().height() - 220.0).max(80.0))
                         .show(ui, |ui| {
                             if let Some(peer) = snapshot.peers.get(&id) {
-                                ui.label(&peer.name);
+                                let display_ids = nearby_display_ids(snapshot);
+                                let title = if peer.name.trim().is_empty() || peer.name == id {
+                                    display_ids
+                                        .fallback_peer_name(&id, self.locale == Locale::Chinese)
+                                } else {
+                                    peer.name.clone()
+                                };
+                                ui.label(&title);
                                 ui.label(RichText::new(&id).small().color(p.muted));
                                 let (_, status) =
                                     pages::nearby::peer_status(snapshot, &id, peer, self.locale);
@@ -499,10 +561,18 @@ impl MoqCastApp {
                 snapshot.media,
                 MediaState::PreparingPublish | MediaState::Publishing | MediaState::StoppingPublish
             );
+        let display_ids = nearby_display_ids(snapshot);
+        let local_code = snapshot
+            .local_peer_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| display_ids.code(id))
+            .unwrap_or_default();
+        let local_full = snapshot.local_peer_id.as_deref().unwrap_or("");
         let card = v2::ContextCard {
-            heading: self.text("本机", "This computer"),
+            heading: "",
             name: &self.local_device_name,
-            identity: snapshot.local_peer_id.as_deref().unwrap_or(""),
+            identity: &local_code,
             status,
             tone,
             action: if lan_share {
@@ -514,7 +584,9 @@ impl MoqCastApp {
         let available = snapshot.media == MediaState::Idle
             && self.relay_ui.publish_pending.is_none()
             && self.relay_ui.watch_pending.is_none();
-        if v2::context_card_with_action(ui, card, metrics, lan_share || available).clicked() {
+        if v2::context_card_with_hover(ui, card, local_full, metrics, lan_share || available)
+            .clicked()
+        {
             self.page = Page::ScreenShare;
         }
         ui.add_space(metrics.gap);
@@ -525,6 +597,7 @@ impl MoqCastApp {
             ui,
             self.locale,
             snapshot,
+            &display_ids,
             metrics.compact,
             self.nearby_turn_off_pending,
         ) {
@@ -537,6 +610,17 @@ impl MoqCastApp {
             }
         }
     }
+}
+
+fn nearby_display_ids(snapshot: &AppSnapshot) -> v2::NearbyDisplayIds {
+    v2::NearbyDisplayIds::resolve(
+        snapshot.local_peer_id.as_deref(),
+        snapshot
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.facts().visible())
+            .map(|(id, _)| id.as_str()),
+    )
 }
 fn discovery_status(snapshot: &AppSnapshot, locale: Locale) -> (StatusTone, &'static str) {
     if snapshot.lan_stopping {

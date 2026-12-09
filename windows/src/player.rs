@@ -220,6 +220,7 @@ pub(crate) fn player_info_snapshot<'a>(
 ) -> PlayerInfoSnapshot<'a> {
     let observed = moqcast_diagnostics::media::watch_record(view.generation);
     PlayerInfoSnapshot {
+        developer_mode: false,
         presentation: (frame_identity.is_some()).then_some("egui texture"),
         requested_policy: observed.as_ref().map(|r| r.policy),
         execution: observed.as_ref().and_then(|r| r.execution()),

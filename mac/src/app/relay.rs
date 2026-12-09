@@ -264,40 +264,26 @@ impl MoqCastApp {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 if connected {
                     self.s2_command_notice(ui);
-                    Frame::new()
-                        .fill(Palette::for_ui(ui).soft)
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::symmetric(12, 4))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    self.connection_action(ui, snapshot, false);
-                                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                        StatusTone::Success.indicator(ui);
-                                        ui.colored_label(
-                                            Palette::for_ui(ui).text,
-                                            if snapshot.relay.lifecycle.phase()
-                                                == Phase::Disconnecting
-                                            {
-                                                self.text("正在断开", "Disconnecting")
-                                            } else {
-                                                self.text("已连接", "Connected")
-                                            },
-                                        );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(&snapshot.relay.server)
-                                                    .monospace()
-                                                    .color(Palette::for_ui(ui).muted),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&snapshot.relay.server);
-                                    });
-                                });
-                            });
-                        });
+                    moqcast_ui::v2::relay_connected_bar(
+                        ui,
+                        moqcast_ui::v2::RelayConnectedBar {
+                            id: egui::Id::new("relay-connected-address-copy"),
+                            status_label: if snapshot.relay.lifecycle.phase()
+                                == Phase::Disconnecting
+                            {
+                                self.text("正在断开", "Disconnecting")
+                            } else {
+                                self.text("已连接", "Connected")
+                            },
+                            server: &snapshot.relay.server,
+                            copied_feedback: self.text("✓ 已复制到粘贴板", "✓ Copied to clipboard"),
+                            copy_hint: self
+                                .text("点击复制服务器地址", "Click to copy server address"),
+                            copy_a11y_label: self
+                                .text("复制 Relay 服务器地址", "Copy Relay server address"),
+                        },
+                        |ui| self.connection_action(ui, snapshot, false),
+                    );
                     if let Some(error) = &snapshot.relay.error {
                         notice(ui, StatusTone::Error, error);
                     }
@@ -379,6 +365,7 @@ impl MoqCastApp {
             field,
             &mut self.relay_ui.address,
             &self.relay_ui.fingerprint,
+            self.relay_ui.pin_endpoint.as_ref(),
         );
         if address.changed() {
             self.relay_ui.error = None;
@@ -390,7 +377,12 @@ impl MoqCastApp {
             self.relay_ui.error = self
                 .relay_ui
                 .memory
-                .save(&self.relay_ui.address, &self.relay_ui.fingerprint)
+                .save_form(
+                    &self.relay_ui.address,
+                    &mut self.relay_ui.fingerprint,
+                    &mut self.relay_ui.pin_endpoint,
+                    &mut self.relay_ui.pin_cleared,
+                )
                 .err();
         }
         let pin_set = !self.relay_ui.fingerprint.trim().is_empty()
@@ -448,13 +440,17 @@ impl MoqCastApp {
             );
         });
         if self.relay_ui.pin_cleared {
-            notice(ui, StatusTone::Warning, self.text("服务器已更改，旧指纹已清除。请确认新服务器的证书设置后再连接。", "Server changed. The previous pin was cleared. Check certificate settings before connecting."));
+            notice(ui, StatusTone::Warning, self.text("服务器已更改，旧指纹已清除。请核对证书后再连接。", "Server changed. The old pin was cleared. Check the certificate before connecting."));
         }
         ui.horizontal(|ui| {
-            self.connection_action(ui, snapshot, editable);
-            if snapshot.relay.lifecycle.phase() == Phase::Connecting {
-                notice(ui, StatusTone::Busy, self.text("正在连接…", "Connecting…"));
-            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.connection_action(ui, snapshot, editable);
+                if snapshot.relay.lifecycle.phase() == Phase::Connecting {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        notice(ui, StatusTone::Busy, self.text("正在连接…", "Connecting…"));
+                    });
+                }
+            });
         });
         if !ui.input(|i| i.pointer.any_down()) {
             self.relay_ui.suppress_connect_gesture = false;
@@ -469,7 +465,7 @@ impl MoqCastApp {
             Phase::Disconnecting => self.text("正在断开", "Disconnecting"),
             Phase::Disconnected | Phase::Failed => self.text("连接", "Connect"),
         };
-        if (Action {
+        let action = Action {
             label,
             size: if matches!(phase, Phase::Connected | Phase::Disconnecting) {
                 egui::vec2(96.0, 34.0)
@@ -479,18 +475,18 @@ impl MoqCastApp {
             enabled: phase != Phase::Disconnecting
                 && self.relay_ui.pending.is_none()
                 && snapshot.runtime.phase() == RuntimePhase::Ready,
-            tone: if matches!(
-                phase,
-                Phase::Connected | Phase::Connecting | Phase::Disconnecting
-            ) {
-                ActionTone::Neutral
-            } else {
-                ActionTone::Primary
+            tone: match phase {
+                Phase::Connected => ActionTone::Danger,
+                Phase::Connecting | Phase::Disconnecting => ActionTone::Neutral,
+                Phase::Disconnected | Phase::Failed => ActionTone::Primary,
             },
-        })
-        .show(ui)
-        .clicked()
-        {
+        };
+        let response = if matches!(phase, Phase::Disconnected | Phase::Failed) {
+            action.show_relay_connect(ui)
+        } else {
+            action.show(ui)
+        };
+        if response.clicked() {
             if editable {
                 if self.relay_ui.suppress_connect_gesture || self.relay_ui.finish_address_edit() {
                     return;
@@ -562,11 +558,7 @@ impl MoqCastApp {
                     let actions = moqcast_ui::v2::confirm_dialog_actions(
                         ui,
                         self.text("取消", "Cancel"),
-                        if sharing {
-                            self.text("停止并断开", "Stop and disconnect")
-                        } else {
-                            self.text("断开 Relay", "Disconnect Relay")
-                        },
+                        self.text("停止并断开", "Stop and disconnect"),
                         144.0,
                     );
                     if actions.confirmed {
@@ -654,6 +646,7 @@ impl MoqCastApp {
                                 if current {
                                     self.page = Page::Watch;
                                 } else {
+                                    self.format.check.cancel("Starting media session");
                                     self.command_error =
                                         !self.runtime.watch_relay(selection.clone());
                                     if !self.command_error {

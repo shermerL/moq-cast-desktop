@@ -92,6 +92,8 @@ impl MoqCastApp {
                             } else {
                                 self.text("开启附近设备", "Turn on Nearby")
                             };
+                            let stops_nearby_media =
+                                has_active_media(snapshot) && !snapshot.relay_media();
                             if (Action {
                                 label,
                                 size: vec2(148.0, 40.0),
@@ -101,7 +103,11 @@ impl MoqCastApp {
                                         snapshot.runtime.phase(),
                                     ),
                                 tone: if active {
-                                    ActionTone::Neutral
+                                    if stops_nearby_media {
+                                        ActionTone::Danger
+                                    } else {
+                                        ActionTone::Neutral
+                                    }
                                 } else {
                                     ActionTone::Accent
                                 },
@@ -196,6 +202,14 @@ impl MoqCastApp {
             });
         if self.settings_open {
             let response = moqcast_ui::v2::settings_dialog(root.ctx(), |ui| {
+                if self.format.detail_open() {
+                    return self.format.detail(
+                        ui,
+                        self.locale == Locale::Chinese,
+                        self.developer_mode,
+                    );
+                }
+
                 let close = dialog_header(
                     ui,
                     self.text("设置", "Settings"),
@@ -203,11 +217,15 @@ impl MoqCastApp {
                 )
                 .clicked();
                 self.s2_settings(ui);
-                close
+                (close).then_some(moqcast_ui::v2::codecs::CodecAction::CloseDialog)
             });
-            if response.should_close() || response.inner {
-                self.settings_open = false;
-            }
+            moqcast_ui::v2::codecs::apply_modal_navigation(
+                root.ctx(),
+                response.should_close(),
+                response.inner,
+                &mut self.settings_open,
+                &mut self.format.page,
+            );
         }
         if let Some(peer_id) = self.detail_peer.clone() {
             let response = egui::Modal::new(egui::Id::new("v2-device-details"))
@@ -225,9 +243,10 @@ impl MoqCastApp {
                         .max_height((root.ctx().content_rect().height() - 220.0).max(120.0))
                         .show(ui, |ui| {
                             if let Some(peer) = snapshot.peers.get(&peer_id) {
+                                let display_ids = nearby_display_ids(snapshot);
                                 let view = PeerPresentation::from(peer);
                                 ui.label(
-                                    RichText::new(device_name(peer, self.locale))
+                                    RichText::new(device_name(&peer_id, &display_ids, self.locale))
                                         .size(19.0)
                                         .variation(b"wght", 600.0),
                                 );
@@ -272,6 +291,16 @@ impl MoqCastApp {
     pub(super) fn local_share_strip(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
         let p = Palette::for_ui(ui);
         let relay = self.page == Page::Relay;
+        let local_display_id = (!relay)
+            .then(|| {
+                let display_ids = nearby_display_ids(snapshot);
+                snapshot
+                    .local_peer_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| display_ids.code(id))
+            })
+            .flatten();
         let owns =
             snapshot.media_owner == Some(MediaOwner::Share) && snapshot.relay_media() == relay;
         let stopping = snapshot.media.phase() == MediaPhase::Stopping;
@@ -363,18 +392,54 @@ impl MoqCastApp {
                                 let prefix = owns && relay && !self.relay_ui.prefix.is_empty();
                                 let detail = if prefix {
                                     format!("{status} · {}", self.relay_ui.prefix)
+                                } else if let Some(code) = &local_display_id {
+                                    format!("{status} · {code}")
                                 } else {
                                     status.to_owned()
                                 };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&detail)
-                                            .size(12.0)
-                                            .color(media_tone(snapshot.media.phase()).color(p)),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(detail);
+                                let mut job = egui::text::LayoutJob::default();
+                                let font_id = egui::FontId::proportional(12.0);
+                                let status_color = media_tone(snapshot.media.phase()).color(p);
+                                if prefix {
+                                    job.append(
+                                        &detail,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id,
+                                            color: status_color,
+                                            ..Default::default()
+                                        },
+                                    );
+                                } else {
+                                    job.append(
+                                        status,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: font_id.clone(),
+                                            color: status_color,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if let Some(code) = &local_display_id {
+                                        job.append(
+                                            &format!(" · {code}"),
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id,
+                                                color: p.muted,
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                }
+                                ui.add(egui::Label::new(job).truncate()).on_hover_text(
+                                    local_device_description(
+                                        self.locale,
+                                        name,
+                                        status,
+                                        snapshot.local_peer_id.as_deref(),
+                                    ),
+                                );
                             });
                         });
                     });
@@ -502,7 +567,9 @@ impl MoqCastApp {
                                 );
                             });
                         }
+                        let display_ids = nearby_display_ids(snapshot);
                         for (id, peer) in &snapshot.peers {
+                            let _ = peer;
                             let availability = screen_availability(id, &snapshot.remote_screens);
                             let path = crate::contract::screen_path(id);
                             let owned = snapshot.media_owner == Some(MediaOwner::Watch)
@@ -513,11 +580,12 @@ impl MoqCastApp {
                                 owned.then_some(snapshot.media.phase()),
                                 self.locale,
                             );
-                            let name = device_name(peer, self.locale);
+                            let name = device_name(id, &display_ids, self.locale);
+                            let code = display_ids.code(id);
                             let subtitle = if compact {
                                 status.to_owned()
                             } else {
-                                peer_list_subtitle(self.locale, id)
+                                peer_list_subtitle(self.locale, &code)
                             };
                             let response = moqcast_ui::v2::nearby_row(
                                 ui,
@@ -546,6 +614,9 @@ impl MoqCastApp {
                                 self.detail_peer = Some(id.clone());
                             }
                             if response.watch {
+                                if !owned {
+                                    self.format.check.cancel("Starting media session");
+                                }
                                 if owned || self.runtime.watch_screen(id.clone(), path) {
                                     self.page = Page::Watch;
                                 } else {
@@ -610,6 +681,7 @@ impl MoqCastApp {
                             self.diagnostics.hide_window();
                         }
                     }
+                    self.format.settings(ui, self.locale == Locale::Chinese);
                     if self.developer_mode
                         && self.diagnostics.show_developer_settings(ui, self.locale)
                     {
@@ -621,6 +693,9 @@ impl MoqCastApp {
     fn s2_share(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
         let p = Palette::for_ui(ui);
         let relay = self.page == Page::RelayShare;
+        let mut retry = false;
+        let mut can_start = false;
+        let mut relay_disabled_reason: Option<&str> = None;
         let share_owned =
             snapshot.media_owner == Some(MediaOwner::Share) && snapshot.relay_media() == relay;
         let stopping = snapshot.media.phase() == MediaPhase::Stopping;
@@ -771,11 +846,62 @@ impl MoqCastApp {
                             });
                         });
                         ui.separator();
+                        relay_disabled_reason = if !relay {
+                            None
+                        } else if !ready {
+                            Some(
+                                self.text(
+                                    "请先连接 Relay 服务器",
+                                    "Connect to a Relay server first",
+                                ),
+                            )
+                        } else if !idle {
+                            Some(self.text(
+                                "请先停止当前媒体会话",
+                                "Stop the current media session first",
+                            ))
+                        } else if self.relay_ui.publish_pending.is_some() {
+                            Some(self.text("正在开始共享，请稍候", "Starting sharing; please wait"))
+                        } else if self.capture_permission != CapturePermission::Allowed {
+                            Some(self.text(
+                                "请先授予屏幕录制权限",
+                                "Allow screen recording permission first",
+                            ))
+                        } else if crate::relay::PublishPrefix::parse(&self.relay_ui.prefix)
+                            .is_none()
+                        {
+                            Some(self.text(
+                                "请输入有效的发布路径前缀",
+                                "Enter a valid broadcast path prefix",
+                            ))
+                        } else if self.picker_pending
+                            || !snapshot
+                                .share_selection
+                                .as_ref()
+                                .is_some_and(|s| self.picker_kind.matches(s))
+                        {
+                            Some(self.text("请先选择共享来源", "Select a sharing source first"))
+                        } else {
+                            None
+                        };
+                        can_start = if relay {
+                            relay_disabled_reason.is_none()
+                        } else {
+                            !self.picker_pending
+                                && self.nearby_action_pending.is_none()
+                                && snapshot
+                                    .share_selection
+                                    .as_ref()
+                                    .is_some_and(|s| self.picker_kind.matches(s))
+                                && share_action_available(self.capture_permission, snapshot)
+                        };
                         if editable {
-                            super::media_diagnostics::sharing_format(
+                            retry = self.format.sharing(
                                 ui,
                                 self.locale == Locale::Chinese,
-                                &mut self.format,
+                                snapshot.failed_encoder,
+                                true,
+                                can_start,
                             );
                         }
                         let audio_available = editable
@@ -825,6 +951,7 @@ impl MoqCastApp {
                             ui,
                             self.locale == Locale::Chinese,
                             false,
+                            self.developer_mode,
                         );
                     }
                 });
@@ -860,42 +987,39 @@ impl MoqCastApp {
                         self.command_error =
                             !self.runtime.stop_sharing(snapshot.media.generation());
                     }
-                } else if (Action {
-                    label: self.text("开始共享", "Start sharing"),
-                    size: vec2(156.0, 44.0),
-                    enabled: !self.picker_pending
-                        && (relay || self.nearby_action_pending.is_none())
-                        && snapshot
-                            .share_selection
-                            .as_ref()
-                            .is_some_and(|s| self.picker_kind.matches(s))
-                        && if relay {
-                            ready
-                                && idle
-                                && self.capture_permission == CapturePermission::Allowed
-                                && self.relay_ui.publish_pending.is_none()
-                                && crate::relay::PublishPrefix::parse(&self.relay_ui.prefix)
-                                    .is_some()
+                } else {
+                    let mut response = (Action {
+                        label: self.text("开始共享", "Start sharing"),
+                        size: vec2(156.0, 44.0),
+                        enabled: can_start,
+                        tone: ActionTone::Primary,
+                    })
+                    .show(ui);
+                    if let Some(reason) = relay_disabled_reason {
+                        response = response.on_disabled_hover_text(reason);
+                    }
+                    if response.clicked() || (retry && can_start) {
+                        self.format.check.cancel("Starting media session");
+                        if relay {
+                            let gen_id = snapshot.relay.lifecycle.generation();
+                            let prefix = crate::relay::PublishPrefix::parse(&self.relay_ui.prefix)
+                                .expect("enabled action has a valid prefix");
+                            self.command_error = !self.runtime.start_relay_share(
+                                gen_id,
+                                prefix,
+                                self.format.selected(),
+                            );
+                            if !self.command_error {
+                                self.relay_ui.publish_pending =
+                                    Some((gen_id, snapshot.relay.publish_request));
+                            }
                         } else {
-                            share_action_available(self.capture_permission, snapshot)
-                        },
-                    tone: ActionTone::Primary,
-                })
-                .show(ui)
-                .clicked()
-                {
-                    if relay {
-                        let gen_id = snapshot.relay.lifecycle.generation();
-                        let prefix = crate::relay::PublishPrefix::parse(&self.relay_ui.prefix)
-                            .expect("enabled action has a valid prefix");
-                        self.command_error =
-                            !self.runtime.start_relay_share(gen_id, prefix, self.format);
-                        if !self.command_error {
-                            self.relay_ui.publish_pending =
-                                Some((gen_id, snapshot.relay.publish_request));
+                            self.command_error =
+                                !self.runtime.start_sharing(self.format.selected());
                         }
-                    } else {
-                        self.command_error = !self.runtime.start_sharing(self.format);
+                        if !self.command_error {
+                            self.format.submitted(snapshot.failed_encoder);
+                        }
                     }
                 }
                 if !relay
@@ -1022,16 +1146,24 @@ impl MoqCastApp {
         .then_some(snapshot.media_error.as_deref())
         .flatten();
         let failed = owns_watch && snapshot.media.phase() == MediaPhase::Failed;
-        let detail = if self.command_error {
+        let unsupported = crate::app::media_diagnostics::incompatible_watch(
+            snapshot.media_error.as_deref(),
+            self.locale == Locale::Chinese,
+            matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_)),
+        );
+        let detail = if unsupported.is_some() {
+            ""
+        } else if self.command_error {
             self.text(
                 "操作未能发送，请稍后重试。",
                 "The action could not be sent. Try again.",
             )
         } else if failed {
-            snapshot.media_error.as_deref().unwrap_or(self.text(
-                "停止当前观看后，可重新选择共享。",
-                "Stop this playback, then choose another broadcast.",
-            ))
+            crate::app::media_diagnostics::watch_failure_detail(
+                snapshot.media_error.as_deref(),
+                self.locale == Locale::Chinese,
+                self.developer_mode,
+            )
         } else if snapshot.media.phase()
             == MediaPhase::WatchEnded(crate::runtime::WatchEnd::Withdrawn)
         {
@@ -1039,8 +1171,20 @@ impl MoqCastApp {
                 "当前共享已不可用。",
                 "This broadcast is no longer available.",
             )
-        } else if let Some(error) = relay_error {
-            error
+        } else if relay_error.is_some()
+            && !self.developer_mode
+            && snapshot.relay.lifecycle.phase() == crate::relay::Phase::Failed
+        {
+            self.text(
+                "Relay 已断开，请返回后重新连接。",
+                "Relay disconnected. Go back and reconnect.",
+            )
+        } else if relay_error.is_some() {
+            crate::app::media_diagnostics::watch_failure_detail(
+                relay_error,
+                self.locale == Locale::Chinese,
+                self.developer_mode,
+            )
         } else if matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_)) {
             self.text(
                 "返回 Relay 选择共享。",
@@ -1055,14 +1199,17 @@ impl MoqCastApp {
         if moqcast_ui::v2::canvas_message(
             ui,
             moqcast_ui::v2::CanvasMessage {
-                title: if failed || relay_error.is_some() {
+                title: if let Some((ref title, _)) = unsupported {
+                    title
+                } else if failed || relay_error.is_some() {
                     self.text("无法继续播放", "Playback unavailable")
                 } else {
                     self.text("播放已结束", "Playback ended")
                 },
                 detail,
-                action: if owns_watch
-                    && !matches!(snapshot.media.phase(), MediaPhase::WatchEnded(_))
+                action: if let Some((_, action)) = unsupported {
+                    action
+                } else if owns_watch && !matches!(snapshot.media.phase(), MediaPhase::WatchEnded(_))
                 {
                     self.text("停止并返回", "Stop and return")
                 } else if matches!(snapshot.media_source, crate::runtime::MediaSource::Relay(_)) {

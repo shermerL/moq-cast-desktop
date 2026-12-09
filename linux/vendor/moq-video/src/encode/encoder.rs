@@ -276,7 +276,7 @@ impl Config {
 				}
 				.map_err(Error::from)
 			}
-			codec => super::producer::probe_packets(codec, &encoded),
+			codec => super::packet_config(codec, &encoded),
 		};
 		let mut rendition = parsed.map_err(|err| {
 			Error::Codec(anyhow::anyhow!(

@@ -316,15 +316,17 @@ where
         let opened = metadata.target() == "moq_video::encode::producer"
             && fields.field("device").is_some()
             && fields.field("encoder").is_some();
+        let published = metadata.target() == "moq_video::encode::producer"
+            && fields.field("published_codec").is_some();
         let fallback = metadata.target() == "moq_video::decode::backend"
             && fields.field("decoder").is_some()
             && fields.field("refused").is_some();
-        if (opened || fallback)
+        if (opened || published || fallback)
             && let Some(scope) = context.event_scope(event)
             && let Some(id) = scope
                 .filter(|span| {
                     span.name()
-                        == if opened {
+                        == if opened || published {
                             "publication"
                         } else {
                             "decoder_open"
@@ -333,7 +335,11 @@ where
                 .filter_map(|s| s.extensions().get::<media::MediaId>().map(|id| id.0))
                 .next()
         {
-            if opened {
+            if published {
+                let mut output = media::Published::default();
+                event.record(&mut output);
+                output.apply(id);
+            } else if opened {
                 event.record(&mut media::MediaEncoder(id));
             } else {
                 media::decoder_fallback(id);

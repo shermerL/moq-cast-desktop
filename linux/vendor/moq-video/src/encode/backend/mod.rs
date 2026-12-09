@@ -344,6 +344,7 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 	// machine has none, which is the question being asked.
 	let mut tried: Vec<String> = Vec::new();
 	let mut refused = Vec::new();
+	let mut busy = false;
 
 	for attempt in attempts {
 		let name = attempt.candidate.name;
@@ -376,6 +377,7 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 				return Ok(backend);
 			}
 			Err(e) => {
+				busy |= matches!(e, Error::EncoderBusy(_));
 				tracing::debug!(encoder = name, error = %e, "encoder unavailable, trying next");
 				tried.push(format!("{name}: {e}"));
 				if attempt.hardware {
@@ -383,6 +385,10 @@ fn select(attempts: Vec<Attempt>, config: &Config) -> Result<Box<dyn Backend>, E
 				}
 			}
 		}
+	}
+
+	if busy {
+		return Err(Error::EncoderBusy(tried.join(", ")));
 	}
 
 	// Nothing was tried at all, so no candidate matched. For a named request

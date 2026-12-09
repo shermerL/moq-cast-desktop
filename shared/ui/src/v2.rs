@@ -2,10 +2,11 @@
 
 use egui::{Color32, Context, Frame, Margin, Response, RichText, Stroke, Ui, Vec2};
 
+pub mod codecs;
 mod form;
 pub use form::{
     TextField, disclosure, disclosure_with_badge, home_header, search_field, segmented, select,
-    switch, switch_with_label,
+    select_with_width, switch, switch_with_label,
 };
 
 /// Semantic colors for the S2 desktop shell.
@@ -66,14 +67,10 @@ impl Palette {
                 canvas: rgb(0xeff5f8),
                 surface: Color32::WHITE,
                 text: rgb(0x17232d),
-                muted: rgb(0x65757f),
+                muted: rgb(0x52626d),
                 border: rgb(0xdce5e9),
-                accent: rgb(if cfg!(target_os = "macos") {
-                    0x1d7670
-                } else {
-                    0x167c82
-                }),
-                success: rgb(0x40a66d),
+                accent: rgb(0x1d7670),
+                success: rgb(0x1f7a4d),
                 warning: rgb(0x8b5b12),
                 danger: rgb(0xae2b24),
                 danger_soft: rgb(0xfce8e6),
@@ -105,6 +102,25 @@ impl Palette {
             self.accent
         }
     }
+
+    /// Returns the resting outline color for neutral buttons, one step crisper than card borders.
+    pub fn neutral_border(self) -> Color32 {
+        if self.canvas.r() < 128 {
+            Color32::from_rgb(0x4a, 0x54, 0x57)
+        } else {
+            Color32::from_rgb(0xbf, 0xcb, 0xd2)
+        }
+    }
+
+    /// Returns the LIVE status dot and label color matched to this palette's brightness.
+    /// Limited to active LIVE media indicators; danger actions keep [`Self::danger`].
+    pub fn live(self) -> Color32 {
+        if self.canvas.r() < 128 {
+            Color32::from_rgb(0xf2, 0x55, 0x48)
+        } else {
+            Color32::from_rgb(0xd9, 0x2d, 0x20)
+        }
+    }
 }
 
 /// Installs both palettes without changing the user's theme preference.
@@ -131,8 +147,10 @@ pub fn install(context: &Context) {
             style.visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
             style.visuals.widgets.hovered.weak_bg_fill = p.surface.lerp_to_gamma(p.accent, 0.18);
             style.visuals.widgets.hovered.bg_stroke = Stroke::new(1.5, p.accent);
+            style.visuals.widgets.hovered.expansion = 0.0;
             style.visuals.widgets.active.weak_bg_fill = p.surface.lerp_to_gamma(p.accent, 0.28);
             style.visuals.widgets.active.bg_stroke = Stroke::new(2.0, p.accent);
+            style.visuals.widgets.active.expansion = 0.0;
             style
                 .text_styles
                 .insert(egui::TextStyle::Body, egui::FontId::proportional(14.0));
@@ -286,38 +304,84 @@ pub struct Action<'a> {
 impl Action<'_> {
     /// Renders an action using the active S2 theme.
     pub fn show(self, ui: &mut Ui) -> Response {
+        self.paint(ui, None)
+    }
+
+    /// Renders the Relay Connect button with a 36pt outer frame inside a 40pt hit target.
+    pub fn show_relay_connect(self, ui: &mut Ui) -> Response {
+        self.paint(ui, Some(36.0))
+    }
+
+    fn paint(self, ui: &mut Ui, visual_height: Option<f32>) -> Response {
         let p = Palette::for_ui(ui);
-        let (foreground, fill, border) = match self.tone {
-            ActionTone::Accent => (p.accent, p.surface, p.accent),
-            ActionTone::Primary => (p.accent, p.soft, p.accent),
-            ActionTone::Neutral => (p.text, p.hover, p.border),
-            ActionTone::Danger => (p.danger, p.danger_soft, p.danger),
+        let (foreground, fill, border, focus_ring) = match self.tone {
+            ActionTone::Accent => (p.accent, p.surface, p.accent, p.accent),
+            ActionTone::Primary => (p.accent, p.soft, p.accent, p.accent),
+            ActionTone::Neutral => (p.text, p.hover, p.neutral_border(), p.accent),
+            ActionTone::Danger => (p.danger, p.danger_soft, p.danger, p.danger),
         };
-        let size = egui::vec2(
+        let hit_size = egui::vec2(
             action_width(ui, self.label, self.size.x.max(40.0)),
             self.size.y.max(40.0),
         );
-        ui.allocate_ui_with_layout(
-            size,
-            egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-            |ui| {
-                let widgets = &mut ui.style_mut().visuals.widgets;
-                widgets.inactive.weak_bg_fill = fill;
-                widgets.inactive.bg_stroke = Stroke::new(1.0, border);
-                widgets.hovered.weak_bg_fill = fill.lerp_to_gamma(foreground, 0.18);
-                widgets.hovered.bg_stroke = Stroke::new(1.5, foreground);
-                widgets.active.weak_bg_fill = fill.lerp_to_gamma(foreground, 0.28);
-                widgets.active.bg_stroke = Stroke::new(2.0, foreground);
-                ui.add_enabled(
-                    self.enabled,
-                    egui::Button::new(action_text(self.label, foreground))
-                        .min_size(size)
-                        .wrap()
-                        .corner_radius(6),
+        let enabled = self.enabled && ui.is_enabled();
+        ui.add_enabled_ui(self.enabled, |ui| {
+            let sense = if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let (hit_rect, response) = ui.allocate_exact_size(hit_size, sense);
+            let visual_rect = match visual_height {
+                Some(height) if height < hit_rect.height() => {
+                    hit_rect.shrink2(egui::vec2(0.0, (hit_rect.height() - height) * 0.5))
+                }
+                _ => hit_rect,
+            };
+            let hovered = enabled && response.hovered();
+            let pressed = enabled && response.is_pointer_button_down_on();
+            let (bg_fill, stroke) = if pressed {
+                (
+                    fill.lerp_to_gamma(foreground, 0.28),
+                    Stroke::new(1.5, foreground),
                 )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-            },
-        )
+            } else if hovered {
+                (
+                    fill.lerp_to_gamma(foreground, 0.18),
+                    Stroke::new(1.5, foreground),
+                )
+            } else {
+                (fill, Stroke::new(1.0, border))
+            };
+            ui.painter()
+                .rect(visual_rect, 6, bg_fill, stroke, egui::StrokeKind::Inside);
+            if enabled && response.has_focus() {
+                ui.painter().rect_stroke(
+                    visual_rect.expand(2.0),
+                    8,
+                    Stroke::new(2.0, focus_ring),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            let max_text_width =
+                (visual_rect.width() - 2.0 * ui.spacing().button_padding.x).max(1.0);
+            let galley = egui::WidgetText::from(action_text(self.label, foreground)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Wrap),
+                max_text_width,
+                egui::FontSelection::Default,
+            );
+            let text_pos = visual_rect.center() - galley.size() * 0.5;
+            ui.painter().galley(text_pos, galley, foreground);
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, self.label)
+            });
+            if enabled {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                response
+            }
+        })
         .inner
     }
 }
@@ -1003,13 +1067,486 @@ mod tests {
     }
 }
 
+/// Derives the display code for one Nearby instance ID without altering its real peer key.
+/// Standard 16-character hexadecimal IDs use their last 6 characters in uppercase;
+/// non-standard identities are kept verbatim.
+pub fn nearby_short_id(id: &str) -> String {
+    if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        id[10..16].to_ascii_uppercase()
+    } else {
+        id.to_owned()
+    }
+}
+
+/// Resolves on-screen Nearby display codes across the local device and visible peers.
+/// Colliding short codes fall back to their full IDs on the affected entries only.
+pub struct NearbyDisplayIds {
+    collisions: std::collections::HashSet<String>,
+}
+
+impl NearbyDisplayIds {
+    /// Computes short-code collisions across the optional local run ID and visible peer IDs.
+    pub fn resolve<'a>(
+        local_id: Option<&'a str>,
+        peer_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut seen: std::collections::HashMap<String, &'a str> = std::collections::HashMap::new();
+        let mut collisions = std::collections::HashSet::new();
+        for id in local_id
+            .into_iter()
+            .chain(peer_ids)
+            .filter(|id| !id.is_empty())
+        {
+            let key = nearby_short_id(id).to_ascii_uppercase();
+            if let Some(first) = seen.get(&key) {
+                if *first != id {
+                    collisions.insert(key);
+                }
+            } else {
+                seen.insert(key, id);
+            }
+        }
+        Self { collisions }
+    }
+
+    /// Returns the short display code for `id`, or the full `id` when colliding on screen.
+    pub fn code(&self, id: &str) -> String {
+        let short = nearby_short_id(id);
+        if self.collisions.contains(&short.to_ascii_uppercase()) {
+            id.to_owned()
+        } else {
+            short
+        }
+    }
+
+    /// Formats a fallback device title when no remote friendly name is available.
+    pub fn fallback_peer_name(&self, id: &str, chinese: bool) -> String {
+        let code = self.code(id);
+        let base = if chinese {
+            "附近设备"
+        } else {
+            "Nearby device"
+        };
+        if code.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base} · {code}")
+        }
+    }
+}
+
+/// Extracts a safe Relay server summary (`scheme://host[:port]`) without userinfo, path, query,
+/// or fragment so credentials and private scopes never enter the status bar or clipboard.
+pub fn relay_server_summary(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+        format!("{scheme}://{host_port}")
+    } else {
+        let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+        authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, hp)| hp)
+            .to_owned()
+    }
+}
+
+/// Elides the middle of a long Relay server summary to fit `max_width` on a single line,
+/// preserving the scheme/start and the trailing host suffix + `:port`.
+pub fn middle_elide_relay_address(
+    ui: &Ui,
+    summary: &str,
+    font: egui::FontId,
+    max_width: f32,
+) -> String {
+    let measure = |text: &str| {
+        egui::WidgetText::from(RichText::new(text).font(font.clone()))
+            .into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                egui::FontSelection::Default,
+            )
+            .size()
+            .x
+    };
+    if summary.is_empty() || measure(summary) <= max_width {
+        return summary.to_owned();
+    }
+    let chars: Vec<char> = summary.chars().collect();
+    if chars.len() <= 3 {
+        return summary.to_owned();
+    }
+    let scheme_len = summary
+        .find("://")
+        .map_or(0, |byte_pos| summary[..byte_pos].chars().count() + 3);
+    let port_len = {
+        let after_scheme = &chars[scheme_len.min(chars.len())..];
+        let bracket_end = after_scheme
+            .iter()
+            .rposition(|&c| c == ']')
+            .map_or(0, |i| i + 1);
+        after_scheme[bracket_end..]
+            .iter()
+            .rposition(|&c| c == ':')
+            .and_then(|rel_colon| {
+                let digits = &after_scheme[bracket_end + rel_colon + 1..];
+                (!digits.is_empty() && digits.iter().all(|c| c.is_ascii_digit()))
+                    .then_some(digits.len() + 1)
+            })
+            .unwrap_or(0)
+    };
+    let build = |head_len: usize, tail_len: usize| -> String {
+        let mut s = String::with_capacity(head_len + tail_len + 3);
+        for &c in &chars[..head_len] {
+            s.push(c);
+        }
+        s.push('…');
+        for &c in &chars[chars.len() - tail_len..] {
+            s.push(c);
+        }
+        s
+    };
+
+    let min_tail = if port_len > 0 {
+        port_len.min(chars.len().saturating_sub(2))
+    } else {
+        4.min(chars.len() / 3).max(1)
+    };
+    let mut tail_len = min_tail;
+    let mut head_len = scheme_len
+        .max(1)
+        .min(chars.len().saturating_sub(tail_len + 1));
+
+    // If even `scheme…:port` exceeds max_width, shrink head first so `:port` stays visible.
+    while head_len > 1 && measure(&build(head_len, tail_len)) > max_width {
+        head_len -= 1;
+    }
+    while tail_len > 1 && measure(&build(head_len, tail_len)) > max_width {
+        tail_len -= 1;
+    }
+    if measure(&build(head_len, tail_len)) > max_width {
+        return build(head_len, tail_len);
+    }
+
+    // Greedily grow head (~60%) and tail (~40%) while staying within max_width.
+    loop {
+        if head_len + tail_len + 1 >= chars.len() {
+            break;
+        }
+        let head_extra = head_len.saturating_sub(scheme_len);
+        let tail_extra = tail_len.saturating_sub(port_len);
+        let prefer_head = head_extra * 2 <= tail_extra * 3;
+        let (first, second) = if prefer_head {
+            ((head_len + 1, tail_len), (head_len, tail_len + 1))
+        } else {
+            ((head_len, tail_len + 1), (head_len + 1, tail_len))
+        };
+        if measure(&build(first.0, first.1)) <= max_width {
+            (head_len, tail_len) = first;
+        } else if measure(&build(second.0, second.1)) <= max_width {
+            (head_len, tail_len) = second;
+        } else {
+            break;
+        }
+    }
+    build(head_len, tail_len)
+}
+
+/// Content for the connected Relay status bar with middle-elided address and click/keyboard copy.
+pub struct RelayConnectedBar<'a> {
+    /// Stable ID for the unified address + copy-icon focus target and copy-feedback timer.
+    pub id: egui::Id,
+    /// Status text on the top line (e.g. `"已连接"` / `"Connected"` or `"正在断开"`).
+    pub status_label: &'a str,
+    /// Raw or summarized Relay server string; sanitized to `scheme://host[:port]` before display/copy.
+    pub server: &'a str,
+    /// Localized copy-success feedback (e.g. `"✓ 已复制到粘贴板"` / `"✓ Copied to clipboard"`).
+    pub copied_feedback: &'a str,
+    /// Localized hover hint shown under the full server summary.
+    pub copy_hint: &'a str,
+    /// Localized accessible button prefix (e.g. `"复制 Relay 服务器地址"`).
+    pub copy_a11y_label: &'a str,
+}
+
+fn paint_copy_icon(ui: &Ui, rect: egui::Rect, color: Color32) {
+    let stroke = Stroke::new(1.3, color);
+    let front = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 4.5, rect.top() + 4.0),
+        egui::pos2(rect.right() - 1.0, rect.bottom() - 1.0),
+    );
+    ui.painter()
+        .rect_stroke(front, 2.0, stroke, egui::StrokeKind::Inside);
+    // Back sheet outline (top and left edges peeking behind `front`).
+    let back_left = rect.left() + 1.0;
+    let back_top = rect.top() + 1.0;
+    let back_right = front.right() - 3.5;
+    let back_bottom = front.bottom() - 3.5;
+    ui.painter().line_segment(
+        [
+            egui::pos2(back_left, back_top),
+            egui::pos2(back_right, back_top),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(back_left, back_top),
+            egui::pos2(back_left, back_bottom),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(back_right, back_top),
+            egui::pos2(back_right, front.top()),
+        ],
+        stroke,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(back_left, back_bottom),
+            egui::pos2(front.left(), back_bottom),
+        ],
+        stroke,
+    );
+}
+
+/// Renders the connected Relay status bar (Items 16, 24, 27, 28):
+/// soft cyan bar, top row with status dot + label + 2s copy feedback, bottom row with a single
+/// focusable middle-elided address + copy icon target, and a stable right-aligned disconnect slot.
+pub fn relay_connected_bar(
+    ui: &mut Ui,
+    bar: RelayConnectedBar<'_>,
+    disconnect_action: impl FnOnce(&mut Ui),
+) {
+    const COPY_FEEDBACK_SECS: f64 = 2.0;
+    let p = Palette::for_ui(ui);
+    let clean_summary = relay_server_summary(bar.server);
+    let state_id = bar.id.with("copied-at");
+    let now = ui.ctx().input(|i| i.time);
+    let mut copied_state = ui
+        .ctx()
+        .data(|data| data.get_temp::<(String, f64)>(state_id));
+    if copied_state
+        .as_ref()
+        .is_some_and(|(saved, _)| saved != &clean_summary)
+    {
+        copied_state = None;
+    }
+
+    Frame::new()
+        .fill(p.soft)
+        .stroke(Stroke::new(1.0, p.border))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    disconnect_action(ui);
+                    ui.add_space(12.0);
+                    let left_w = ui.available_width().max(80.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 50.0),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            // Row 1: status dot + status label + reserved right space for 2s feedback
+                            let (status_row, _) = ui.allocate_exact_size(
+                                egui::vec2(left_w, 22.0),
+                                egui::Sense::hover(),
+                            );
+                            let dot_center =
+                                egui::pos2(status_row.left() + 4.0, status_row.center().y);
+                            ui.painter().circle_filled(dot_center, 4.0, p.success);
+                            let status_galley = egui::WidgetText::from(
+                                RichText::new(bar.status_label)
+                                    .size(14.5)
+                                    .variation(b"wght", 600.0)
+                                    .color(p.text),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::FontSelection::Default,
+                            );
+                            let status_x = status_row.left() + 15.0;
+                            let feedback_left_x = status_x + status_galley.size().x + 10.0;
+                            ui.painter().galley(
+                                egui::pos2(
+                                    status_x,
+                                    status_row.center().y - status_galley.size().y * 0.5,
+                                ),
+                                status_galley,
+                                p.text,
+                            );
+
+                            // Row 2: single focusable clickable target containing middle-elided address + copy icon
+                            let pad_x = 4.0;
+                            let icon_size = 14.0;
+                            let icon_gap = 7.0;
+                            let max_text_w =
+                                (left_w - pad_x * 2.0 - icon_gap - icon_size).max(40.0);
+                            let font = egui::FontId::monospace(13.5);
+                            let display = middle_elide_relay_address(
+                                ui,
+                                &clean_summary,
+                                font.clone(),
+                                max_text_w,
+                            );
+                            let text_color = p.muted;
+                            let addr_galley = egui::WidgetText::from(
+                                RichText::new(&display).font(font).color(text_color),
+                            )
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Extend),
+                                f32::INFINITY,
+                                egui::FontSelection::Default,
+                            );
+                            let btn_w = (addr_galley.size().x + pad_x * 2.0 + icon_gap + icon_size)
+                                .min(left_w)
+                                .max(40.0);
+                            let (btn_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(btn_w, 26.0), egui::Sense::hover());
+                            let mut resp = ui.interact(btn_rect, bar.id, egui::Sense::click());
+                            let hovered = resp.hovered();
+                            let pressed = resp.is_pointer_button_down_on();
+                            if pressed {
+                                ui.painter().rect_filled(
+                                    btn_rect,
+                                    4,
+                                    p.soft.lerp_to_gamma(p.accent, 0.22),
+                                );
+                            } else if hovered {
+                                ui.painter().rect_filled(
+                                    btn_rect,
+                                    4,
+                                    p.soft.lerp_to_gamma(p.accent, 0.14),
+                                );
+                            }
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    btn_rect.expand(1.0),
+                                    5,
+                                    Stroke::new(2.0, p.accent),
+                                    egui::StrokeKind::Outside,
+                                );
+                            }
+                            let fg = if hovered || pressed {
+                                p.text
+                            } else {
+                                text_color
+                            };
+                            ui.painter().galley(
+                                egui::pos2(
+                                    btn_rect.left() + pad_x,
+                                    btn_rect.center().y - addr_galley.size().y * 0.5,
+                                ),
+                                addr_galley,
+                                fg,
+                            );
+                            let icon_rect = egui::Rect::from_min_size(
+                                egui::pos2(
+                                    btn_rect.right() - pad_x - icon_size,
+                                    btn_rect.center().y - icon_size * 0.5,
+                                ),
+                                egui::vec2(icon_size, icon_size),
+                            );
+                            paint_copy_icon(ui, icon_rect, fg);
+
+                            let a11y = format!("{} · {}", bar.copy_a11y_label, clean_summary);
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &a11y)
+                            });
+                            let tooltip = if bar.copy_hint.is_empty() {
+                                clean_summary.clone()
+                            } else {
+                                format!("{clean_summary}\n{}", bar.copy_hint)
+                            };
+                            resp = resp
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(tooltip);
+
+                            let activated = resp.clicked()
+                                || (resp.has_focus()
+                                    && ui.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                            || i.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::Space,
+                                            )
+                                    }));
+                            if activated && !clean_summary.is_empty() {
+                                ui.ctx().copy_text(clean_summary.clone());
+                                copied_state = Some((clean_summary.clone(), now));
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_secs(2));
+                            }
+
+                            // Paint 2s copy feedback in Row 1 (0-frame lag, zero layout shift)
+                            if let Some((_, ts)) = &copied_state {
+                                let elapsed = now - *ts;
+                                if (0.0..COPY_FEEDBACK_SECS).contains(&elapsed) {
+                                    let max_fb_w = (status_row.right() - feedback_left_x).max(0.0);
+                                    if max_fb_w > 16.0 {
+                                        let fb_galley = egui::WidgetText::from(
+                                            RichText::new(bar.copied_feedback)
+                                                .size(13.0)
+                                                .color(p.success),
+                                        )
+                                        .into_galley(
+                                            ui,
+                                            Some(egui::TextWrapMode::Truncate),
+                                            max_fb_w,
+                                            egui::FontSelection::Default,
+                                        );
+                                        ui.painter().galley(
+                                            egui::pos2(
+                                                feedback_left_x,
+                                                status_row.center().y - fb_galley.size().y * 0.5,
+                                            ),
+                                            fb_galley,
+                                            p.success,
+                                        );
+                                    }
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_secs_f64(
+                                            (COPY_FEEDBACK_SECS - elapsed).max(0.01),
+                                        ),
+                                    );
+                                } else if elapsed >= COPY_FEEDBACK_SECS {
+                                    copied_state = None;
+                                }
+                            }
+                        },
+                    );
+                });
+            });
+        });
+
+    ui.ctx().data_mut(|data| {
+        if let Some(state) = copied_state {
+            data.insert_temp(state_id, state);
+        } else {
+            data.remove_temp::<(String, f64)>(state_id);
+        }
+    });
+}
+
 /// Local-device content projected by a platform without media ownership in the UI library.
 pub struct ContextCard<'a> {
-    /// Local-device section label.
+    /// Local-device section label; empty omits the separate heading row.
     pub heading: &'a str,
     /// Local device name.
     pub name: &'a str,
-    /// Current-run identifier text.
+    /// Current-run identifier text displayed beside status when non-empty.
     pub identity: &'a str,
     /// Actual media task state.
     pub status: &'a str,
@@ -1031,19 +1568,45 @@ pub fn context_card_with_action(
     metrics: Metrics,
     enabled: bool,
 ) -> Response {
+    let hover_identity = content.identity;
+    context_card_with_hover(ui, content, hover_identity, metrics, enabled)
+}
+
+/// Renders the local device with a visible display identity and an explicit full-ID tooltip.
+pub fn context_card_with_hover(
+    ui: &mut Ui,
+    content: ContextCard<'_>,
+    hover_identity: &str,
+    metrics: Metrics,
+    enabled: bool,
+) -> Response {
     let p = Palette::for_ui(ui);
     let mut response = None;
+    let has_heading = !content.heading.is_empty();
     p.card()
-        .inner_margin(Margin::symmetric(if metrics.compact { 18 } else { 24 }, 12))
+        .inner_margin(Margin::symmetric(
+            if metrics.compact { 18 } else { 24 },
+            if has_heading { 12 } else { 10 },
+        ))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.set_min_height(metrics.local_card - if metrics.compact { 32.0 } else { 38.0 });
+            if has_heading {
+                ui.set_min_height(metrics.local_card - if metrics.compact { 32.0 } else { 38.0 });
+            }
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.label(RichText::new(content.heading).size(14.0).color(p.muted));
-            ui.add_space(6.0);
-            let (row, _) = ui
-                .allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
-            let badge = egui::Rect::from_min_size(row.min, egui::vec2(40.0, 56.0));
+            if has_heading {
+                ui.label(RichText::new(content.heading).size(14.0).color(p.muted));
+                ui.add_space(6.0);
+            }
+            let row_height = if has_heading { 64.0 } else { 52.0 };
+            let (row, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_height),
+                egui::Sense::hover(),
+            );
+            let badge = egui::Rect::from_center_size(
+                egui::pos2(row.left() + 20.0, row.center().y),
+                egui::vec2(36.0, 44.0),
+            );
 
             monitor(ui, badge, p.accent);
             let action_width = action_width(
@@ -1053,15 +1616,15 @@ pub fn context_card_with_action(
             );
             let action_rect = egui::Rect::from_center_size(
                 egui::pos2(row.right() - action_width / 2.0, row.center().y),
-                egui::vec2(action_width, 46.0),
+                egui::vec2(action_width, 40.0),
             );
-            let name_left = badge.right() + if metrics.compact { 16.0 } else { 22.0 };
+            let name_left = badge.right() + if metrics.compact { 14.0 } else { 20.0 };
             let name_right = action_rect.left() - 16.0;
             let name = egui::Rect::from_min_max(
-                egui::pos2(name_left, row.center().y - 28.0),
-                egui::pos2(name_right, row.center().y + 3.0),
+                egui::pos2(name_left, row.center().y - 24.0),
+                egui::pos2(name_right, row.center().y + 2.0),
             );
-            label_at(
+            let name_response = label_at(
                 ui,
                 name,
                 egui::Label::new(
@@ -1071,24 +1634,51 @@ pub fn context_card_with_action(
                 )
                 .truncate()
                 .halign(egui::Align::Min),
-            )
-            .on_hover_text(content.name);
-            let meta = egui::Rect::from_min_max(
-                egui::pos2(name_left, row.center().y + 8.0),
-                egui::pos2(name_right, row.center().y + 28.0),
             );
-            label_at(
-                ui,
-                meta,
-                egui::Label::new(
-                    RichText::new(content.status)
-                        .size(13.0)
-                        .color(content.tone.color(p)),
+            if hover_identity.is_empty() {
+                name_response.on_hover_text(content.name);
+            } else {
+                name_response.on_hover_text(format!("{} · {}", content.name, hover_identity));
+            }
+            let meta = egui::Rect::from_min_max(
+                egui::pos2(name_left, row.center().y + 4.0),
+                egui::pos2(name_right, row.center().y + 24.0),
+            );
+            let meta_response = ui
+                .scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(meta)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let mut job = egui::text::LayoutJob::default();
+                        job.append(
+                            content.status,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(13.0),
+                                color: content.tone.color(p),
+                                ..Default::default()
+                            },
+                        );
+                        if !content.identity.is_empty() {
+                            job.append(
+                                &format!(" · {}", content.identity),
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: egui::FontId::proportional(13.0),
+                                    color: p.muted,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        ui.add(egui::Label::new(job).truncate().halign(egui::Align::Min))
+                    },
                 )
-                .truncate()
-                .halign(egui::Align::Min),
-            )
-            .on_hover_text(content.identity);
+                .inner;
+            if !hover_identity.is_empty() {
+                meta_response.on_hover_text(hover_identity);
+            }
             ui.scope_builder(egui::UiBuilder::new().max_rect(action_rect), |ui| {
                 response = Some(action(ui, content.action, action_rect.size(), enabled));
             });
@@ -1287,18 +1877,43 @@ pub fn toolbar_icon_button(
 
 /// Renders a line icon with a forty-point target and a descriptive accessibility label.
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
-    let response = ui.add(
-        egui::Button::new("")
-            .min_size(egui::vec2(40.0, 40.0))
-            .corner_radius(6),
-    );
     let p = Palette::for_ui(ui);
-    let center = response.rect.center();
-    let interacting = response.enabled()
-        && (response.hovered() || response.is_pointer_button_down_on() || response.has_focus());
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    let (bg_fill, stroke) = if pressed {
+        (
+            p.surface.lerp_to_gamma(p.accent, 0.28),
+            Stroke::new(1.5, p.accent),
+        )
+    } else if hovered {
+        (
+            p.surface.lerp_to_gamma(p.accent, 0.18),
+            Stroke::new(1.5, p.accent),
+        )
+    } else {
+        (p.surface, Stroke::new(1.0, p.neutral_border()))
+    };
+    ui.painter()
+        .rect(rect, 6, bg_fill, stroke, egui::StrokeKind::Inside);
+    if enabled && response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.expand(2.0),
+            8,
+            Stroke::new(2.0, p.accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+    let pointer_active = hovered || pressed;
     let ink = if matches!(icon, Icon::Close) {
-        if interacting { p.accent } else { p.text }
-    } else if interacting {
+        if pointer_active { p.accent } else { p.text }
+    } else if pointer_active {
         p.accent
     } else {
         p.muted
@@ -1310,13 +1925,17 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str) -> Response {
     };
     icon.paint(
         ui,
-        egui::Rect::from_center_size(center, egui::vec2(glyph, glyph)),
+        egui::Rect::from_center_size(rect.center(), egui::vec2(glyph, glyph)),
         ink,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(label)
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+    } else {
+        response.on_disabled_hover_text(label)
+    }
 }
 
 /// Height of the attached windowed player controls.

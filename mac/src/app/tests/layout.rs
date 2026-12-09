@@ -117,6 +117,9 @@ fn relay_closed_after_media_cleanup_keeps_error_and_return_action_visible() {
         render(&ctx, &mut app, &s, size, vec![]);
     }
     let output = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(painted(&output, "Relay disconnected. Go back and reconnect.").is_positive());
+    app.developer_mode = true;
+    let output = render(&ctx, &mut app, &s, size, vec![]);
     assert!(painted(&output, "Relay disconnected").is_positive());
     assert!(painted(&output, "Return to Relay").is_positive());
     assert_eq!(app.watch_return_page(&s), Page::Relay);
@@ -270,7 +273,7 @@ fn overflow_list_reaches_last_device_and_settings_keep_close_visible() {
         output.textures_delta.clear();
         output = render(&ctx, &mut app, &s, size, vec![]);
     }
-    assert!(painted(&output, "Nearby device 40").is_positive());
+    assert!(painted(&output, "Nearby device · peer-39").is_positive());
     output.textures_delta.clear();
     app.settings_open = true;
     for _ in 0..3 {
@@ -530,7 +533,7 @@ fn scanning_uses_success_indicator_and_listener_failure_is_not_healthy() {
     }
     let output = render(&ctx, &mut app, &s, size, vec![]);
     assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
-        egui::epaint::Shape::Circle(circle) if circle.fill == egui::Color32::from_rgb(0x40,0xa6,0x6d))),
+        egui::epaint::Shape::Circle(circle) if circle.fill == moqcast_ui::v2::Palette::new(false).success)),
         "healthy discovery needs the S2 green indicator");
     s.session.begin(SessionPhase::Failed);
     let output = render(&ctx, &mut app, &s, size, vec![]);
@@ -1310,5 +1313,621 @@ fn relay_watch_return_follows_the_exact_directory_selection() {
         click(&mut app, painted(&out, "Stop").center());
         assert!(commands());
         assert!(!commands());
+    }
+}
+
+#[test]
+fn mac_relay_saved_tab_skip_and_right_aligned_36pt_connect_button() {
+    #[derive(Default)]
+    struct MemStorage(std::collections::HashMap<String, String>);
+    impl eframe::Storage for MemStorage {
+        fn get_string(&self, k: &str) -> Option<String> {
+            self.0.get(k).cloned()
+        }
+        fn set_string(&mut self, k: &str, v: String) {
+            self.0.insert(k.into(), v);
+        }
+        fn remove_string(&mut self, k: &str) {
+            self.0.remove(k);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let (mut app, _commands) = app();
+    app.locale = Locale::Chinese;
+    app.page = Page::Relay;
+    let mut storage = MemStorage::default();
+    app.relay_ui = relay::Ui::from_storage(Some(&storage));
+    let s = snapshot(0);
+    let ctx = egui::Context::default();
+    install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+    moqcast_ui::v2::install(&ctx);
+    let size = egui::vec2(1040.0, 700.0);
+
+    for _ in 0..2 {
+        render(&ctx, &mut app, &s, size, vec![]);
+    }
+    // Type a valid Relay URL via real keyboard input into the address field
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("relay-address")));
+    render(
+        &ctx,
+        &mut app,
+        &s,
+        size,
+        vec![egui::Event::Text("https://relay.example".into())],
+    );
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    let save_pos = painted(&out, "保存").center();
+    for pressed in [true, false] {
+        render(
+            &ctx,
+            &mut app,
+            &s,
+            size,
+            vec![
+                egui::Event::PointerMoved(save_pos),
+                egui::Event::PointerButton {
+                    pos: save_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    app.relay_ui.memory.flush(Some(&mut storage));
+    let saved_out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(painted(&saved_out, "✓ 已保存").is_positive());
+
+    // Tab from address field skips the static saved label
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("relay-address")));
+    render(&ctx, &mut app, &s, size, vec![]);
+    render(
+        &ctx,
+        &mut app,
+        &s,
+        size,
+        vec![egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    render(&ctx, &mut app, &s, size, vec![]);
+    assert_ne!(
+        ctx.memory(|m| m.focused()),
+        Some(egui::Id::new("relay-address"))
+    );
+
+    // Connect button is right-aligned with 36pt outer frame and 40pt hit target
+    let connect_text = painted(&saved_out, "连接");
+    let card = saved_out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r) if r.rect.width() > 500.0 && r.rect.height() > 150.0 => {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Relay card");
+    assert!(connect_text.center().x > card.center().x);
+    let connect_frame = saved_out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.fill != egui::Color32::TRANSPARENT
+                    && r.rect.contains(connect_text.center())
+                    && r.rect.width() < 240.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Connect button rect");
+    assert!((connect_frame.height() - 36.0).abs() < 0.2);
+
+    // Editing to a new valid URL via keyboard restores Save without changing persisted record
+    ctx.memory_mut(|m| m.request_focus(egui::Id::new("relay-address")));
+    render(
+        &ctx,
+        &mut app,
+        &s,
+        size,
+        vec![egui::Event::Text(".org".into())],
+    );
+    let edited_out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(painted(&edited_out, "保存").is_positive());
+    app.relay_ui.memory.flush(Some(&mut storage));
+    assert_eq!(
+        storage.0.get("moqcast.relay.server.v1").map(String::as_str),
+        Some("https://relay.example")
+    );
+}
+
+#[test]
+fn mac_nearby_idle_neutral_turn_off_and_short_ids_with_collision_and_narrow_viewport() {
+    let (mut app, _commands) = app();
+    app.locale = Locale::Chinese;
+    let ctx = egui::Context::default();
+    install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+    moqcast_ui::v2::install(&ctx);
+    ctx.set_theme(egui::Theme::Light);
+
+    let mut s = snapshot(0);
+    s.local_device_name = Some("这台设备".into());
+    s.local_peer_id = Some("00112233447c2a91".into());
+    s.peers.insert(
+        "aaaa00000012ab34".into(),
+        PeerSnapshot {
+            bandwidth: Default::default(),
+            ordinal: 1,
+            discovered: true,
+            session: PeerSession::Connected,
+        },
+    );
+
+    let p = moqcast_ui::v2::Palette::new(false);
+    for size in [egui::vec2(1040.0, 700.0), egui::vec2(680.0, 520.0)] {
+        for _ in 0..2 {
+            render(&ctx, &mut app, &s, size, vec![]);
+        }
+        let out = render(&ctx, &mut app, &s, size, vec![]);
+        // Item 12: no separate "本机" heading row
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text == "本机")));
+        // Item 13: local card & remote list both show uppercase last-6 short IDs in wide and narrow
+        assert!(painted(&out, "空闲 · 7C2A91").is_positive());
+        assert!(painted(&out, "附近设备 · 12AB34").is_positive());
+
+        // Item 11: list heading is above the device list card
+        let heading = painted(&out, "附近设备");
+        let first_peer = painted(&out, "附近设备 · 12AB34");
+        assert!(heading.bottom() < first_peer.top());
+
+        // Item 3 + Item 8: idle "关闭附近设备" uses Neutral border (#BFCBD2), not Danger
+        let off_text = painted(&out, "关闭附近设备");
+        let off_rect = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && r.rect.contains(off_text.center())
+                        && r.rect.width() < 260.0 =>
+                {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .expect("Turn off Nearby button rect");
+        assert_eq!(off_rect.stroke.color, p.neutral_border());
+        assert_eq!(off_rect.fill, p.hover);
+    }
+
+    // Item 3: when actively sharing on Nearby, "关闭附近设备" switches to Danger
+    s.media_owner = Some(MediaOwner::Share);
+    s.media.begin(MediaPhase::Sharing);
+    let active_out = render(&ctx, &mut app, &s, egui::vec2(1040.0, 700.0), vec![]);
+    let off_text = painted(&active_out, "关闭附近设备");
+    let active_rect = active_out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.fill != egui::Color32::TRANSPARENT
+                    && r.rect.contains(off_text.center())
+                    && r.rect.width() < 260.0 =>
+            {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("active Turn off Nearby button rect");
+    assert_eq!(active_rect.stroke.color, p.danger);
+
+    // Item 13: collision expands colliding rows to full ID while non-colliding peer stays short
+    s.media_owner = None;
+    s.media.begin(MediaPhase::Idle);
+    s.peers.insert(
+        "bbbb0000007c2a91".into(),
+        PeerSnapshot {
+            bandwidth: Default::default(),
+            ordinal: 2,
+            discovered: true,
+            session: PeerSession::Connected,
+        },
+    );
+    let col_out = render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    assert!(painted(&col_out, "空闲 · 00112233447c2a91").is_positive());
+    assert!(painted(&col_out, "附近设备 · bbbb0000007c2a91").is_positive());
+    assert!(painted(&col_out, "附近设备 · 12AB34").is_positive());
+
+    // Details dialog still shows full unmodified peer ID
+    app.detail_peer = Some("aaaa00000012ab34".into());
+    for _ in 0..2 {
+        render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    }
+    let detail_out = render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    assert!(painted(&detail_out, "aaaa00000012ab34").is_positive());
+
+    // Restarting Nearby updates the local card short ID cleanly
+    app.detail_peer = None;
+    s.local_peer_id = None;
+    let off_id_out = render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    assert!(painted(&off_id_out, "空闲").is_positive());
+    s.local_peer_id = Some("ffff00000099aa88".into());
+    let restarted_out = render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    assert!(painted(&restarted_out, "空闲 · 99AA88").is_positive());
+    assert!(painted(&restarted_out, "附近设备 · 7C2A91").is_positive());
+}
+
+#[test]
+fn mac_relay_connected_status_bar_uses_soft_tint_in_light_and_dark() {
+    for (dark, expected_fill) in [
+        (false, egui::Color32::from_rgb(0xe8, 0xf7, 0xf7)),
+        (true, egui::Color32::from_rgb(0x29, 0x3e, 0x3a)),
+    ] {
+        let (mut app, _commands) = app();
+        app.locale = Locale::Chinese;
+        app.page = Page::Relay;
+        let mut s = snapshot(0);
+        s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+        s.relay.server = "moqt://relay.example:4443".into();
+        let ctx = egui::Context::default();
+        install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+        moqcast_ui::v2::install(&ctx);
+        ctx.set_theme(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        let size = egui::vec2(1040.0, 700.0);
+        for _ in 0..2 {
+            render(&ctx, &mut app, &s, size, vec![]);
+        }
+        let out = render(&ctx, &mut app, &s, size, vec![]);
+        let p = moqcast_ui::v2::Palette::new(dark);
+        let status_pos = painted(&out, "已连接").center();
+        assert!(painted(&out, "moqt://relay.example:4443").is_positive());
+        let disconnect_rect = painted(&out, "断开");
+        assert!(disconnect_rect.is_positive());
+        assert!(
+            out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r) if r.fill == expected_fill && r.rect.contains(status_pos))),
+            "macOS connected status bar must fill {expected_fill:?} (dark={dark})"
+        );
+        // Item 24 B: idle connected Relay Disconnect uses red text + red border (Danger tone)
+        let disconnect_text_color = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "断开" => {
+                    Some(t.galley.job.sections[0].format.color)
+                }
+                _ => None,
+            })
+            .expect("Disconnect text color");
+        assert_eq!(disconnect_text_color, p.danger);
+        assert!(
+            out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r)
+                    if r.fill == p.danger_soft
+                        && r.stroke.color == p.danger
+                        && r.rect.contains(disconnect_rect.center()))),
+            "macOS idle Relay Disconnect must use danger fill and border (dark={dark})"
+        );
+    }
+
+    // Item 24 B: idle click disconnects directly without confirmation
+    let (mut app_idle, mut commands) = self::app();
+    app_idle.locale = Locale::Chinese;
+    app_idle.page = Page::Relay;
+    let mut s = snapshot(0);
+    s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    s.relay.server = "moqt://relay.example:4443".into();
+    let ctx = egui::Context::default();
+    install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+    moqcast_ui::v2::install(&ctx);
+    let size = egui::vec2(1040.0, 700.0);
+    let out = render(&ctx, &mut app_idle, &s, size, vec![]);
+    let pos = painted(&out, "断开").center();
+    for pressed in [true, false] {
+        render(
+            &ctx,
+            &mut app_idle,
+            &s,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert!(commands(), "idle Relay Disconnect must disconnect directly");
+    let after_idle = render(&ctx, &mut app_idle, &s, size, vec![]);
+    assert!(
+        !after_idle.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("停止并断开"))),
+        "idle Relay Disconnect must not open confirmation modal"
+    );
+
+    // Item 25 A: active Relay watch Disconnect confirmation uses "停止并断开" / "Stop and disconnect"
+    for (locale, expected_confirm, expected_body_part) in [
+        (Locale::Chinese, "停止并断开", "这会停止当前 Relay 观看"),
+        (
+            Locale::English,
+            "Stop and disconnect",
+            "This stops Relay playback",
+        ),
+    ] {
+        let (mut app_watch, mut commands) = self::app();
+        app_watch.locale = locale;
+        app_watch.page = Page::Relay;
+        let mut s = snapshot(0);
+        let gen_id = s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+        s.relay.server = "moqt://relay.example:4443".into();
+        s.media_source = crate::runtime::MediaSource::Relay(crate::relay::Selection {
+            generation: gen_id,
+            path: "test/screen".into(),
+            revision: 1,
+        });
+        s.media_owner = Some(MediaOwner::Watch);
+        s.media.begin(MediaPhase::Watching);
+        let ctx = egui::Context::default();
+        install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+        moqcast_ui::v2::install(&ctx);
+        let out = render(&ctx, &mut app_watch, &s, size, vec![]);
+        let disc_label = if locale == Locale::Chinese {
+            "断开"
+        } else {
+            "Disconnect"
+        };
+        let pos = painted(&out, disc_label).center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut app_watch,
+                &s,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(
+            !commands(),
+            "active watch Disconnect must open confirmation first"
+        );
+        for _ in 0..2 {
+            render(&ctx, &mut app_watch, &s, size, vec![]);
+        }
+        let modal = render(&ctx, &mut app_watch, &s, size, vec![]);
+        assert!(
+            painted(&modal, expected_confirm).is_positive(),
+            "watch disconnect modal must show {expected_confirm}"
+        );
+        assert!(
+            modal.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text.contains(expected_body_part))),
+            "watch disconnect modal must keep contextual watch explanation"
+        );
+    }
+}
+
+#[test]
+fn mac_relay_draft_uses_single_form_card_and_right_aligned_audio_switch() {
+    let (mut app, mut commands) = app();
+    app.locale = Locale::Chinese;
+    app.page = Page::RelayShare;
+    app.capture_permission = CapturePermission::Allowed;
+    app.relay_ui.prefix = "screen".into();
+    let mut s = snapshot(0);
+    s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    install_ui_font(&ctx, std::borrow::Cow::Borrowed(moqcast_ui::NOTO_SANS_SC));
+    moqcast_ui::v2::install(&ctx);
+    ctx.set_theme(egui::Theme::Light);
+    let p = moqcast_ui::v2::Palette::new(false);
+    let size = egui::vec2(1040.0, 760.0);
+    for _ in 0..2 {
+        render(&ctx, &mut app, &s, size, vec![]);
+    }
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    let prefix = painted(&out, "发布路径前缀");
+    let source = painted(&out, "共享来源");
+    let audio_label = painted(&out, "共享系统声音");
+    let form_card = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.fill == p.surface
+                    && r.rect.contains(prefix.center())
+                    && r.rect.contains(source.center())
+                    && r.rect.contains(audio_label.center()) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("macOS Relay draft must place prefix, source, and encoding/audio in one card");
+    assert!(prefix.bottom() < source.top() && source.bottom() < audio_label.top());
+    // Item 29 B: Relay prefix TextField right edge aligns flush with the separator right edge below it
+    let prefix_val = painted(&out, "screen");
+    let prefix_field_rect = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(prefix_val.center())
+                    && r.rect.height() >= 36.0
+                    && r.rect.height() <= 52.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("macOS Relay prefix TextField rect");
+    let expected_inner_right = form_card.right() - 16.0;
+    assert!(
+        (prefix_field_rect.right() - expected_inner_right).abs() <= 2.0,
+        "prefix input right ({}) must align with form card inner right / separator ({expected_inner_right})",
+        prefix_field_rect.right()
+    );
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    let sw = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.role() == egui::accesskit::Role::CheckBox && node.label() == Some("共享系统声音")
+        })
+        .and_then(|node| node.bounds())
+        .expect("macOS Relay system audio switch bounds");
+    assert!((sw.x0 as f32) > audio_label.right());
+    assert!((sw.x1 as f32) > form_card.center().x);
+
+    // Item 21 B: Start sharing is right-aligned to the form right edge
+    let start_label = painted(&out, "开始共享");
+    let start_btn = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(start_label.center()) && r.rect.width() < 260.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Start sharing button rect");
+    assert!((start_btn.right() - form_card.right()).abs() <= 2.0);
+
+    // Item 23 A: disabled Start sharing shows next step ONLY on hover, hides on leave, never starts on click
+    assert!(
+        !out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("请先选择共享来源"))),
+        "disabled hint must not be persistently shown before hover"
+    );
+    let hover_run =
+        |app: &mut MoqCastApp, snap: &AppSnapshot, time: f64, events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| {
+                    app.desktop_shell(root, snap);
+                },
+            );
+            out.textures_delta.clear();
+            out
+        };
+    let pos = start_btn.center();
+    hover_run(&mut app, &s, 1.0, vec![egui::Event::PointerMoved(pos)]);
+    hover_run(&mut app, &s, 2.0, vec![]);
+    let hovered = hover_run(&mut app, &s, 2.05, vec![]);
+    assert!(
+        hovered.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("请先选择共享来源"))),
+        "hovering disabled Start sharing must show missing-source hint"
+    );
+    for pressed in [true, false] {
+        hover_run(
+            &mut app,
+            &s,
+            2.1,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert!(
+        !commands(),
+        "clicking disabled Start sharing must not start"
+    );
+    let left = hover_run(
+        &mut app,
+        &s,
+        2.5,
+        vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+    );
+    assert!(
+        !left.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("请先选择共享来源"))),
+        "leaving disabled Start sharing must dismiss tooltip"
+    );
+
+    // Item 22 B: enabled rest state uses soft cyan fill + accent text/border in light and dark themes
+    app.picker_kind = capture_picker::Kind::Display;
+    s.share_selection = Some(crate::publication::Selection::Display {
+        display_id: 1,
+        primary: true,
+        label: "Display".into(),
+    });
+    for dark in [false, true] {
+        ctx.set_theme(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        let p = moqcast_ui::v2::Palette::new(dark);
+        let base = if dark { 4.0 } else { 3.0 };
+        hover_run(
+            &mut app,
+            &s,
+            base,
+            vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+        );
+        let enabled_out = hover_run(
+            &mut app,
+            &s,
+            base + 0.2,
+            vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+        );
+        let (btn_pos, btn_text_color) = enabled_out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "开始共享" => Some((
+                    t.galley.rect.translate(t.pos.to_vec2()).center(),
+                    t.galley.job.sections[0].format.color,
+                )),
+                _ => None,
+            })
+            .expect("enabled Start sharing label");
+        assert_eq!(btn_text_color, p.accent);
+        assert!(
+            enabled_out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r)
+                    if r.fill == p.soft
+                        && r.stroke.color == p.accent
+                        && r.rect.contains(btn_pos))),
+            "enabled Start sharing must use Primary soft fill and accent border (dark={dark})"
+        );
     }
 }

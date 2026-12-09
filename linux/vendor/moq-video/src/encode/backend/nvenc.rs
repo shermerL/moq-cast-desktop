@@ -87,6 +87,13 @@ pub(crate) struct Nvenc {
 	converter: Option<cuda::Converter>,
 }
 
+fn busy(e: &moq_nvenc::EncodeError) -> bool {
+	matches!(
+		e.kind(),
+		moq_nvenc::ErrorKind::EncoderBusy | moq_nvenc::ErrorKind::LockBusy
+	)
+}
+
 impl Nvenc {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		Encoder::load().map_err(|error| Error::Codec(anyhow::anyhow!("NVENC unavailable: {error}")))?;
@@ -103,8 +110,10 @@ impl Nvenc {
 		let codec_guid = codec_guid(config.codec);
 
 		let cuda = input_context(config.input)?;
-		let encoder = Encoder::initialize_with_cuda(cuda.clone())
-			.map_err(|e| Error::Codec(anyhow::anyhow!("NVENC init: {e}")))?;
+		let encoder = Encoder::initialize_with_cuda(cuda.clone()).map_err(|e| match &e {
+			moq_nvenc::LoadError::Api(cause) if busy(cause) => Error::EncoderBusy(e.to_string()),
+			_ => Error::Codec(anyhow::anyhow!("NVENC init: {e}")),
+		})?;
 
 		// Start from the preset, then set rate control and GOP.
 		let (preset_guid, label) = nvenc_preset(config.preset);
@@ -213,7 +222,13 @@ impl Nvenc {
 		// frame registers directly; the CPU path interleaves I420 chroma on write.
 		let session = encoder
 			.start_session(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12, init)
-			.map_err(|e| Error::Codec(anyhow::anyhow!("NVENC start session: {e}")))?;
+			.map_err(|e| {
+				if busy(&e) {
+					Error::EncoderBusy(e.to_string())
+				} else {
+					Error::Codec(anyhow::anyhow!("NVENC start session: {e}"))
+				}
+			})?;
 
 		tracing::info!(
 			encoder = NAME,

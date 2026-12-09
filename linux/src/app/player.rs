@@ -113,6 +113,7 @@ pub(super) enum PlayerAction {
 
 #[derive(Default)]
 pub(super) struct LivePlayer {
+    pub(super) developer_mode: bool,
     fullscreen: FullscreenState,
     chrome: v2::WatchChrome,
 }
@@ -184,7 +185,8 @@ impl LivePlayer {
         } else {
             v2::WatchPhase::Waiting
         };
-        let snapshot = player_info_snapshot(playback, &mode, texture, false);
+        let mut snapshot = player_info_snapshot(playback, &mode, texture, false);
+        snapshot.developer_mode = self.developer_mode;
 
         self.chrome
             .show(
@@ -216,6 +218,7 @@ fn player_info_snapshot<'a>(
 ) -> PlayerInfoSnapshot<'a> {
     let observed = moqcast_diagnostics::media::watch_record(playback.generation);
     PlayerInfoSnapshot {
+        developer_mode: false,
         presentation: (texture.is_some()).then_some("egui texture"),
         requested_policy: observed.as_ref().map(|r| r.policy),
         execution: observed.as_ref().and_then(|r| r.execution()),

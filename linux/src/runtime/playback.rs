@@ -2,6 +2,7 @@
 
 #[path = "../../../shared/video-tracks.rs"]
 mod video_tracks;
+pub(super) use video_tracks::watch_error;
 
 mod audio;
 
@@ -603,7 +604,7 @@ pub(super) async fn run(
                                 if !video_tracks::can_recover(&excluded_tracks)
                                     && video_tracks::candidate(&latest.video, None, &excluded_tracks).is_none()
                                 {
-                                    anyhow::bail!(error);
+                                    return Err(video_tracks::exhausted_decoder(&latest.video, &excluded_tracks, error, recoverable));
                                 }
                             }
                             tracing::debug!(%error, "trying another rendition after decoder startup failed");
@@ -966,7 +967,7 @@ async fn unavailable_decoder_reports_external_hevc() -> anyhow::Result<()> {
             error = feed => error,
             result = run(&session, "reference".into(), consumer, stopped, events, frames, volume) => {
                 let reason = result.expect_err("expected CPU-only HEVC failure").to_string();
-                anyhow::ensure!(reason.to_ascii_lowercase().contains("decoder"), "{reason}");
+                anyhow::ensure!(reason.starts_with("No playable local video rendition (") || reason.to_ascii_lowercase().contains("decoder"), "{reason}");
                 anyhow::ensure!(decoded.borrow().is_none());
                 eprintln!("external HEVC 160x96: {reason}");
                 Ok(())

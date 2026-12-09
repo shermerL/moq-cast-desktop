@@ -59,6 +59,8 @@ impl PlayerFrameSample {
 /// Truthful playback fields available to the shared information panel.
 #[derive(Clone, Copy, Debug)]
 pub struct PlayerInfoSnapshot<'a> {
+    /// Show technical fields when the application developer mode is enabled.
+    pub developer_mode: bool,
     /// Statistics owned by the current playback session.
     pub stats: Option<&'a moqcast_playback_stats::PlaybackStats>,
     /// Playback generation used to reset panel-local state.
@@ -365,57 +367,60 @@ fn show_player_info(
         ui,
         codec_label(locale),
         snapshot
-            .video_codec
-            .map(video_format)
+            .frame
+            .and(snapshot.video_codec)
+            .map(crate::v2::codecs::canonical_format_label)
             .unwrap_or_else(|| unavailable_label(locale))
             .to_owned(),
     );
-    let chinese = locale == PlayerInfoLocale::Chinese;
-    let text = |zh, en| if chinese { zh } else { en };
-    let missing = if snapshot.awaiting_backend {
-        text("等待中", "Waiting")
-    } else {
-        text("未提供", "Unavailable")
-    };
-    info_row(
-        ui,
-        text("请求策略", "Requested policy"),
-        match snapshot.requested_policy {
-            Some("auto") => text("自动", "Auto"),
-            Some("software") => text("仅软件", "Software only"),
-            _ => text("未提供", "Unavailable"),
-        }
-        .to_owned(),
-    );
-    info_row(
-        ui,
-        text("执行方式", "Decode execution"),
-        match snapshot.execution {
-            Some("hardware") => text("硬件解码", "Hardware decoding"),
-            Some("software") => text("软件解码", "Software decoding"),
-            _ => missing,
-        }
-        .to_owned(),
-    );
-    info_row(
-        ui,
-        decoder_label(locale),
-        snapshot.decoder.unwrap_or(missing).to_owned(),
-    );
-    info_row(
-        ui,
-        text("呈现路径", "Presentation"),
-        snapshot
-            .presentation
-            .unwrap_or(text("未提供", "Unavailable"))
-            .to_owned(),
-    );
-    if snapshot.hardware_refused {
+    if snapshot.developer_mode {
+        let chinese = locale == PlayerInfoLocale::Chinese;
+        let text = |zh, en| if chinese { zh } else { en };
+        let missing = if snapshot.awaiting_backend {
+            text("等待中", "Waiting")
+        } else {
+            text("未提供", "Unavailable")
+        };
         info_row(
             ui,
-            text("回退原因", "Fallback reason"),
-            text("硬件候选不可用", "Hardware candidates refused").to_owned(),
+            text("请求策略", "Requested policy"),
+            match snapshot.requested_policy {
+                Some("auto") => text("自动", "Auto"),
+                Some("software") => text("仅软件", "Software only"),
+                _ => text("未提供", "Unavailable"),
+            }
+            .to_owned(),
         );
+        info_row(
+            ui,
+            text("执行方式", "Decode execution"),
+            match snapshot.execution {
+                Some("hardware") => text("硬件解码", "Hardware decoding"),
+                Some("software") => text("软件解码", "Software decoding"),
+                _ => missing,
+            }
+            .to_owned(),
+        );
+        info_row(
+            ui,
+            decoder_label(locale),
+            snapshot.decoder.unwrap_or(missing).to_owned(),
+        );
+        info_row(
+            ui,
+            text("呈现路径", "Presentation"),
+            snapshot
+                .presentation
+                .unwrap_or(text("未提供", "Unavailable"))
+                .to_owned(),
+        );
+        if snapshot.hardware_refused {
+            info_row(
+                ui,
+                text("回退原因", "Fallback reason"),
+                text("硬件候选不可用", "Hardware candidates refused").to_owned(),
+            );
+        }
     }
     let update_rate = updates_per_second
         .map(|rate| frame_rate_value(locale, rate))
@@ -457,17 +462,6 @@ fn info_section(ui: &mut Ui, label: &str) {
         ui.visuals().text_color(),
     ));
     ui.add_space(3.0);
-}
-
-pub(crate) fn video_format(codec: &str) -> &str {
-    match codec.split('.').next() {
-        Some("avc1" | "avc3") => "H.264",
-        Some("hev1" | "hvc1") => "H.265",
-        Some("av01" | "AV1") => "AV1",
-        Some("vp8" | "vp08" | "VP8") => "VP8",
-        Some("vp9" | "vp09" | "VP9") => "VP9",
-        _ => codec,
-    }
 }
 
 fn info_row(ui: &mut Ui, label: &str, value: String) {
@@ -693,24 +687,12 @@ mod tests {
         output.expect("information fixture renders")
     }
 
-    #[test]
-    fn playback_format_labels_show_the_codec_family() {
-        for (codec, label) in [
-            ("avc3.640015", "H.264"),
-            ("hev1.1.6.L60.90", "H.265"),
-            ("av01.0.04M.08", "AV1"),
-            ("vp8", "VP8"),
-            ("vp09.00.20.08", "VP9"),
-        ] {
-            assert_eq!(video_format(codec), label);
-        }
-    }
-
     fn snapshot<'a>(
         frame: Option<PlayerFrameSample>,
         decoder: Option<&'a str>,
     ) -> PlayerInfoSnapshot<'a> {
         PlayerInfoSnapshot {
+            developer_mode: false,
             stats: None,
             generation: 1,
             source: Some("Studio Mac"),
@@ -886,6 +868,39 @@ mod tests {
     fn playback_source_label_is_localized() {
         assert_eq!(source_label(PlayerInfoLocale::Chinese), "来源");
         assert_eq!(source_label(PlayerInfoLocale::English), "Source");
+    }
+
+    #[test]
+    fn ordinary_playback_info_shows_codec_families_for_live_frames() {
+        for (codec, family) in [
+            ("avc3.640015", "H.264"),
+            ("hev1.1.6.L60.90", "H.265"),
+            ("av01.0.04M.08", "AV1"),
+            ("vp8", "VP8"),
+            ("vp09.00.20.08", "VP9"),
+        ] {
+            let frame = PlayerFrameSample {
+                view_generation: 1,
+                decoder_generation: 1,
+                sequence: 1,
+            };
+            let mut info = snapshot(Some(frame), None);
+            info.video_codec = Some(codec);
+            let mut result = egui::Context::default().run_ui(Default::default(), |root| {
+                show_player_info(root, PlayerInfoLocale::English, info, None);
+            });
+            let labels: Vec<_> = result
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.contains(&family), "{codec}: {labels:?}");
+            assert!(!labels.contains(&codec));
+            result.textures_delta.clear();
+        }
     }
 
     #[test]

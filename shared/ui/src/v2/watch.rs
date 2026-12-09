@@ -238,14 +238,11 @@ impl WatchChrome {
                             WatchPhase::Waiting => text("等待画面", "Waiting for video"),
                             WatchPhase::Stopping => text("正在停止", "Stopping"),
                         };
+                        let live_color = palette.live();
                         if phase == WatchPhase::Live {
                             let (r, _) =
                                 ui.allocate_exact_size(vec2(7.0, 7.0), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                r.center(),
-                                3.5,
-                                Color32::from_rgb(217, 45, 32),
-                            );
+                            ui.painter().circle_filled(r.center(), 3.5, live_color);
                         }
                         let mut badge_text = RichText::new(label)
                             .size(if phase == WatchPhase::Live {
@@ -254,7 +251,7 @@ impl WatchChrome {
                                 13.0
                             })
                             .color(if phase == WatchPhase::Live {
-                                Color32::from_rgb(217, 45, 32)
+                                live_color
                             } else {
                                 palette.muted
                             });
@@ -265,7 +262,7 @@ impl WatchChrome {
                         if phase == WatchPhase::Live
                             && let Some(codec) = snapshot.video_codec
                         {
-                            ui.label(crate::components::player_info::video_format(codec));
+                            ui.label(crate::v2::codecs::canonical_format_label(codec));
                         }
                         divider(ui, palette);
                         let playable = phase.allows_audio_control(snapshot.audio_state);
@@ -470,6 +467,7 @@ mod tests {
         super::super::install(&ctx);
         let mut chrome = WatchChrome::default();
         let snapshot = PlayerInfoSnapshot {
+            developer_mode: false,
             stats: None,
             generation: 1,
             source: Some("Studio Mac"),

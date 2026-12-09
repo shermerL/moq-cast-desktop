@@ -551,7 +551,7 @@ async fn run(
     let (result, stop) = match run_inner(playback, &session).await {
         Ok(PlaybackExit::CatalogEnded) => (Ok(()), None),
         Ok(PlaybackExit::Interrupted) => (Ok(()), *stopped.borrow()),
-        Err(error) => (Err(error.to_string()), None),
+        Err(error) => (Err(video_tracks::watch_error(error)), None),
     };
     session.finish(&result, stop);
     let event = Event::Ended {
@@ -1010,7 +1010,7 @@ async fn run_inner(
                                 if !video_tracks::can_recover(&excluded_tracks)
                                     && video_tracks::candidate(&latest.video, None, &excluded_tracks).is_none()
                                 {
-                                    anyhow::bail!(error);
+                                    return Err(video_tracks::exhausted_decoder(&latest.video, &excluded_tracks, error, recoverable));
                                 }
                             }
                             tracing::debug!(%error, "trying another rendition after decoder startup failed");

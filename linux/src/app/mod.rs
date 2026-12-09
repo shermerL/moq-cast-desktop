@@ -47,7 +47,7 @@ pub enum Page {
 /// The native MoQCast desktop application.
 pub struct MoqCastApp {
     page: Page,
-    format: crate::video_format::VideoFormat,
+    format: media_diagnostics::FormatDraft,
     relay_ui: crate::relay::controls::Ui,
     selected_peer: Option<String>,
     settings_open: bool,
@@ -110,7 +110,7 @@ impl MoqCastApp {
             confirm_nearby_off: false,
             nearby_turn_off_pending: false,
             page: Page::default(),
-            format: Default::default(),
+            format: media_diagnostics::FormatDraft::load(creation_context),
             relay_ui: crate::relay::controls::Ui::from_storage(creation_context.storage),
             selected_peer: None,
             locale,
@@ -128,6 +128,15 @@ impl MoqCastApp {
     }
 
     fn send(&mut self, command: UserCommand) {
+        if matches!(
+            &command,
+            UserCommand::StartScreenShare { .. }
+                | UserCommand::StartRelayShare { .. }
+                | UserCommand::StartWatching { .. }
+                | UserCommand::Relay(crate::relay::Command::Watch(_))
+        ) {
+            self.format.check.cancel("Starting media session");
+        }
         let stopping = matches!(command, UserCommand::StopDiscovery);
         self.command_error = self.runtime.try_send(command).err().map(|error| {
             tracing::warn!(stage = "ui-command", %error, "user command could not be queued");
@@ -231,11 +240,19 @@ impl eframe::App for MoqCastApp {
     fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         let snapshot = self.runtime.snapshot();
-        if !matches!(self.page, Page::RelayShare | Page::ScreenShare)
-            || snapshot.media == MediaState::Publishing
-        {
-            self.format = Default::default();
-        }
+        self.player.developer_mode = self.developer_mode;
+        self.format.check.tick(!matches!(
+            snapshot.media,
+            MediaState::Idle | MediaState::EndedView { .. } | MediaState::FailedView { .. }
+        ));
+        self.format.reconcile(
+            matches!(self.page, Page::RelayShare | Page::ScreenShare),
+            matches!(
+                snapshot.media,
+                MediaState::PreparingPublish | MediaState::Publishing | MediaState::StoppingPublish
+            ),
+            snapshot.failed_encoder,
+        );
         let frame = self.runtime.playback_frame();
         self.sync_playback_frame(&context, &snapshot, frame.as_deref());
 
@@ -256,6 +273,16 @@ impl eframe::App for MoqCastApp {
         } else {
             self.desktop_shell(ui, &snapshot);
         }
+        if std::mem::take(&mut self.format.open_requested) {
+            self.settings_open = true;
+        }
+        if self.format.check.dirty
+            && let Some(storage) = app_frame.storage_mut()
+        {
+            self.format.save(storage);
+            storage.flush();
+            self.format.check.dirty = false;
+        }
         self.relay_ui.memory.flush(app_frame.storage_mut());
         if self.developer_mode {
             let visible = self.diagnostics.visible();
@@ -271,6 +298,7 @@ impl eframe::App for MoqCastApp {
         }));
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.format.save(storage);
         storage.set_string(
             STORAGE_THEME,
             match self.theme_preference {

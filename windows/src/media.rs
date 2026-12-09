@@ -108,6 +108,7 @@ pub(crate) enum PublicationFailure {
     #[cfg(any(target_os = "windows", test))]
     NativeQhdUnavailable,
     EncoderUnavailable,
+    EncoderBusy,
     Unexpected,
 }
 
@@ -136,6 +137,7 @@ impl PublicationFailure {
             Self::NativeQhdUnavailable => {
                 "No hardware encoder could be opened for native QHD sharing."
             }
+            Self::EncoderBusy => "The video encoder is temporarily busy.",
             Self::EncoderUnavailable => {
                 "No encoder could open for the selected video format and source."
             }
@@ -147,6 +149,7 @@ impl PublicationFailure {
 #[cfg(any(target_os = "windows", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublicationErrorKind {
+    EncoderBusy,
     NoEncoder,
     SourceUnavailable,
     Other,
@@ -161,6 +164,7 @@ fn classify_publication_failure(
         (VideoEncodingPolicy::NativeQhdHardware, PublicationErrorKind::NoEncoder) => {
             PublicationFailure::NativeQhdUnavailable
         }
+        (_, PublicationErrorKind::EncoderBusy) => PublicationFailure::EncoderBusy,
         (_, PublicationErrorKind::NoEncoder) => PublicationFailure::EncoderUnavailable,
         (_, PublicationErrorKind::SourceUnavailable) => {
             PublicationFailure::CaptureSourceUnavailable
@@ -348,6 +352,7 @@ pub(crate) struct MediaSnapshot {
     pub(crate) width: Option<u32>,
     pub(crate) height: Option<u32>,
     pub(crate) last_error: Option<&'static str>,
+    pub(crate) failed_encoder: Option<crate::video_format::FailedEncoder>,
 }
 
 impl Default for MediaSnapshot {
@@ -358,6 +363,7 @@ impl Default for MediaSnapshot {
             audio: AudioSnapshot::default(),
             capture_sources: CaptureSourceCatalogSnapshot::default(),
             video_encoding: VideoEncodingPolicy::default(),
+            failed_encoder: None,
             path: None,
             width: None,
             height: None,
@@ -398,6 +404,7 @@ impl MediaSnapshot {
         }
         let selected = self.capture_sources.select(choice);
         if selected {
+            self.failed_encoder = None;
             self.last_error = None;
         }
         selected
@@ -407,6 +414,7 @@ impl MediaSnapshot {
         if !matches!(self.phase, MediaPhase::Idle | MediaPhase::Failed) {
             return false;
         }
+        self.failed_encoder = None;
         self.phase = MediaPhase::Failed;
         self.last_error = Some(failure.message());
         true
@@ -417,6 +425,7 @@ impl MediaSnapshot {
             return false;
         }
         self.video_encoding = policy;
+        self.failed_encoder = None;
         self.last_error = None;
         true
     }
@@ -434,6 +443,7 @@ impl MediaSnapshot {
             return None;
         }
         self.generation = self.generation.saturating_add(1);
+        self.failed_encoder = None;
         self.phase = MediaPhase::Preparing;
         self.path = Some(path);
         self.width = None;
@@ -495,6 +505,18 @@ impl MediaSnapshot {
                 self.height = None;
             }
             Err(failure) => {
+                use crate::video_format::EncoderFailure;
+                self.failed_encoder = match failure {
+                    PublicationFailure::EncoderBusy => Some((generation, EncoderFailure::Busy)),
+                    PublicationFailure::EncoderUnavailable => {
+                        Some((generation, EncoderFailure::Unavailable))
+                    }
+                    #[cfg(any(target_os = "windows", test))]
+                    PublicationFailure::NativeQhdUnavailable => {
+                        Some((generation, EncoderFailure::Unavailable))
+                    }
+                    _ => None,
+                };
                 if failure == PublicationFailure::CaptureSourceUnavailable {
                     self.capture_sources.invalidate_selection();
                 }
@@ -597,6 +619,7 @@ impl ReadyPublication {
                     "screen publication failed"
                 );
                 let error = match error {
+                    moq_video::Error::EncoderBusy(_) => PublicationErrorKind::EncoderBusy,
                     moq_video::Error::NoEncoder(_) => PublicationErrorKind::NoEncoder,
                     moq_video::Error::SourceUnavailable(_) => {
                         PublicationErrorKind::SourceUnavailable

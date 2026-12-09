@@ -244,6 +244,8 @@ pub struct AppSnapshot {
     pub view_generation: u64,
     /// Terminal error for the latest watch, retained until the next watch begins.
     pub watch_error: Option<String>,
+    /// Generation and cause of the latest encoder-open failure.
+    pub failed_encoder: Option<crate::video_format::FailedEncoder>,
     /// Current publication lost its audio source while video continues.
     pub publish_audio_error: Option<String>,
     /// Remote audio progress for the current viewer.

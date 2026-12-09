@@ -71,9 +71,9 @@ enum Codecs {
 	},
 }
 
-// Feed the probe's actual access units through the same importer as the live track.
-// The catalog is private and exists only until its resolved rendition has been read.
-pub(super) fn probe_packets(codec: Codec, encoded: &[Encoded]) -> Result<hang::catalog::VideoConfig, Error> {
+/// Feed the probe's actual access units through the same importer as the live track.
+/// The catalog is private and exists only until its resolved rendition has been read.
+pub fn packet_config(codec: Codec, encoded: &[Encoded]) -> Result<hang::catalog::VideoConfig, Error> {
 	let mut broadcast = moq_net::broadcast::Info::new().produce();
 	let catalog = moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
 	let track = broadcast.create_track("probe", catalog.track_info(hang::catalog::PRIORITY.video))?;
@@ -876,6 +876,7 @@ async fn capture_loop<E: CatalogExt, S: CaptureSource>(
 		let mut rate = Some((reservation.consumer(), rate::Control::new(rate::Policy::new(ceiling))));
 		// Per encoder, so a reopen forgets the old encoder's last keyframe along with it.
 		let mut forced = Cuts::new(served);
+		let mut observed_output = false;
 
 		loop {
 			// Race the next frame against the last viewer leaving so we release the
@@ -918,6 +919,22 @@ async fn capture_loop<E: CatalogExt, S: CaptureSource>(
 				forced.keyframe(unit.timestamp);
 			}
 			producer.publish(&encoded)?;
+			if !observed_output && !encoded.is_empty() {
+				observed_output = true;
+				let codec = match encoder_config.codec {
+					Codec::H264 => "H.264",
+					Codec::H265 => "H.265",
+					Codec::Av1 => "AV1",
+					Codec::Vp8 => "VP8",
+					Codec::Vp9 => "VP9",
+				};
+				tracing::info!(
+					published_codec = codec,
+					coded_width = encoder_config.width,
+					coded_height = encoder_config.height,
+					"first encoded output published"
+				);
+			}
 		}
 
 		// Drop the camera (LED off) and encoder before waiting for the next viewer.

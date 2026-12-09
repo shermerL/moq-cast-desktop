@@ -140,6 +140,7 @@ pub(crate) struct AppSnapshot {
     pub(crate) media_path: Option<String>,
     pub(crate) media_owner: Option<MediaOwner>,
     pub(crate) share_selection: Option<ShareSelection>,
+    pub(crate) failed_encoder: Option<crate::video_format::FailedEncoder>,
     pub(crate) share_system_audio: bool,
     pub(crate) share_audio: ShareAudioPhase,
     pub(crate) share_audio_error: Option<String>,
@@ -173,6 +174,7 @@ impl Default for AppSnapshot {
             media_path: None,
             media_owner: None,
             share_selection: None,
+            failed_encoder: None,
             share_system_audio: false,
             share_audio: ShareAudioPhase::Off,
             share_audio_error: None,
@@ -355,6 +357,7 @@ impl AppSnapshot {
         if !matches!(self.media.phase(), MediaPhase::Idle | MediaPhase::Failed) {
             return false;
         }
+        self.failed_encoder = None;
         self.share_selection = Some(selection);
         self.share_system_audio = false;
         self.share_audio = ShareAudioPhase::Off;
@@ -384,6 +387,7 @@ impl AppSnapshot {
         }
         let selection = self.share_selection.clone()?;
         let generation = self.media.begin(MediaPhase::PreparingShare);
+        self.failed_encoder = None;
         self.media_owner = Some(MediaOwner::Share);
         self.media_source = MediaSource::Nearby;
         self.media_peer = None;
@@ -468,6 +472,14 @@ impl AppSnapshot {
         match result {
             Ok(()) => self.clear_media(MediaPhase::Idle, None),
             Err(error) => {
+                if let Some(kind) = error.encoder {
+                    self.media.apply(generation, MediaPhase::Idle);
+                    self.clear_media_fields(Some(error.message().to_owned()));
+                    self.failed_encoder = Some((generation.value(), kind));
+                    self.share_audio = ShareAudioPhase::Off;
+                    self.share_audio_error = None;
+                    return true;
+                }
                 let (message, source_unavailable) = error.into_parts();
                 self.media.apply(generation, MediaPhase::Failed);
                 self.media_path = None;
@@ -3183,6 +3195,28 @@ mod tests {
             label: "Window".to_owned(),
         }));
         assert!(!snapshot.set_share_system_audio(true));
+    }
+
+    #[test]
+    fn encoder_failure_releases_owner_and_preserves_draft_for_retry() {
+        use crate::video_format::EncoderFailure;
+        let mut snapshot = AppSnapshot::default();
+        assert!(snapshot.select_share_source(display_selection()));
+        assert!(snapshot.set_share_system_audio(true));
+        let original = snapshot.begin_share().unwrap();
+        let mut error = publication::Failure::pipeline("temporary encoder contention");
+        error.encoder = Some(EncoderFailure::Busy);
+        assert!(snapshot.publication_ended(original.generation, Err(error.clone())));
+        assert_eq!(snapshot.media.phase(), MediaPhase::Idle);
+        assert_eq!(
+            snapshot.failed_encoder,
+            Some((original.generation.value(), EncoderFailure::Busy))
+        );
+        let retry = snapshot.begin_share().unwrap();
+        assert_eq!(retry.selection, original.selection);
+        assert!(retry.system_audio);
+        assert!(!snapshot.publication_ended(original.generation, Err(error)));
+        assert_eq!(snapshot.failed_encoder, None);
     }
 
     #[test]

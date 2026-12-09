@@ -98,6 +98,9 @@ impl VideoToolbox {
 				NonNull::new(&mut session_ptr).unwrap(),
 			)
 		};
+		if status == objc2_video_toolbox::kVTVideoEncoderNotAvailableNowErr {
+			return Err(Error::EncoderBusy(format!("VTCompressionSessionCreate: {status}")));
+		}
 		let session = NonNull::new(session_ptr)
 			.filter(|_| status == 0)
 			.map(|p| unsafe { CFRetained::from_raw(p) })

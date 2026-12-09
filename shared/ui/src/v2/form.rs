@@ -77,7 +77,7 @@ impl TextField<'_> {
                         .hint_text(RichText::new(self.hint).color(p.muted))
                         .font(font)
                         .margin(Margin::symmetric(12, vertical_padding))
-                        .desired_width((width - 24.0).max(1.0))
+                        .desired_width(width.max(1.0))
                         .background_color(p.surface)
                         .clip_text(true),
                 )
@@ -118,12 +118,22 @@ pub fn select<R>(
     combo: ComboBox,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> InnerResponse<Option<R>> {
+    select_with_width(ui, combo, 164.0, contents)
+}
+
+/// Shows a themed select with an explicit stable outer width.
+pub fn select_with_width<R>(
+    ui: &mut Ui,
+    combo: ComboBox,
+    width: f32,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> InnerResponse<Option<R>> {
     ui.scope(|ui| {
         style(ui);
         ui.spacing_mut().button_padding = egui::vec2(12.0, 10.0);
         ui.spacing_mut().interact_size.y = 40.0;
         // ComboBox uses widgets.active for keyboard focus and widgets.open for its popup.
-        combo.width(164.0).show_ui(ui, contents)
+        combo.width(width).show_ui(ui, contents)
     })
     .inner
 }
@@ -509,11 +519,12 @@ pub fn disclosure_with_badge(
     ui.painter().galley(title_pos, title_galley, title_color);
 
     if let Some(badge_text) = badge {
+        // Item 30 B: read-only certificate pin "已设置 / Set" uses plain text without pill fill.
         let badge_galley = egui::WidgetText::from(
             RichText::new(badge_text)
-                .size(12.0)
-                .variation(b"wght", 500.0)
-                .color(p.accent),
+                .size(12.5)
+                .variation(b"wght", 400.0)
+                .color(p.muted),
         )
         .into_galley(
             ui,
@@ -521,21 +532,12 @@ pub fn disclosure_with_badge(
             f32::INFINITY,
             egui::FontSelection::Default,
         );
-        let pill_w = badge_galley.size().x + 16.0;
-        let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(title_right + 8.0, visual_rect.center().y - 11.0),
-            egui::vec2(pill_w, 22.0),
+        let badge_pos = egui::pos2(
+            title_right + 10.0,
+            visual_rect.center().y - badge_galley.size().y * 0.5,
         );
-        if pill_rect.right() <= visual_rect.right() - 4.0 {
-            ui.painter().rect_filled(pill_rect, 11.0, p.soft);
-            ui.painter().galley(
-                egui::pos2(
-                    pill_rect.center().x - badge_galley.size().x * 0.5,
-                    pill_rect.center().y - badge_galley.size().y * 0.5,
-                ),
-                badge_galley,
-                p.accent,
-            );
+        if badge_pos.x + badge_galley.size().x <= visual_rect.right() - 4.0 {
+            ui.painter().galley(badge_pos, badge_galley, p.muted);
         }
     }
 

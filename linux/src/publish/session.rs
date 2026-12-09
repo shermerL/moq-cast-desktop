@@ -18,10 +18,25 @@ pub(crate) enum Failure {
     Source(String),
     #[error("{0}")]
     Other(String),
+    #[error("{1}")]
+    Encoder(crate::video_format::EncoderFailure, String),
 }
 
 impl From<anyhow::Error> for Failure {
     fn from(error: anyhow::Error) -> Self {
+        #[cfg(target_os = "linux")]
+        match error.downcast_ref::<moq_video::Error>() {
+            Some(moq_video::Error::EncoderBusy(_)) => {
+                return Self::Encoder(crate::video_format::EncoderFailure::Busy, error.to_string());
+            }
+            Some(moq_video::Error::NoEncoder(_)) => {
+                return Self::Encoder(
+                    crate::video_format::EncoderFailure::Unavailable,
+                    error.to_string(),
+                );
+            }
+            _ => {}
+        }
         let unavailable = error.is::<super::source::Unavailable>();
         #[cfg(target_os = "linux")]
         let unavailable = unavailable
@@ -183,7 +198,9 @@ impl Publication {
             // Drop the media future before awaiting the parent-owned portal close.
             let closed = cleanup.finish().await;
             match (result, closed) {
-                (Err(error), Err(close)) => Err(anyhow::anyhow!("{error}; cleanup: {close}")),
+                (Err(error), Err(close)) => {
+                    Err(error.context(format!("capture cleanup also failed: {close}")))
+                }
                 (Err(error), Ok(())) => Err(error),
                 (Ok(()), Err(close)) => Err(anyhow::anyhow!(close)),
                 (Ok(()), Ok(())) => Ok(()),
@@ -208,6 +225,30 @@ impl Drop for Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn encoder_recovery_uses_typed_open_failure_through_context() {
+        use crate::video_format::EncoderFailure;
+        for (error, expected) in [
+            (
+                moq_video::Error::NoEncoder("none".into()),
+                EncoderFailure::Unavailable,
+            ),
+            (
+                moq_video::Error::EncoderBusy("busy".into()),
+                EncoderFailure::Busy,
+            ),
+        ] {
+            assert!(
+                matches!(Failure::from(anyhow::Error::new(error).context("capture cleanup")), Failure::Encoder(kind, _) if kind == expected)
+            );
+        }
+        assert!(matches!(
+            Failure::from(anyhow::anyhow!("device busy")),
+            Failure::Other(_)
+        ));
+    }
 
     #[test]
     fn source_rejection_remains_distinct_from_other_publication_errors() {

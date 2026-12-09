@@ -116,9 +116,41 @@ pub(crate) fn candidate<'a>(
         })
 }
 
+#[derive(Debug)]
+pub(crate) struct UnsupportedRenditions(String);
+
+impl std::fmt::Display for UnsupportedRenditions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "No playable local video rendition ({})", self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedRenditions {}
+
+/// Keep the typed verdict through contextual errors until the platform snapshot is produced.
+pub(crate) fn watch_error(error: anyhow::Error) -> String {
+    match error.downcast_ref::<UnsupportedRenditions>() {
+        Some(unsupported) => unsupported.to_string(),
+        None => format!("{error:#}"),
+    }
+}
+
+// Use the latest enabled offer when the local decoder rejects the format.
+pub(crate) fn exhausted_decoder(
+    video: &Video,
+    excluded: &Exclusions,
+    error: String,
+    codec_error: bool,
+) -> anyhow::Error {
+    if !codec_error && let Some(reason) = incompatible(video, excluded) {
+        return reason.into();
+    }
+    anyhow::anyhow!(error)
+}
+
 /// Called after selection found no candidate. Ended tracks are no longer an
 /// offer; a missing description is still an offer the publisher can complete.
-pub(crate) fn incompatible(video: &Video, excluded: &Exclusions) -> Option<String> {
+pub(crate) fn incompatible(video: &Video, excluded: &Exclusions) -> Option<UnsupportedRenditions> {
     if can_recover(excluded) {
         return None;
     }
@@ -129,9 +161,8 @@ pub(crate) fn incompatible(video: &Video, excluded: &Exclusions) -> Option<Strin
     if formats.is_empty() {
         return None;
     }
-    Some(format!(
-        "No playable local video rendition ({})",
-        formats.into_iter().collect::<Vec<_>>().join(", ")
+    Some(UnsupportedRenditions(
+        formats.into_iter().collect::<Vec<_>>().join(", "),
     ))
 }
 
@@ -183,7 +214,8 @@ pub(crate) async fn open<'a>(
     options: moq_video::decode::Options,
 ) -> anyhow::Result<Option<(&'a str, moq_video::decode::Consumer)>> {
     use tracing::Instrument;
-    let mut last_error = None;
+    let mut decode_failure = None;
+    let mut unavailable = None;
     while let Some((name, config)) = candidate(video, Some(preferred), excluded) {
         session.format(
             &config.codec.to_string(),
@@ -213,10 +245,12 @@ pub(crate) async fn open<'a>(
                     config,
                     matches!(error, moq_video::Error::Codec(_)),
                 );
-                last_error = Some(anyhow::anyhow!(
-                    "Could not decode {}: {error}",
-                    config.codec
-                ));
+                let detail = anyhow::anyhow!("Could not decode {}: {error}", config.codec);
+                if matches!(error, moq_video::Error::Codec(_)) {
+                    decode_failure.get_or_insert(detail);
+                } else {
+                    unavailable = Some(detail);
+                }
             }
             Err(error) => return Err(error.into()),
         }
@@ -224,7 +258,15 @@ pub(crate) async fn open<'a>(
     if can_recover(excluded) {
         return Ok(None);
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("No playable video rendition")))
+    if let Some(error) = decode_failure {
+        return Err(error);
+    }
+    if unavailable.is_some()
+        && let Some(reason) = incompatible(video, excluded)
+    {
+        return Err(reason.into());
+    }
+    Err(unavailable.unwrap_or_else(|| anyhow::anyhow!("No playable video rendition")))
 }
 
 #[cfg(test)]
@@ -292,7 +334,20 @@ mod tests {
         next.renditions.remove("A");
         refresh(&mut excluded, &before, &next);
         assert!(candidate(&next, None, &excluded).is_none());
-        assert!(incompatible(&next, &excluded).unwrap().contains("hev1"));
+        assert!(
+            incompatible(&next, &excluded)
+                .unwrap()
+                .to_string()
+                .contains("hev1")
+        );
+        let exhausted =
+            exhausted_decoder(&next, &excluded, "unsupported local format".into(), false);
+        assert!(
+            watch_error(exhausted.context("reading first picture"))
+                .starts_with("No playable local video rendition (")
+        );
+        let data_error = exhausted_decoder(&next, &excluded, "invalid bitstream".into(), true);
+        assert_eq!(watch_error(data_error), "invalid bitstream");
         excluded.insert("B".to_owned(), Exclusion::TrackEnded);
         assert!(incompatible(&next, &excluded).is_none());
     }

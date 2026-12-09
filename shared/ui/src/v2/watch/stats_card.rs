@@ -488,15 +488,19 @@ fn paint_facts(
         .marks
         .iter()
         .any(|m| m.kind == MarkKind::DecoderChanged);
-    let decoder = info.decoder.unwrap_or(missing);
-    let mut facts_text = format!(
-        "{res} · {} · {decoder}",
-        info.video_codec
-            .map(crate::components::player_info::video_format)
-            .unwrap_or(missing)
-    );
-    if rebuilt && info.decoder.is_some() {
-        facts_text.push_str(t.get(" (已重建)", " (rebuilt)"));
+    let codec = info
+        .frame
+        .and(info.video_codec)
+        .map(crate::v2::codecs::canonical_format_label)
+        .unwrap_or(missing);
+    let mut facts_text = format!("{res} · {codec}");
+    if info.developer_mode
+        && let Some(decoder) = info.decoder
+    {
+        facts_text.push_str(&format!(" · {decoder}"));
+        if rebuilt {
+            facts_text.push_str(t.get(" (已重建)", " (rebuilt)"));
+        }
     }
     if let Some(codec) = info.audio_codec {
         facts_text.push_str(&format!(" · {codec}"));

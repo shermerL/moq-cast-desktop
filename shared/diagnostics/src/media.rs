@@ -58,6 +58,10 @@ pub struct Record {
     pub policy: &'static str,
     /// Known codec family; never a raw catalog field.
     pub codec: Option<&'static str>,
+    /// Codec family of the first successfully published access unit.
+    pub published_codec: Option<&'static str>,
+    /// Dimensions of the active encoder when that access unit was published.
+    pub published_size: Option<(u32, u32)>,
     /// Allowlisted name of an encoder or decoder actually opened.
     pub backend: Option<&'static str>,
     /// Known dimensions from the selected source or rendition.
@@ -94,7 +98,7 @@ impl Record {
     fn json(&self) -> Value {
         json!({"session_id":self.id,"role": if self.source.is_watch() {"watch"} else {"publish"},
         "source":self.source(),"started_ms_utc":self.started,"observed_ms_utc":self.observed,
-        "status":self.status,"requested":self.policy,"codec":self.codec,"backend":self.backend,
+        "status":self.status,"requested":self.policy,"codec":self.codec,"published_codec":self.published_codec,"published_dimensions":self.published_size,"backend":self.backend,
         "execution":self.execution(),"dimensions":self.dimensions,"backend_opens":self.opens,
         "backend_availability":if self.backend.is_some() {"observed"} else if self.awaiting_backend() {"pending"} else {"unavailable"},
         "failure_reason":Value::Null,
@@ -122,6 +126,8 @@ impl History {
             source,
             policy,
             codec: None,
+            published_codec: None,
+            published_size: None,
             backend: None,
             dimensions: None,
             hardware_refused: false,
@@ -323,6 +329,43 @@ impl Visit for MediaEncoder {
         }
     }
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+}
+#[derive(Default)]
+pub(crate) struct Published {
+    codec: Option<&'static str>,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+impl Visit for Published {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "published_codec" {
+            self.codec = ["H.264", "H.265", "AV1", "VP8", "VP9"]
+                .into_iter()
+                .find(|f| *f == value);
+        }
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        match field.name() {
+            "coded_width" => self.width = u32::try_from(value).ok(),
+            "coded_height" => self.height = u32::try_from(value).ok(),
+            _ => {}
+        }
+    }
+    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
+}
+impl Published {
+    pub fn apply(self, id: u64) {
+        if let Some(r) = HISTORY
+            .lock()
+            .unwrap()
+            .current
+            .as_mut()
+            .filter(|r| r.id == id && !r.source.is_watch())
+        {
+            r.published_codec = self.codec;
+            r.published_size = self.width.zip(self.height);
+        }
+    }
 }
 pub(crate) struct MediaEncoder(pub u64);
 

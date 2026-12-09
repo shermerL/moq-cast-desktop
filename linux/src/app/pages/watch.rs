@@ -62,19 +62,29 @@ pub(in crate::app) fn show(
                 snapshot.media,
                 MediaState::FailedView { .. } | MediaState::EndedView { .. }
             );
+            let unsupported = crate::app::media_diagnostics::incompatible_watch(
+                snapshot.watch_error.as_deref(),
+                locale == Locale::Chinese,
+                snapshot.route.is_relay(),
+            );
             v2::canvas_message(
                 ui,
                 v2::CanvasMessage {
-                    title: if failed {
+                    title: if let Some((ref title, _)) = unsupported {
+                        title
+                    } else if failed {
                         locale.text("播放失败", "Playback failed")
                     } else {
                         locale.text("播放已结束", "Playback ended")
                     },
-                    detail: if failed {
-                        snapshot
-                            .watch_error
-                            .as_deref()
-                            .unwrap_or(locale.operation_failed())
+                    detail: if unsupported.is_some() {
+                        ""
+                    } else if failed {
+                        crate::app::media_diagnostics::watch_failure_detail(
+                            snapshot.watch_error.as_deref(),
+                            locale == Locale::Chinese,
+                            player.developer_mode,
+                        )
                     } else if matches!(
                         snapshot.media,
                         MediaState::EndedView {
@@ -89,7 +99,9 @@ pub(in crate::app) fn show(
                     } else {
                         ""
                     },
-                    action: if owns_watch {
+                    action: if let Some((_, action)) = unsupported {
+                        action
+                    } else if owns_watch {
                         locale.text("停止并返回", "Stop and return")
                     } else if snapshot.route.is_relay() {
                         locale.text("返回 Relay", "Back to Relay")

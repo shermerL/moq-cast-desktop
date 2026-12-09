@@ -7,6 +7,10 @@ pub enum Error {
 	#[error("no usable video encoder found (tried: {0})")]
 	NoEncoder(String),
 
+	/// An encoder candidate reported a temporary resource conflict at open.
+	#[error("video encoder temporarily unavailable: {0}")]
+	EncoderBusy(String),
+
 	/// No decoder matching the requested codec / hardware preference could be
 	/// opened (none compiled in, or none available on this machine).
 	#[error("no usable video decoder found (tried: {0})")]

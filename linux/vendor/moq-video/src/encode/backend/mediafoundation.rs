@@ -182,10 +182,10 @@ impl MediaFoundation {
 		unsafe {
 			self.transform
 				.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)
-				.map_err(|e| mf_err("begin streaming", e))?;
+				.map_err(|e| startup_error("begin streaming", e))?;
 			self.transform
 				.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)
-				.map_err(|e| mf_err("start of stream", e))?;
+				.map_err(|e| startup_error("start of stream", e))?;
 		}
 		self.started = true;
 		Ok(())
@@ -674,6 +674,19 @@ impl Backend for MediaFoundation {
 	}
 }
 
+fn encoder_busy(e: &windows::core::Error) -> bool {
+	e.code() == windows::Win32::Media::MediaFoundation::MF_E_VIDEO_DEVICE_LOCKED
+		|| e.code() == windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_BUSY.0)
+}
+
+fn startup_error(stage: &str, e: windows::core::Error) -> Error {
+	if encoder_busy(&e) {
+		Error::EncoderBusy(format!("{stage}: {e}"))
+	} else {
+		mf_err(stage, e)
+	}
+}
+
 /// Pick the first hardware encoder MFT (NV12 in, `subtype` out).
 fn enumerate_encoder(subtype: GUID) -> Result<IMFTransform, Error> {
 	let input = MFT_REGISTER_TYPE_INFO {
@@ -704,19 +717,28 @@ fn enumerate_encoder(subtype: GUID) -> Result<IMFTransform, Error> {
 
 	let entries = unsafe { std::slice::from_raw_parts_mut(activates, count as usize) };
 	let mut transform: Option<IMFTransform> = None;
+	let mut busy = false;
 	for slot in entries.iter_mut() {
 		let Some(activate) = slot.take() else { continue };
-		if transform.is_none()
-			&& let Ok(mft) = unsafe { activate.ActivateObject::<IMFTransform>() }
-		{
-			transform = Some(mft);
+		if transform.is_none() {
+			match unsafe { activate.ActivateObject::<IMFTransform>() } {
+				Ok(mft) => transform = Some(mft),
+				Err(e) if encoder_busy(&e) => busy = true,
+				Err(_) => {}
+			}
 		}
 	}
 	unsafe {
 		windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const std::ffi::c_void));
 	}
 
-	transform.ok_or_else(|| Error::Codec(anyhow::anyhow!("failed to activate encoder MFT")))
+	transform.ok_or_else(|| {
+		if busy {
+			Error::EncoderBusy("encoder MFT activation reported a busy device".into())
+		} else {
+			Error::Codec(anyhow::anyhow!("failed to activate encoder MFT"))
+		}
+	})
 }
 
 /// The Media Foundation output type for a codec: the format subtype enumerated

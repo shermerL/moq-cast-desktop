@@ -1,5 +1,6 @@
 use super::view::PresenceView;
 use super::*;
+use crate::runtime::PeerSnapshot;
 
 fn peer(discovered: bool, session: PeerSession) -> PeerSnapshot {
     PeerSnapshot {

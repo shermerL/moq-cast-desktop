@@ -1189,6 +1189,7 @@ impl Supervisor {
         destination: Option<(moq_net::origin::Producer, String)>,
     ) -> LoopAction {
         use moqcast_diagnostics::media::{Session, Source};
+        self.state.failed_encoder = None;
         self.state.publish_audio_error = None;
         let generation = self.publish.advance();
         let category = if matches!(source, CaptureSource::PortalWindow) {
@@ -1652,11 +1653,26 @@ impl Supervisor {
                     }
                     Err(error) => {
                         tracing::warn!(stage = "publish", %error, "screen publication ended");
-                        if let PublishFailure::Source(message) = &error {
-                            self.state.sources = SourceCatalog::Failed(message.clone());
-                        }
+                        let message = match &error {
+                            PublishFailure::Encoder(kind, _) => {
+                                self.state.failed_encoder = Some((generation, *kind));
+                                match kind {
+                                    crate::video_format::EncoderFailure::Busy => {
+                                        "The video encoder is temporarily busy.".into()
+                                    }
+                                    crate::video_format::EncoderFailure::Unavailable => {
+                                        "The encoder could not open for this share.".into()
+                                    }
+                                }
+                            }
+                            PublishFailure::Source(message) => {
+                                self.state.sources = SourceCatalog::Failed(message.clone());
+                                message.clone()
+                            }
+                            PublishFailure::Other(message) => message.clone(),
+                        };
                         self.state
-                            .fail_publish(error.to_string())
+                            .fail_publish(message)
                             .expect("current publication failed");
                     }
                 }
@@ -2200,7 +2216,7 @@ async fn run_view(
             }
         }
     }
-    .map_err(|error| error.to_string());
+    .map_err(super::playback::watch_error);
 
     // Capture the actual branch chosen by the playback loop before async cleanup.
     // A later Stop cannot reclassify a clean EOF that is waiting for UI delivery.

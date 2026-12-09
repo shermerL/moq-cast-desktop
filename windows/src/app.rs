@@ -86,7 +86,7 @@ impl Locale {
 
 pub(crate) struct MoqCastApp {
     page: Page,
-    format: crate::video_format::VideoFormat,
+    format: media_diagnostics::FormatDraft,
     relay_ui: crate::relay::controls::Ui,
     nearby_system_audio: bool,
     /// The editable Relay request for which the user opted into system audio.
@@ -150,7 +150,7 @@ impl MoqCastApp {
         let snapshot = runtime.snapshot();
         Self {
             page: Page::Nearby,
-            format: Default::default(),
+            format: media_diagnostics::FormatDraft::load(context),
             relay_ui: crate::relay::controls::Ui::from_storage(context.storage),
             nearby_system_audio: true,
             relay_audio_opt_in: None,
@@ -181,6 +181,15 @@ impl MoqCastApp {
     }
 
     fn send(&mut self, command: RuntimeCommand) -> bool {
+        if matches!(
+            &command,
+            RuntimeCommand::ShareScreen { .. }
+                | RuntimeCommand::StartRelayShare { .. }
+                | RuntimeCommand::WatchScreen { .. }
+                | RuntimeCommand::Relay(crate::relay::Command::Watch(_))
+        ) {
+            self.format.check.cancel("Starting media session");
+        }
         match self.runtime.try_send(command) {
             Ok(()) => {
                 self.command_error = None;
@@ -201,21 +210,26 @@ impl MoqCastApp {
         if self.snapshot.route.is_relay() {
             return Some(path.to_owned());
         }
+        let display_ids = moqcast_ui::v2::NearbyDisplayIds::resolve(
+            self.snapshot.local_id.as_deref(),
+            visible_peer_views(&self.snapshot).map(|peer| peer.id.as_str()),
+        );
         self.snapshot
             .peers
             .values()
-            .position(|p| crate::screen_path::for_peer(&p.id) == path)
-            .map(|index| peer_display_name(self.locale, index + 1))
+            .find(|p| crate::screen_path::for_peer(&p.id) == path)
+            .map(|peer| peer_display_name(self.locale, &peer.id, &display_ids))
     }
 
     fn show_player(&mut self, ui: &mut egui::Ui) {
         let source = self.watch_source();
-        let info = crate::player::player_info_snapshot(
+        let mut info = crate::player::player_info_snapshot(
             &self.snapshot.view,
             self.playback_identity,
             source.as_deref(),
             &self.runtime.playback_stats,
         );
+        info.developer_mode = self.developer_mode;
         let action = self.player.show(
             ui,
             self.locale,
@@ -391,6 +405,7 @@ impl eframe::App for MoqCastApp {
             }
             DiscoveryState::Starting | DiscoveryState::Ready | DiscoveryState::Empty => {}
         }
+        self.format.check.tick(has_active_media(&self.snapshot));
         let context = ui.ctx().clone();
         self.update_playback_texture(&context);
         let viewing = matches!(
@@ -425,12 +440,25 @@ impl eframe::App for MoqCastApp {
             return;
         }
 
-        if !matches!(self.page, Page::RelayShare | Page::ScreenShare)
-            || self.snapshot.media.phase == MediaPhase::Sharing
-        {
-            self.format = Default::default();
-        }
+        self.format.reconcile(
+            matches!(self.page, Page::RelayShare | Page::ScreenShare),
+            matches!(
+                self.snapshot.media.phase,
+                MediaPhase::Preparing | MediaPhase::Sharing | MediaPhase::Stopping
+            ),
+            self.snapshot.media.failed_encoder,
+        );
         self.desktop_shell(ui);
+        if std::mem::take(&mut self.format.open_requested) {
+            self.settings_open = true;
+        }
+        if self.format.check.dirty
+            && let Some(storage) = app_frame.storage_mut()
+        {
+            self.format.save(storage);
+            storage.flush();
+            self.format.check.dirty = false;
+        }
         self.relay_ui.memory.flush(app_frame.storage_mut());
         let logs_visible = self.diagnostics.visible();
         self.diagnostics.show_window(&context, self.locale);
@@ -444,6 +472,7 @@ impl eframe::App for MoqCastApp {
         }));
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.format.save(storage);
         storage.set_string(
             "moqcast.theme",
             match self.theme_preference {
@@ -498,12 +527,12 @@ fn visible_peers(snapshot: &RuntimeSnapshot) -> Vec<PeerView> {
     visible_peer_views(snapshot).cloned().collect()
 }
 
-fn peer_display_name(locale: Locale, ordinal: usize) -> String {
-    let base = match locale {
-        Locale::Chinese => "附近设备",
-        Locale::English => "Nearby device",
-    };
-    format!("{base} {ordinal}")
+fn peer_display_name(
+    locale: Locale,
+    peer_id: &str,
+    display_ids: &moqcast_ui::v2::NearbyDisplayIds,
+) -> String {
+    display_ids.fallback_peer_name(peer_id, locale == Locale::Chinese)
 }
 
 #[cfg(test)]
@@ -737,9 +766,22 @@ mod tests {
         visible.candidates.push("192.0.2.1:4443".to_owned());
         visible.transport.phase = TransportPhaseView::Connecting;
         visible.transport.direction = Some(TransportDirectionView::Outbound);
-        assert_eq!(peer_display_name(Locale::Chinese, 1), "附近设备 1");
-        assert_eq!(peer_display_name(Locale::English, 2), "Nearby device 2");
-        assert!(!peer_display_name(Locale::English, 1).contains("abcd"));
+        let display_ids = moqcast_ui::v2::NearbyDisplayIds::resolve(
+            Some("00112233447c2a91"),
+            ["abcdef01237c2a92", "0123-abcd"],
+        );
+        assert_eq!(
+            peer_display_name(Locale::Chinese, "abcdef01237c2a92", &display_ids),
+            "附近设备 · 7C2A92"
+        );
+        assert_eq!(
+            peer_display_name(Locale::English, "abcdef01237c2a92", &display_ids),
+            "Nearby device · 7C2A92"
+        );
+        assert_eq!(
+            peer_display_name(Locale::English, "0123-abcd", &display_ids),
+            "Nearby device · 0123-abcd"
+        );
         assert_eq!(peer_status(Locale::English, &visible), "Connecting");
         assert_eq!(local_device_id_label(Locale::English), "This device ID");
         assert_eq!(remote_device_id_label(Locale::English), "Device ID");

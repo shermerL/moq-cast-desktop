@@ -812,7 +812,9 @@ pub(crate) async fn run(
                             VideoEvent::DecoderRejected { error, recoverable } => {
                                 video_tracks::reject(&mut excluded_tracks, &selection.name, &selection.config, recoverable);
                                 let has_alternative = video_tracks::candidate(&current_catalog.video, None, &excluded_tracks).is_some();
-                                anyhow::ensure!(has_alternative || video_tracks::can_recover(&excluded_tracks), "{error}");
+                                if !has_alternative && !video_tracks::can_recover(&excluded_tracks) {
+                                    return Err(video_tracks::exhausted_decoder(&current_catalog.video, &excluded_tracks, error, recoverable));
+                                }
                                 tracing::debug!(%error, recoverable, has_alternative, "decoder startup rejected; selecting another rendition or waiting for catalog");
                                 if let Some(mut task) = video_task.take() {
                                     // The owner has classified this failure; don't report it again on stop.
@@ -1004,7 +1006,7 @@ pub(crate) async fn run(
         loop_result
     }
     .await
-    .map_err(|error: anyhow::Error| error.to_string());
+    .map_err(video_tracks::watch_error);
 
     let interrupted = result.as_ref().ok().copied().flatten();
     let result = result.map(|_| ());

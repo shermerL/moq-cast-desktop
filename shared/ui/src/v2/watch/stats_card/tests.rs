@@ -14,6 +14,7 @@ struct Player {
     time: f64,
     screen: Rect,
     fullscreen: bool,
+    developer: bool,
     focused: bool,
     locale: PlayerInfoLocale,
     stopped: bool,
@@ -34,6 +35,7 @@ impl Player {
             time: 0.0,
             screen: Rect::from_min_size(Pos2::ZERO, size),
             fullscreen: false,
+            developer: false,
             focused: true,
             locale: PlayerInfoLocale::English,
             stopped: false,
@@ -43,6 +45,7 @@ impl Player {
     fn frame(&mut self, events: Vec<Event>) -> FullOutput {
         self.time += 0.01;
         let info = PlayerInfoSnapshot {
+            developer_mode: self.developer,
             stats: Some(&self.stats),
             requested_policy: Some("auto"),
             execution: Some("hardware"),
@@ -242,6 +245,7 @@ fn player_info_fits_the_stage_above_the_usable_toolbar() {
     ] {
         let mut player = Player::new(vec2(width, height));
         player.fullscreen = fullscreen;
+        player.developer = true;
         let initial = player.frame(vec![]);
         let info = icon_center(&player.ctx, &initial, "v2-icon-info-circle");
         player.click(info);
@@ -440,6 +444,7 @@ fn releasing_a_title_drag_over_stop_watching_keeps_playback_active() {
 #[test]
 fn escape_dismisses_info_then_card_then_fullscreen_and_card_pins_hud() {
     let mut p = Player::new(vec2(1040.0, 700.0));
+    p.developer = true;
     p.open();
     p.fullscreen = true;
     p.frame(vec![]);

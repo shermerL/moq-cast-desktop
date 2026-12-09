@@ -58,3 +58,5 @@ mod tests {
 		assert_send::<super::Sink>();
 	}
 }
+
+pub use producer::packet_config;

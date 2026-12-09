@@ -1,6 +1,6 @@
 [package]
 name = "moq-cast-desktop"
-version = "0.8.3"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -15,6 +15,8 @@ mdns-sd = { path = "../shared/vendor/mdns-sd" }
 libspa = { path = "vendor/libspa" }
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.151"
 uuid = { version = "=1.27.0", features = ["v4"] }
 moqcast-lan-state = { path = "../shared/lan-state" }
 anyhow = "1"
@@ -38,7 +40,6 @@ moq-video = { path = "vendor/moq-video", default-features = false, features = ["
 pipewire = "0.10"
 
 [dev-dependencies]
-serde_json = "1.0.151"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["macros", "test-util"] }
 zip = { version = "8.6.0", default-features = false }

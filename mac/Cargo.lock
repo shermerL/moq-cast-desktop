@@ -3229,7 +3229,7 @@ version = "0.1.0"
 
 [[package]]
 name = "moqcast-macos"
-version = "0.8.3"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3250,6 +3250,8 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
  "rfd",
+ "serde",
+ "serde_json",
  "thiserror 2.0.20",
  "tokio",
  "toml_edit",

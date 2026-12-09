@@ -1,7 +1,7 @@
 [package]
 name = "moqcast-macos"
 description = "Native macOS desktop application for MoQCast"
-version = "0.8.3"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -49,6 +49,8 @@ foundation = [
 ]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.151"
 uuid = { version = "=1.26.0", features = ["v4"], optional = true }
 moqcast-playback-stats = { path = "../shared/playback-stats", optional = true }
 moqcast-lan-state = { path = "../shared/lan-state" }

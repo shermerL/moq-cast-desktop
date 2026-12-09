@@ -54,6 +54,7 @@ pub(super) enum PlayerAction {
 }
 
 pub(super) struct PlayerView<'a> {
+    pub(super) developer_mode: bool,
     pub(super) stats: &'a moqcast_playback_stats::PlaybackStats,
     pub(super) locale: Locale,
     pub(super) generation: u64,
@@ -196,6 +197,7 @@ fn paint_status(ui: &mut egui::Ui, surface: Rect, locale: Locale, phase: MediaPh
 fn player_info_snapshot<'a>(view: &'a PlayerView<'a>, muted: bool) -> PlayerInfoSnapshot<'a> {
     let observed = moqcast_diagnostics::media::watch_record(view.generation);
     PlayerInfoSnapshot {
+        developer_mode: view.developer_mode,
         presentation: (view.texture.is_some()).then_some("wgpu"),
         requested_policy: observed.as_ref().map(|r| r.policy),
         execution: observed.as_ref().and_then(|r| r.execution()),

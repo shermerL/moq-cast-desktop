@@ -20,13 +20,25 @@ mod watch_session;
 mod app;
 mod audio;
 mod build_info;
+#[path = "../../shared/codec-probe/mod.rs"]
+pub mod codec_probe;
 mod diagnostics;
+#[cfg(target_os = "windows")]
+#[path = "../../shared/codec-probe/media.rs"]
+mod local_codec_media;
 mod media;
 mod playback;
 mod player;
 mod registry;
 mod remote;
 mod runtime;
+#[cfg(not(target_os = "windows"))]
+mod local_codec_media {
+    use crate::codec_probe::{Direction, Outcome};
+    pub fn check(_: crate::video_format::VideoFormat, _: Direction) -> Outcome {
+        Outcome::Unavailable("Platform media unavailable".into())
+    }
+}
 #[path = "../../shared/video-format.rs"]
 mod video_format;
 
@@ -61,6 +73,9 @@ struct Args {
 }
 
 fn main() -> Result<()> {
+    if codec_probe::dispatch()? {
+        return Ok(());
+    }
     let build = build_info::current();
     let diagnostics_config = match Paths::discover() {
         Ok(paths) => Config::new(paths, build).with_minimal_export_metadata(),

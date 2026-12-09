@@ -20,8 +20,8 @@ use self::view::{PeerPresentation, screen_availability};
 use crate::network::PeerSession;
 use crate::remote::ScreenAvailability;
 use crate::runtime::{
-    AppSnapshot, DiscoveryPhase, Generation, MediaOwner, MediaPhase, NearbyIssue, PeerSnapshot,
-    RuntimeOwner, RuntimePhase, SessionPhase, ShareAudioPhase,
+    AppSnapshot, DiscoveryPhase, Generation, MediaOwner, MediaPhase, NearbyIssue, RuntimeOwner,
+    RuntimePhase, SessionPhase, ShareAudioPhase,
 };
 
 const STORAGE_LOCALE: &str = "moqcast.macos.locale";
@@ -87,7 +87,7 @@ impl Locale {
 
 pub(crate) struct MoqCastApp {
     page: Page,
-    format: crate::video_format::VideoFormat,
+    format: media_diagnostics::FormatDraft,
     relay_ui: relay::Ui,
     locale: Locale,
     developer_mode: bool,
@@ -153,7 +153,7 @@ impl MoqCastApp {
         };
         Ok(Self {
             page: Page::Nearby,
-            format: Default::default(),
+            format: media_diagnostics::FormatDraft::load(context),
             relay_ui: relay::Ui::from_storage(context.storage),
             locale,
             developer_mode,
@@ -284,8 +284,11 @@ impl MoqCastApp {
         snapshot
             .media_peer
             .as_deref()
-            .and_then(|peer| snapshot.peers.get(peer))
-            .map(|peer| device_name(peer, self.locale))
+            .filter(|peer| snapshot.peers.contains_key(*peer))
+            .map(|peer_id| {
+                let display_ids = nearby_display_ids(snapshot);
+                device_name(peer_id, &display_ids, self.locale)
+            })
             .unwrap_or_else(|| self.text("附近设备", "Nearby device").to_owned())
     }
 
@@ -296,6 +299,7 @@ impl MoqCastApp {
         match self.player.show(
             ui,
             player::PlayerView {
+                developer_mode: self.developer_mode,
                 stats: &self.runtime.stats,
                 locale: self.locale,
                 generation: snapshot.media.generation().value(),
@@ -416,6 +420,12 @@ impl eframe::App for MoqCastApp {
         }
         self.update_playback_texture(&snapshot);
         let player_active = self.page == Page::Watch && Self::player_active(&snapshot);
+        self.format.check.tick(has_active_media(&snapshot));
+        if self.format.check.running() {
+            // The child can finish while the settings panel is closed and the UI is idle.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let fullscreen = self.player.reconcile_fullscreen(ui.ctx(), player_active);
         if fullscreen {
             egui::CentralPanel::default()
@@ -424,13 +434,26 @@ impl eframe::App for MoqCastApp {
             return;
         }
         let before = self.page;
-        if !matches!(self.page, Page::RelayShare | Page::ScreenShare)
-            || snapshot.media.phase() == MediaPhase::Sharing
-        {
-            self.format = Default::default();
-        }
+        self.format.reconcile(
+            matches!(self.page, Page::RelayShare | Page::ScreenShare),
+            snapshot.media_owner == Some(MediaOwner::Share)
+                && matches!(
+                    snapshot.media.phase(),
+                    MediaPhase::PreparingShare | MediaPhase::Sharing | MediaPhase::Stopping
+                ),
+            snapshot.failed_encoder,
+        );
         self.handle_shortcuts(ui.ctx());
         self.desktop_shell(ui, &snapshot);
+        if before != self.page && matches!(before, Page::RelayShare | Page::ScreenShare) {
+            self.format.reconcile(false, false, None);
+            if snapshot.failed_encoder.is_some()
+                && snapshot.media.phase() == MediaPhase::Idle
+                && snapshot.share_system_audio
+            {
+                self.command_error = !self.runtime.set_share_system_audio(false);
+            }
+        }
         // Leaving a source form abandons its outstanding system chooser. A late selection
         // from that form must not lock or change the other sharing destination.
         if self.picker_pending
@@ -443,6 +466,16 @@ impl eframe::App for MoqCastApp {
             self.picker_pending = false;
         }
         self.show_turn_off_nearby_confirmation(ui.ctx());
+        if std::mem::take(&mut self.format.open_requested) {
+            self.settings_open = true;
+        }
+        if self.format.check.dirty
+            && let Some(storage) = app_frame.storage_mut()
+        {
+            self.format.save(storage);
+            storage.flush();
+            self.format.check.dirty = false;
+        }
         self.relay_ui.memory.flush(app_frame.storage_mut());
         if self.diagnostics.show_window(ui.ctx(), self.locale) {
             self.settings_open = true;
@@ -450,6 +483,7 @@ impl eframe::App for MoqCastApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.format.save(storage);
         storage.set_string(
             "moqcast.macos.theme",
             match self.theme_preference {
@@ -665,11 +699,19 @@ fn system_audio_action_available(snapshot: &AppSnapshot) -> bool {
             .is_some_and(crate::publication::Selection::supports_system_audio)
 }
 
-fn device_name(peer: &PeerSnapshot, locale: Locale) -> String {
-    match locale {
-        Locale::Chinese => format!("附近设备 {}", peer.ordinal),
-        Locale::English => format!("Nearby device {}", peer.ordinal),
-    }
+fn nearby_display_ids(snapshot: &AppSnapshot) -> moqcast_ui::v2::NearbyDisplayIds {
+    moqcast_ui::v2::NearbyDisplayIds::resolve(
+        snapshot.local_peer_id.as_deref(),
+        snapshot.peers.keys().map(String::as_str),
+    )
+}
+
+fn device_name(
+    peer_id: &str,
+    display_ids: &moqcast_ui::v2::NearbyDisplayIds,
+    locale: Locale,
+) -> String {
+    display_ids.fallback_peer_name(peer_id, locale == Locale::Chinese)
 }
 
 fn remote_device_id_label(locale: Locale) -> &'static str {

@@ -846,3 +846,332 @@ fn relay_watch_directory_keeps_stop_and_has_one_return_for_the_current_owner() {
         }
     }
 }
+
+#[test]
+fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids() {
+    let (mut app, _commands) = fixture();
+    app.locale = Locale::Chinese;
+    app.local_device_name = "这台设备".into();
+    let mut s = AppSnapshot {
+        discovery: DiscoveryState::Ready,
+        local_peer_id: Some("00112233447c2a91".into()),
+        ..Default::default()
+    };
+    // Peer without friendly name (name == id, as produced by mDNS discovery)
+    s.peers.insert(
+        "aaaa00000012ab34".into(),
+        PeerSnapshot {
+            bandwidth: Default::default(),
+            name: "aaaa00000012ab34".into(),
+            endpoints: vec![],
+            fingerprint_pinned: true,
+            dial_role: DialRole::Inbound,
+            discovery: PeerDiscoveryState::Found,
+            transport: TransportState::Connected,
+            screen: ScreenAvailability::Available,
+        },
+    );
+    // Peer with friendly name: must keep short ID visible even in narrow viewport
+    s.peers.insert(
+        "cccc00000099ff00".into(),
+        PeerSnapshot {
+            bandwidth: Default::default(),
+            name: "会议室电脑".into(),
+            endpoints: vec![],
+            fingerprint_pinned: true,
+            dial_role: DialRole::Inbound,
+            discovery: PeerDiscoveryState::Found,
+            transport: TransportState::Waiting,
+            screen: ScreenAvailability::Unavailable,
+        },
+    );
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    ctx.set_theme(egui::Theme::Light);
+    let p = moqcast_ui::v2::Palette::new(false);
+
+    let idle = app.locale.media_idle();
+    for size in [egui::vec2(1040.0, 700.0), egui::vec2(680.0, 520.0)] {
+        let out = render(&ctx, &mut app, &s, size, vec![]);
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text == "本机")));
+        assert!(painted(&out, &format!("{idle} · 7C2A91")).is_positive());
+        assert!(painted(&out, "附近设备 · 12AB34").is_positive());
+        assert!(painted(&out, "会议室电脑").is_positive());
+        if size.x < 920.0 {
+            assert!(
+                out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.job.text.contains("99FF00"))),
+                "narrow Linux row with friendly name must preserve short ID"
+            );
+        } else {
+            assert!(painted(&out, "设备 ID: 99FF00").is_positive());
+        }
+
+        // Item 11: heading above list card
+        let heading = painted(&out, "附近设备");
+        let peer = painted(&out, "附近设备 · 12AB34");
+        let card = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == p.surface && r.rect.contains(peer.center()) => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("Nearby list card");
+        assert!(heading.bottom() <= card.top());
+
+        // Item 3: idle "关闭附近设备" uses Neutral border
+        let off_text = painted(&out, "关闭附近设备");
+        let off_rect = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && r.rect.contains(off_text.center())
+                        && r.rect.width() < 260.0 =>
+                {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .expect("Turn off Nearby rect");
+        assert_eq!(off_rect.stroke.color, p.neutral_border());
+    }
+
+    // Item 3: active Nearby sharing switches "关闭附近设备" to Danger
+    s.media = MediaState::Publishing;
+    let sharing_out = render(&ctx, &mut app, &s, egui::vec2(1040.0, 700.0), vec![]);
+    let off_text = painted(&sharing_out, "关闭附近设备");
+    let sharing_rect = sharing_out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.fill != egui::Color32::TRANSPARENT
+                    && r.rect.contains(off_text.center())
+                    && r.rect.width() < 260.0 =>
+            {
+                Some(r.clone())
+            }
+            _ => None,
+        })
+        .expect("active Turn off Nearby rect");
+    assert_eq!(sharing_rect.stroke.color, p.danger);
+    s.media = MediaState::Idle;
+
+    // Collision expands colliding local + peer rows to full ID while keeping others short
+    s.peers.insert(
+        "bbbb0000007c2a91".into(),
+        PeerSnapshot {
+            bandwidth: Default::default(),
+            name: "bbbb0000007c2a91".into(),
+            endpoints: vec![],
+            fingerprint_pinned: true,
+            dial_role: DialRole::Inbound,
+            discovery: PeerDiscoveryState::Found,
+            transport: TransportState::Connected,
+            screen: ScreenAvailability::Unavailable,
+        },
+    );
+    let col = render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    assert!(painted(&col, &format!("{idle} · 00112233447c2a91")).is_positive());
+    assert!(painted(&col, "附近设备 · bbbb0000007c2a91").is_positive());
+    assert!(painted(&col, "附近设备 · 12AB34").is_positive());
+
+    // Details dialog provides the full unmodified ID
+    app.selected_peer = Some("aaaa00000012ab34".into());
+    for _ in 0..2 {
+        render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    }
+    let details = render(&ctx, &mut app, &s, egui::vec2(680.0, 520.0), vec![]);
+    assert!(painted(&details, "aaaa00000012ab34").is_positive());
+}
+
+#[test]
+fn linux_relay_draft_uses_single_form_card_and_right_aligned_audio_switch() {
+    let (mut app, mut commands) = fixture();
+    app.page = Page::RelayShare;
+    app.locale = Locale::English;
+    app.relay_ui.prefix = "screen".into();
+    let mut s = AppSnapshot {
+        sources: SourceCatalog::Portal,
+        ..Default::default()
+    };
+    s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    theme::configure(&ctx);
+    let size = egui::vec2(1040.0, 760.0);
+    let run_at = |app: &mut MoqCastApp, snap: &AppSnapshot, time: f64, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |root| app.desktop_shell(root, snap),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    ctx.set_theme(egui::Theme::Light);
+    let p = moqcast_ui::v2::Palette::new(false);
+    let out = run_at(&mut app, &s, 0.0, vec![]);
+
+    let prefix = painted(&out, "Publication prefix");
+    let source = painted(&out, "Share source");
+    let audio_label = painted(&out, app.locale.system_audio());
+    let form_card = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.fill == p.surface
+                    && r.rect.contains(prefix.center())
+                    && r.rect.contains(source.center())
+                    && r.rect.contains(audio_label.center()) =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Linux Relay draft must place prefix, source, and encoding/audio in one card");
+    assert!(prefix.bottom() < source.top() && source.bottom() < audio_label.top());
+
+    let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+    let sw = tree
+        .nodes
+        .iter()
+        .map(|(_, node)| node)
+        .find(|node| {
+            node.role() == egui::accesskit::Role::CheckBox
+                && node.label() == Some(app.locale.system_audio())
+        })
+        .and_then(|node| node.bounds())
+        .expect("Linux Relay system audio switch bounds");
+    assert!((sw.x0 as f32) > audio_label.right());
+    assert!((sw.x1 as f32) > form_card.center().x);
+
+    // Item 21 B: Start sharing right-aligned to the form right edge
+    let start_label = painted(&out, "Start sharing");
+    let start_btn = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(r)
+                if r.rect.contains(start_label.center()) && r.rect.width() < 260.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .expect("Start sharing button rect");
+    assert!((start_btn.right() - form_card.right()).abs() <= 2.0);
+
+    // Item 22 B: enabled rest state uses soft cyan fill + accent text/border in light & dark
+    for dark in [false, true] {
+        ctx.set_theme(if dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        });
+        let p = moqcast_ui::v2::Palette::new(dark);
+        let base = if dark { 0.6 } else { 0.2 };
+        run_at(
+            &mut app,
+            &s,
+            base,
+            vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+        );
+        let themed = run_at(
+            &mut app,
+            &s,
+            base + 0.2,
+            vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+        );
+        let (btn_pos, btn_text_color) = themed
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Start sharing" => Some((
+                    t.galley.rect.translate(t.pos.to_vec2()).center(),
+                    t.galley.job.sections[0].format.color,
+                )),
+                _ => None,
+            })
+            .expect("enabled Start sharing label");
+        assert_eq!(btn_text_color, p.accent);
+        assert!(
+            themed.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Rect(r)
+                    if r.fill == p.soft
+                        && r.stroke.color == p.accent
+                        && r.rect.contains(btn_pos))),
+            "enabled Start sharing must use Primary soft fill and accent border (dark={dark})"
+        );
+    }
+
+    // Item 23 A: when no source is selected, hint appears only on hover and click never starts
+    ctx.set_theme(egui::Theme::Light);
+    s.sources = SourceCatalog::Ready(vec![]);
+    app.selected_source = None;
+    let disabled_out = run_at(
+        &mut app,
+        &s,
+        1.0,
+        vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+    );
+    assert!(
+        !disabled_out
+            .shapes
+            .iter()
+            .any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("Select a sharing source first"))),
+        "disabled hint must not be shown before hover"
+    );
+    let pos = start_btn.center();
+    run_at(&mut app, &s, 1.2, vec![egui::Event::PointerMoved(pos)]);
+    run_at(&mut app, &s, 2.2, vec![]);
+    let hovered = run_at(&mut app, &s, 2.25, vec![]);
+    assert!(
+        hovered.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("Select a sharing source first"))),
+        "hovering disabled Start sharing must display missing-source hint"
+    );
+    for pressed in [true, false] {
+        run_at(
+            &mut app,
+            &s,
+            2.3,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert!(
+        commands.try_recv().is_err(),
+        "clicking disabled Start sharing must not start"
+    );
+    let left = run_at(
+        &mut app,
+        &s,
+        2.8,
+        vec![egui::Event::PointerMoved(egui::pos2(8.0, 8.0))],
+    );
+    assert!(
+        !left.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.job.text.contains("Select a sharing source first"))),
+        "leaving disabled Start sharing must dismiss tooltip"
+    );
+}

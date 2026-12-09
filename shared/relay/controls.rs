@@ -197,12 +197,18 @@ impl Ui {
                 if ui
                     .horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            v2::action(
-                                ui,
+                            let action = Action {
                                 label,
-                                egui::vec2(144.0, 40.0),
-                                editable || phase == Phase::Connecting && self.pending.is_none(),
-                            )
+                                size: egui::vec2(144.0, 40.0),
+                                enabled: editable
+                                    || phase == Phase::Connecting && self.pending.is_none(),
+                                tone: ActionTone::Accent,
+                            };
+                            if phase == Phase::Connecting {
+                                action.show(ui)
+                            } else {
+                                action.show_relay_connect(ui)
+                            }
                             .clicked()
                         })
                         .inner
@@ -240,46 +246,37 @@ impl Ui {
             && !active
             && self.publish_pending.is_none()
             && self.watch_pending.is_none();
-        palette
-            .card()
-            .inner_margin(egui::Margin::symmetric(16, 5))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if (Action {
-                            label: text("断开", "Disconnect"),
-                            size: egui::vec2(84.0, 40.0),
-                            enabled: self.pending.is_none(),
-                            tone: ActionTone::Neutral,
-                        })
-                        .show(ui)
-                        .clicked()
-                        {
-                            if active && route.is_relay()
-                                || self.watch_pending.is_some()
-                                || self.publish_pending.is_some()
-                            {
-                                self.confirm_disconnect = Some(generation);
-                            } else {
-                                result =
-                                    Some(ActionRequest::Command(Command::Disconnect(generation)));
-                            }
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            StatusTone::Success.indicator(ui);
-                            ui.strong(text("已连接", "Connected"));
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&relay.server).color(palette.muted),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&relay.server);
-                        });
-                    })
-                });
-            });
+        v2::relay_connected_bar(
+            ui,
+            v2::RelayConnectedBar {
+                id: egui::Id::new("relay-connected-address-copy"),
+                status_label: text("已连接", "Connected"),
+                server: &relay.server,
+                copied_feedback: text("✓ 已复制到粘贴板", "✓ Copied to clipboard"),
+                copy_hint: text("点击复制服务器地址", "Click to copy server address"),
+                copy_a11y_label: text("复制 Relay 服务器地址", "Copy Relay server address"),
+            },
+            |ui| {
+                if (Action {
+                    label: text("断开", "Disconnect"),
+                    size: egui::vec2(84.0, 40.0),
+                    enabled: self.pending.is_none(),
+                    tone: ActionTone::Danger,
+                })
+                .show(ui)
+                .clicked()
+                {
+                    if active && route.is_relay()
+                        || self.watch_pending.is_some()
+                        || self.publish_pending.is_some()
+                    {
+                        self.confirm_disconnect = Some(generation);
+                    } else {
+                        result = Some(ActionRequest::Command(Command::Disconnect(generation)));
+                    }
+                }
+            },
+        );
         ui.add_space(10.0);
         let publication = match route {
             MediaRoute::Publishing { connection, path } if active && *connection == generation => {
@@ -473,9 +470,14 @@ impl Ui {
             enabled: editable,
             error: address_error,
         };
-        let (address, save) =
-            self.memory
-                .address_field(ui, chinese, field, &mut self.address, &self.fingerprint);
+        let (address, save) = self.memory.address_field(
+            ui,
+            chinese,
+            field,
+            &mut self.address,
+            &self.fingerprint,
+            self.pin_endpoint.as_ref(),
+        );
         if address.changed() {
             self.error = None;
         }
@@ -483,7 +485,15 @@ impl Ui {
             self.suppress_connect_gesture = true;
         }
         if save {
-            self.error = self.memory.save(&self.address, &self.fingerprint).err();
+            self.error = self
+                .memory
+                .save_form(
+                    &self.address,
+                    &mut self.fingerprint,
+                    &mut self.pin_endpoint,
+                    &mut self.pin_cleared,
+                )
+                .err();
         }
         let pin_set = !self.fingerprint.trim().is_empty()
             && moq_tokio::tls::parse_fingerprint(self.fingerprint.trim()).is_ok();
@@ -543,8 +553,8 @@ impl Ui {
                 ui,
                 StatusTone::Warning,
                 text(
-                    "服务器已更改，旧指纹已清除。请确认新服务器的证书设置后再连接。",
-                    "Server changed. The previous pin was cleared. Check certificate settings before connecting.",
+                    "服务器已更改，旧指纹已清除。请核对证书后再连接。",
+                    "Server changed. The old pin was cleared. Check the certificate before connecting.",
                 ),
             );
         }
@@ -724,5 +734,223 @@ mod tests {
         state.lifecycle.begin(Phase::Disconnected);
         assert!(!form.reconcile(&state, &MediaRoute::Nearby, false));
         assert!(form.watch_pending.is_none());
+    }
+
+    #[test]
+    fn relay_saved_label_skips_tab_and_connect_is_right_aligned_36pt_in_40pt_hit() {
+        #[derive(Default)]
+        struct MemStorage(std::collections::HashMap<String, String>);
+        impl eframe::Storage for MemStorage {
+            fn get_string(&self, k: &str) -> Option<String> {
+                self.0.get(k).cloned()
+            }
+            fn set_string(&mut self, k: &str, v: String) {
+                self.0.insert(k.into(), v);
+            }
+            fn remove_string(&mut self, k: &str) {
+                self.0.remove(k);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let ctx = egui::Context::default();
+        v2::install(&ctx);
+        let state = Snapshot::default();
+        let mut storage = MemStorage::default();
+        let mut form = Ui::from_storage(Some(&storage));
+        form.address = "https://relay.example".into();
+
+        // Click Save -> static "✓ 已保存" appears and storage saves the record
+        assert!(click(&mut form, &ctx, &state, "Save").is_none());
+        form.memory.flush(Some(&mut storage));
+        let (out_zh, _) = frame(&mut form, &ctx, &state, vec![], true);
+        assert!(
+            out_zh.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "✓ 已保存")
+            ),
+            "expected static ✓ 已保存 after saving"
+        );
+        let (out_en, _) = frame(&mut form, &ctx, &state, vec![], false);
+        assert!(
+            out_en.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "✓ Saved")
+            ),
+            "expected static ✓ Saved after saving"
+        );
+
+        // Tab from relay-address skips the saved label (focus moves directly to disclosure, not saved label)
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("relay-address")));
+        frame(&mut form, &ctx, &state, vec![], false);
+        assert!(ctx.memory(|m| m.has_focus(egui::Id::new("relay-address"))));
+        frame(
+            &mut form,
+            &ctx,
+            &state,
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            false,
+        );
+        let (after_tab, _) = frame(&mut form, &ctx, &state, vec![], false);
+        let focused = ctx.memory(|m| m.focused());
+        assert!(focused.is_some());
+        assert_ne!(focused, Some(egui::Id::new("relay-address")));
+        // Confirm saved label is not a focusable button in AccessKit
+        ctx.enable_accesskit();
+        let (ak_out, _) = frame(&mut form, &ctx, &state, vec![], false);
+        let ak = ak_out.platform_output.accesskit_update.unwrap();
+        assert!(
+            !ak.nodes.iter().any(|(_, n)| {
+                n.role() == egui::accesskit::Role::Button && n.label() == Some("✓ Saved")
+            }),
+            "saved state must not be a button"
+        );
+
+        // Connect button is right-aligned with 36pt visible outer frame
+        let connect_text = after_tab
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Connect" => {
+                    Some(t.galley.rect.translate(t.pos.to_vec2()))
+                }
+                _ => None,
+            })
+            .expect("Connect label");
+        let card_rect = after_tab
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() > 500.0 && r.rect.height() > 150.0 => {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .next()
+            .expect("Relay card rect");
+        assert!(
+            connect_text.center().x > card_rect.center().x,
+            "Connect must be right-aligned inside Relay form card"
+        );
+        let connect_box = after_tab
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Rect(r)
+                    if r.fill != egui::Color32::TRANSPARENT
+                        && r.rect.contains(connect_text.center())
+                        && r.rect.width() < 260.0 =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .expect("Connect button rect");
+        assert!(
+            (connect_box.height() - 36.0).abs() < 0.2,
+            "Relay Connect outer frame must be 36pt, got {:?}",
+            connect_box
+        );
+
+        // Editing to a different valid URL restores Save without updating stored record until clicked
+        form.address = "https://other.example".into();
+        let (edited, _) = frame(&mut form, &ctx, &state, vec![], false);
+        assert!(
+            edited
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Save")),
+            "editing to a new URL must restore Save button"
+        );
+        form.memory.flush(Some(&mut storage));
+        assert_eq!(
+            storage.0.get("moqcast.relay.server.v1").map(String::as_str),
+            Some("https://relay.example")
+        );
+        assert!(click(&mut form, &ctx, &state, "Save").is_none());
+        form.memory.flush(Some(&mut storage));
+        assert_eq!(
+            storage.0.get("moqcast.relay.server.v1").map(String::as_str),
+            Some("https://other.example")
+        );
+    }
+
+    #[test]
+    fn relay_connected_status_bar_uses_soft_tint_in_light_and_dark() {
+        for (dark, expected_fill) in [
+            (false, egui::Color32::from_rgb(0xe8, 0xf7, 0xf7)),
+            (true, egui::Color32::from_rgb(0x29, 0x3e, 0x3a)),
+        ] {
+            let ctx = egui::Context::default();
+            v2::install(&ctx);
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            let mut state = Snapshot::default();
+            state.lifecycle.begin(Phase::Connected);
+            state.server = "moqt://relay.example:4443".into();
+            let mut form = Ui::default();
+            let (out, _) = frame(&mut form, &ctx, &state, vec![], true);
+            let status_pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "已连接" => {
+                        Some(t.galley.rect.translate(t.pos.to_vec2()).center())
+                    }
+                    _ => None,
+                })
+                .expect("Connected label");
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == "moqt://relay.example:4443")),
+                "server address must remain visible"
+            );
+            let p = Palette::new(dark);
+            let (disconnect_pos, disconnect_color) = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == "断开" => Some((
+                        t.galley.rect.translate(t.pos.to_vec2()).center(),
+                        t.galley.job.sections[0].format.color,
+                    )),
+                    _ => None,
+                })
+                .expect("Disconnect action must remain visible");
+            assert_eq!(
+                disconnect_color, p.danger,
+                "idle Relay Disconnect text must use danger color (dark={dark})"
+            );
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(r)
+                        if r.fill == p.danger_soft
+                            && r.stroke.color == p.danger
+                            && r.rect.contains(disconnect_pos))),
+                "idle Relay Disconnect border/fill must use danger palette (dark={dark})"
+            );
+            assert!(
+                out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Rect(r) if r.fill == expected_fill && r.rect.contains(status_pos))),
+                "connected status bar must fill {expected_fill:?} (dark={dark})"
+            );
+            // Idle Disconnect must still disconnect immediately without confirmation.
+            let clicked = click(&mut form, &ctx, &state, "Disconnect");
+            assert!(
+                matches!(
+                    clicked,
+                    Some(ActionRequest::Command(Command::Disconnect(_)))
+                ),
+                "idle Relay Disconnect must still emit Disconnect directly"
+            );
+            assert!(form.confirm_disconnect.is_none());
+        }
     }
 }
