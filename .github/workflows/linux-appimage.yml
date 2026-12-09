@@ -6,6 +6,7 @@ on:
       - main
       - dev
     paths:
+      - ".github/scripts/check-ci-moq-source.py"
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
       - "shared/vendor/mdns-sd/**"
@@ -27,6 +28,7 @@ on:
       - ".github/workflows/linux-appimage.yml"
   pull_request:
     paths:
+      - ".github/scripts/check-ci-moq-source.py"
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
       - "shared/vendor/mdns-sd/**"
@@ -61,6 +63,8 @@ jobs:
         with:
           toolchain: 1.95.0
           components: clippy,rustfmt
+      - name: Check nested MoQ workspace source resolution
+        run: python3 .github/scripts/check-ci-moq-source.py
       - name: Verify shared LAN state policy
         shell: bash
         working-directory: shared/lan-state

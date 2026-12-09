@@ -62,6 +62,8 @@ Run the smallest relevant local checks before opening a pull request:
 
 Strict Clippy, release/package builds, and platform matrices belong in CI where the required toolchain and operating system are available.
 
+Native desktop CI uses Cargo's Git source for exact MoQ pins so workspace inheritance and nested packages resolve from the same checkout. Only the `f8215bc4` baseline needs a directory source: its retired editor submodule prevents a clean Cargo fetch. To exercise the helper locally with that pin, use a disposable `CARGO_HOME` and `RUNNER_TEMP`; the replacement is written to that Cargo home's config. `python3 .github/scripts/check-ci-moq-source.py` checks the normal Git path with a local nested workspace and no registry dependencies.
+
 Report evidence precisely. Source review and local checks, GitHub Actions, and real-device validation are separate evidence levels. If a check was not run, write `Not run` and explain why.
 
 ## Merging and releases
