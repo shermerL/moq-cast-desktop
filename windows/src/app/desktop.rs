@@ -6,13 +6,6 @@ impl MoqCastApp {
     pub(super) fn nearby_pending(&self) -> bool {
         self.nearby_turn_off_pending
     }
-    pub(super) fn nearby_session(s: &RuntimeSnapshot, peer: Option<&str>) -> (Option<String>, u64) {
-        (
-            s.local_id.clone(),
-            peer.and_then(|id| s.peers.get(id))
-                .map_or(s.media.generation, |peer| peer.transport.generation),
-        )
-    }
     pub(super) fn can_watch_target(&self, s: &RuntimeSnapshot, peer: &str, path: &str) -> bool {
         s.peers.contains_key(peer) && s.can_watch(path)
     }
@@ -29,11 +22,9 @@ impl MoqCastApp {
         Some((s.media.capture_sources.selected.clone()?, audio))
     }
     pub(super) fn request_media(&mut self, intent: MediaIntent) {
-        if let Some(intent) = self.offer_media(intent) {
-            self.dispatch_media(intent);
+        if !self.intent_valid(&intent, &self.snapshot) {
+            return;
         }
-    }
-    pub(super) fn dispatch_media(&mut self, intent: MediaIntent) {
         match intent {
             MediaIntent::Share {
                 destination,
@@ -42,7 +33,7 @@ impl MoqCastApp {
                 ..
             } => {
                 let sent = match destination {
-                    Destination::Nearby(..) => self.send(RuntimeCommand::ShareScreen {
+                    Destination::Nearby => self.send(RuntimeCommand::ShareScreen {
                         system_audio,
                         format,
                     }),
@@ -1180,11 +1171,7 @@ impl MoqCastApp {
         if self.settings_open {
             let response = v2::settings_dialog(ctx, |ui| {
                 if self.format.detail_open() {
-                    return self.format.detail(
-                        ui,
-                        self.locale == Locale::Chinese,
-                        self.developer_mode,
-                    );
+                    return self.format.detail(ui, self.locale == Locale::Chinese);
                 }
 
                 let close = v2::dialog_header(
@@ -1428,7 +1415,6 @@ mod tests {
             MoqCastApp {
                 page: Page::Nearby,
                 format: Default::default(),
-                first_use: Default::default(),
                 relay_ui: Default::default(),
                 nearby_system_audio: true,
                 relay_audio_opt_in: None,

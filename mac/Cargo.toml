@@ -1,5 +1,6 @@
 [package]
 name = "moqcast-macos"
+default-run = "moqcast-macos"
 description = "Native macOS desktop application for MoQCast"
 version = "0.9.0"
 edition = "2024"
@@ -12,6 +13,7 @@ build = "build.rs"
 moqcast-build-provenance = { path = "../shared/build-provenance" }
 
 [features]
+codec-check = ["app", "software-codecs"]
 software-codecs = ["moq-video/software-codecs"]
 default = ["app", "software-codecs"]
 app = [
@@ -91,3 +93,8 @@ mdns-sd = { path = "../shared/vendor/mdns-sd" }
 
 [patch."https://github.com/moq-dev/moq"]
 moq-video = { path = "../linux/vendor/moq-video" }
+
+[[bin]]
+name = "moqcast-codec-check"
+path = "../shared/codec-probe/main.rs"
+required-features = ["codec-check"]

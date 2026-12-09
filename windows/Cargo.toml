@@ -1,5 +1,6 @@
 [package]
 name = "moqcast-windows"
+default-run = "moqcast-windows"
 description = "Native Windows desktop application for MoQCast"
 version = "0.9.0"
 edition = "2024"
@@ -70,5 +71,11 @@ mdns-sd = { path = "../shared/vendor/mdns-sd" }
 moq-video = { path = "../linux/vendor/moq-video" }
 
 [features]
+codec-check = ["software-codecs"]
 default = ["software-codecs"]
 software-codecs = ["moq-video/software-codecs"]
+
+[[bin]]
+name = "moqcast-codec-check"
+path = "../shared/codec-probe/main.rs"
+required-features = ["codec-check"]

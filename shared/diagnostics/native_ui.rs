@@ -4,234 +4,74 @@ use moqcast_diagnostics::media;
 
 use crate::video_format::VideoFormat;
 
-/// Owns only the requested media action while its optional diagnostic dialog is open.
-#[derive(Default)]
-pub(crate) enum FirstUse<T> {
-    #[default]
-    Idle,
-    Prompt(T),
-    Checking(T),
+fn locale(chinese: bool) -> moqcast_ui::PlayerInfoLocale {
+    if chinese {
+        moqcast_ui::PlayerInfoLocale::Chinese
+    } else {
+        moqcast_ui::PlayerInfoLocale::English
+    }
 }
 
-impl<T> FirstUse<T> {
-    pub(crate) fn pending(&self) -> Option<&T> {
-        match self {
-            Self::Idle => None,
-            Self::Prompt(action) | Self::Checking(action) => Some(action),
-        }
-    }
+fn ui_format(format: VideoFormat) -> moqcast_ui::v2::codecs::CodecFormat {
+    moqcast_ui::v2::codecs::CodecFormat::from_label(format.label()).expect("canonical format")
+}
 
-    pub(crate) fn offer(&mut self, action: T, missing: bool) -> Option<T> {
-        if !matches!(self, Self::Idle) {
-            return None;
-        }
-        if missing {
-            *self = Self::Prompt(action);
-            None
-        } else {
-            Some(action)
-        }
-    }
-
-    pub(crate) fn poll(
-        &mut self,
-        ctx: &egui::Context,
-        chinese: bool,
-        developer: bool,
-        check: &mut crate::codec_probe::Check,
-        valid: impl FnOnce(&T) -> bool,
-    ) -> Option<T> {
-        use moqcast_ui::v2::{Action, ActionTone, Palette, dialog_header};
-        let (action, checking) = match self {
-            Self::Idle => return None,
-            Self::Prompt(action) => (action, false),
-            Self::Checking(action) => (action, true),
-        };
-        if !developer || !valid(action) {
-            if checking {
-                check.cancel("Original media request ended");
-            }
-            *self = Self::Idle;
-            return None;
-        }
-        if checking && !check.running() {
-            let Self::Checking(action) = std::mem::take(self) else {
-                unreachable!()
-            };
-            return check.finished().then_some(action);
-        }
-
-        enum Choice {
-            Wait,
-            Start,
-            Skip,
-            Cancel,
-        }
-        let text = |zh, en| if chinese { zh } else { en };
-        let modal = egui::Modal::new(egui::Id::new("first-local-codec-check"))
-            .frame(Palette::new(ctx.global_style().visuals.dark_mode).dialog())
-            .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 64.0).clamp(240.0, 440.0));
-                if dialog_header(ui, text("检测本机视频能力", "Check local video codecs"), text("关闭", "Close")).clicked() {
-                    return Choice::Cancel;
-                }
-                ui.label(if checking {
-                    text("正在检测本机编解码能力…", "Checking local video codecs…")
-                } else {
-                    text("检测这台电脑可用的硬件和软件编解码器，结果会保存在本机。", "Check the hardware and software codecs available on this computer. Results are saved locally.")
-                });
-                ui.add_space(12.0);
-                let mut choice = Choice::Wait;
-                ui.horizontal_wrapped(|ui| {
-                    let button = |ui: &mut egui::Ui, label, tone| Action {
-                        label, tone, enabled: true, size: egui::vec2(130.0, 40.0)
-                    }.show(ui).clicked();
-                    if checking {
-                        if button(ui, text("取消检测", "Cancel check"), ActionTone::Neutral) {
-                            choice = Choice::Cancel;
-                        }
-                    } else if button(ui, text("开始检测", "Start check"), ActionTone::Primary) {
-                        choice = Choice::Start;
-                    } else if button(ui, text("本次跳过", "Skip this time"), ActionTone::Neutral) {
-                        choice = Choice::Skip;
-                    }
-                });
-                choice
-            });
-        match if modal.should_close() {
-            Choice::Cancel
-        } else {
-            modal.inner
-        } {
-            Choice::Wait => None,
-            Choice::Cancel => {
-                if checking {
-                    check.cancel("Cancelled");
-                }
-                *self = Self::Idle;
-                None
-            }
-            Choice::Skip => {
-                let Self::Prompt(action) = std::mem::take(self) else {
-                    unreachable!()
-                };
-                Some(action)
-            }
-            Choice::Start => {
-                let Self::Prompt(action) = std::mem::take(self) else {
-                    unreachable!()
-                };
-                check.start();
-                if check.running() {
-                    *self = Self::Checking(action);
-                }
-                ctx.request_repaint();
-                None
-            }
-        }
-    }
+fn app_format(format: moqcast_ui::v2::codecs::CodecFormat) -> Option<VideoFormat> {
+    VideoFormat::FORMATS
+        .iter()
+        .copied()
+        .find(|candidate| candidate.label() == format.label())
 }
 
 #[derive(Default)]
 pub(crate) struct FormatDraft {
     default: VideoFormat,
     preference_dirty: bool,
-    developer: bool,
-    adapter: String,
     session: Option<VideoFormat>,
     // The terminal receipt visible before submitting this draft belongs to an older attempt.
     submitted: Option<(VideoFormat, Option<u64>)>,
     sharing_active: bool,
-    pub(crate) check: crate::codec_probe::Check,
     pub(crate) page: moqcast_ui::v2::codecs::SettingsSubpage,
-    panel: moqcast_ui::v2::codecs::CodecPanelState,
-    pub(crate) open_requested: bool,
 }
 
 impl FormatDraft {
     const KEY: &str = "moqcast.default-share-format";
 
-    pub(crate) fn load(ctx: &eframe::CreationContext<'_>, developer: bool) -> Self {
-        let storage = ctx.storage;
-        let adapter = ctx
-            .wgpu_render_state
-            .as_ref()
-            .map(|s| format!("{:?}", s.adapter.get_info()))
-            .unwrap_or_default();
+    pub(crate) fn load(ctx: &eframe::CreationContext<'_>) -> Self {
+        Self::from_storage(ctx.storage)
+    }
+
+    fn from_storage(storage: Option<&dyn eframe::Storage>) -> Self {
         let saved = storage.and_then(|store| store.get_string(Self::KEY));
         let default = VideoFormat::FORMATS
             .iter()
             .copied()
             .find(|format| Some(format.label()) == saved.as_deref())
             .unwrap_or_default();
-        let mut draft = Self {
+        Self {
             default,
-            adapter,
             ..Default::default()
-        };
-        draft.sync_mode(developer, storage);
-        draft
-    }
-
-    pub(crate) fn sync_mode(&mut self, developer: bool, storage: Option<&dyn eframe::Storage>) {
-        if developer == self.developer {
-            return;
-        }
-        self.developer = developer;
-        if developer {
-            self.check = crate::codec_probe::Check::load(storage, self.adapter.clone());
-        } else {
-            // Dropping the check reaps its probe child; the active media owner is independent.
-            self.check = Default::default();
         }
     }
 
     pub(crate) fn needs_save(&self) -> bool {
-        self.preference_dirty || (self.developer && self.check.dirty)
+        self.preference_dirty
     }
 
     pub(crate) fn mark_saved(&mut self) {
         self.preference_dirty = false;
-        self.check.dirty = false;
     }
 
-    pub(crate) fn save(&self, storage: &mut dyn eframe::Storage, developer: bool) {
-        if developer && self.developer && self.check.dirty {
-            self.check.save(storage);
-        }
+    pub(crate) fn save(&self, storage: &mut dyn eframe::Storage) {
         storage.set_string(Self::KEY, self.default.label().into());
     }
 
-    pub(crate) fn needs_share_check(&self, format: VideoFormat) -> bool {
-        self.developer
-            && !self
-                .check
-                .has_result(format, crate::codec_probe::Direction::Share)
-    }
-
-    pub(crate) fn needs_watch_check(&self, known_format: Option<VideoFormat>) -> bool {
-        use crate::codec_probe::Direction;
-        self.developer
-            && match known_format {
-                Some(format) => !self.check.has_result(format, Direction::Watch),
-                // Before catalog arrival any advertised format may be selected. A partial
-                // decode check cannot establish coverage of this broadcast.
-                None => VideoFormat::FORMATS
-                    .iter()
-                    .any(|f| !self.check.has_result(*f, Direction::Watch)),
-            }
-    }
-
-    fn selectable(&self) -> Vec<moqcast_ui::v2::codecs::CodecFormat> {
-        if self.developer {
-            self.check.selectable()
-        } else {
-            VideoFormat::FORMATS
-                .iter()
-                .copied()
-                .map(crate::codec_probe::panel::ui_format)
-                .collect()
-        }
+    fn selectable() -> Vec<moqcast_ui::v2::codecs::CodecFormat> {
+        VideoFormat::FORMATS
+            .iter()
+            .copied()
+            .map(ui_format)
+            .collect()
     }
 
     pub(crate) fn selected(&self) -> VideoFormat {
@@ -267,7 +107,6 @@ impl FormatDraft {
     }
 
     pub(crate) fn settings(&mut self, ui: &mut egui::Ui, chinese: bool) {
-        use crate::codec_probe::panel::{locale, ui_format};
         if moqcast_ui::v2::codecs::settings_entry_row(ui, locale(chinese), ui_format(self.default))
         {
             self.page = moqcast_ui::v2::codecs::SettingsSubpage::VideoCodecs;
@@ -280,19 +119,17 @@ impl FormatDraft {
         &mut self,
         ui: &mut egui::Ui,
         chinese: bool,
-        developer: bool,
     ) -> Option<moqcast_ui::v2::codecs::CodecAction> {
         use moqcast_ui::v2::codecs::*;
-        let selectable = self.selectable();
-        let view = self
-            .check
-            .view(chinese, developer, self.default, &selectable);
-        let action = settings_detail_view(ui, &view, &mut self.panel);
+        let action = settings_detail_view(
+            ui,
+            locale(chinese),
+            ui_format(self.default),
+            &Self::selectable(),
+        );
         match action {
-            Some(CodecAction::Start | CodecAction::Retest) if developer => self.check.start(),
-            Some(CodecAction::Cancel) => self.check.cancel("Cancelled"),
             Some(CodecAction::SelectDefault(f)) => {
-                if let Some(v) = crate::codec_probe::panel::app_format(f) {
+                if let Some(v) = app_format(f) {
                     self.default = v;
                     self.preference_dirty = true;
                 }
@@ -307,19 +144,11 @@ impl FormatDraft {
         receipt: Option<crate::video_format::FailedEncoder>,
         compatible_mode: bool,
     ) -> Option<moqcast_ui::v2::codecs::ShareFormatRecovery<'static>> {
-        use crate::codec_probe::Direction;
         use moqcast_ui::v2::codecs::ShareFormatRecovery;
-        let checked_unavailable =
-            self.developer && self.check.unavailable(self.selected(), Direction::Share);
         let text = |zh, en| if chinese { zh } else { en };
         let unavailable = |reason| {
-            if compatible_mode
-                && self.selected() != VideoFormat::H264
-                && (!self.developer || !self.check.unavailable(VideoFormat::H264, Direction::Share))
-            {
+            if compatible_mode && self.selected() != VideoFormat::H264 {
                 ShareFormatRecovery::FallbackToH264 { reason }
-            } else if self.developer {
-                ShareFormatRecovery::NoEncoder { reason }
             } else {
                 ShareFormatRecovery::CannotStart { reason }
             }
@@ -335,14 +164,6 @@ impl FormatDraft {
                 "本次开播未能打开所选格式的编码器。",
                 "The encoder for this format could not open for this share.",
             ))),
-            None if self.submitted.is_none() && checked_unavailable => {
-                Some(ShareFormatRecovery::NoEncoder {
-                    reason: text(
-                        "本机检测时未能打开所选编码器。",
-                        "The local check could not open this encoder.",
-                    ),
-                })
-            }
             None => None,
         }
     }
@@ -356,9 +177,8 @@ impl FormatDraft {
         compatible_mode: bool,
         can_retry: bool,
     ) -> bool {
-        use crate::codec_probe::panel::{app_format, locale, ui_format};
         use moqcast_ui::v2::codecs::*;
-        let selectable = self.selectable();
+        let selectable = Self::selectable();
         let view = ShareFormatView {
             locale: locale(chinese),
             default_format: ui_format(self.default),
@@ -380,10 +200,6 @@ impl FormatDraft {
                 self.session = Some(VideoFormat::H264);
             }
             Some(ShareFormatAction::RetryStart) => return true,
-            Some(ShareFormatAction::OpenDeviceCheck) => {
-                self.page = SettingsSubpage::VideoCodecs;
-                self.open_requested = true;
-            }
             _ => {}
         }
         false
@@ -500,7 +316,7 @@ pub(crate) fn incompatible_watch(
         }
     }
     Some(incompatible_watch_copy(
-        crate::codec_probe::panel::locale(chinese),
+        locale(chinese),
         &formats,
         if relay {
             WatchReturnOrigin::Relay
@@ -520,6 +336,11 @@ mod format_recovery_tests {
 
     impl eframe::Storage for TestStorage {
         fn get_string(&self, key: &str) -> Option<String> {
+            assert_eq!(
+                key,
+                FormatDraft::KEY,
+                "the desktop only reads its sharing preference"
+            );
             self.0.get(key).cloned()
         }
         fn set_string(&mut self, key: &str, value: String) {
@@ -532,45 +353,22 @@ mod format_recovery_tests {
     }
 
     #[test]
-    fn ordinary_session_ignores_detection_storage_and_keeps_user_preference() {
+    fn sharing_preferences_ignore_legacy_diagnostics() {
         let mut storage = TestStorage::default();
-        let key = "moqcast.local-codec-check.v2";
-        storage.0.insert(key.into(), "broken profile".into());
-        let mut draft = FormatDraft {
-            default: VideoFormat::H265,
-            ..Default::default()
-        };
-        draft.sync_mode(false, Some(&storage));
-        assert!(!draft.needs_share_check(VideoFormat::H265));
-        assert!(!draft.needs_watch_check(None));
-        draft.save(&mut storage, false);
-        assert_eq!(storage.0[key], "broken profile");
-        assert_eq!(storage.0[FormatDraft::KEY], "H.265");
-        draft.sync_mode(true, Some(&storage));
-        assert!(draft.needs_share_check(VideoFormat::H265));
-        assert!(draft.needs_watch_check(Some(VideoFormat::H265)));
-        assert!(!draft.check.running());
-        draft.sync_mode(false, Some(&storage));
-        assert!(!draft.needs_watch_check(Some(VideoFormat::H265)));
-        assert_eq!(storage.0[key], "broken profile");
-    }
-
-    #[test]
-    fn first_use_preserves_the_original_target_and_discards_withdrawn_requests() {
-        let mut gate = FirstUse::default();
-        assert_eq!(gate.offer("ordinary", false), Some("ordinary"));
-        assert!(gate.offer("original", true).is_none());
-        assert!(gate.offer("second", true).is_none());
-        assert_eq!(gate.pending(), Some(&"original"));
-        let result = gate.poll(
-            &egui::Context::default(),
-            false,
-            true,
-            &mut Default::default(),
-            |_| false,
+        let probe_key = "moqcast.local-codec-check.v2";
+        storage.0.insert(probe_key.into(), "broken profile".into());
+        assert_eq!(
+            FormatDraft::from_storage(Some(&storage)).selected(),
+            VideoFormat::H264
         );
-        assert_eq!(result, None);
-        assert!(gate.pending().is_none());
+        storage.0.insert(FormatDraft::KEY.into(), "H.265".into());
+        let draft = FormatDraft::from_storage(Some(&storage));
+        assert_eq!(draft.selected(), VideoFormat::H265);
+        assert!(draft.recovery(false, None, true).is_none());
+        assert_eq!(FormatDraft::selectable().len(), VideoFormat::FORMATS.len());
+        draft.save(&mut storage);
+        assert_eq!(storage.0[probe_key], "broken profile");
+        assert_eq!(storage.0[FormatDraft::KEY], "H.265");
     }
 
     #[test]
@@ -614,8 +412,6 @@ mod format_recovery_tests {
             draft.recovery(false, Some((8, Busy)), true),
             Some(Busy { .. })
         ));
-        assert!(!draft.needs_share_check(VideoFormat::H265));
-        assert!(!draft.needs_watch_check(None));
         assert_eq!(draft.selected(), VideoFormat::H265);
     }
 

@@ -1,5 +1,6 @@
 [package]
 name = "moq-cast-desktop"
+default-run = "moq-cast-desktop"
 version = "0.9.0"
 edition = "2024"
 rust-version = "1.95"
@@ -52,5 +53,11 @@ zbus = { version = "5", default-features = false }
 moqcast-build-provenance = { path = "../shared/build-provenance" }
 
 [features]
+codec-check = ["software-codecs"]
 default = ["software-codecs"]
 software-codecs = ["moq-video/software-codecs"]
+
+[[bin]]
+name = "moqcast-codec-check"
+path = "../shared/codec-probe/main.rs"
+required-features = ["codec-check"]

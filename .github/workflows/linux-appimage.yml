@@ -177,6 +177,10 @@ jobs:
         working-directory: linux
         run: cargo test --locked
 
+      - name: Test standalone codec check
+        working-directory: linux
+        run: cargo test --locked --features codec-check --bin moqcast-codec-check
+
       - name: Test Linux capture source policy
         working-directory: linux
         run: |

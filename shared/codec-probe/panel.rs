@@ -1,6 +1,5 @@
 //! Project measured cells into the shared native controls.
-use super::{Check, Direction, Interruption, Outcome, PATHS_PER_FORMAT, Trial};
-use crate::video_format::VideoFormat;
+use super::{Check, Interruption, Outcome, PATHS_PER_FORMAT, Trial};
 use moqcast_ui::{PlayerInfoLocale, v2::codecs::*};
 
 pub(crate) fn locale(chinese: bool) -> PlayerInfoLocale {
@@ -10,34 +9,10 @@ pub(crate) fn locale(chinese: bool) -> PlayerInfoLocale {
         PlayerInfoLocale::English
     }
 }
-pub(crate) fn ui_format(f: VideoFormat) -> CodecFormat {
-    CodecFormat::from_label(f.label()).expect("canonical format")
-}
-pub(crate) fn app_format(f: CodecFormat) -> Option<VideoFormat> {
-    VideoFormat::FORMATS
-        .iter()
-        .copied()
-        .find(|v| v.label() == f.label())
-}
 const SPEC: &str = "1920 × 1080 · 30 fps · 8-bit 4:2:0";
 
 impl Check {
-    pub(crate) fn selectable(&self) -> Vec<CodecFormat> {
-        VideoFormat::FORMATS
-            .iter()
-            .copied()
-            .filter(|f| !self.unavailable(*f, Direction::Share))
-            .map(ui_format)
-            .collect()
-    }
-
-    pub(crate) fn view<'a>(
-        &'a self,
-        chinese: bool,
-        developer: bool,
-        default: VideoFormat,
-        selectable: &'a [CodecFormat],
-    ) -> CodecCapabilitiesView<'a> {
+    pub(crate) fn view(&self, chinese: bool) -> CodecCapabilitiesView<'_> {
         let state = if self.running() {
             CodecProbeState::Running(CodecProbeProgress {
                 current: CodecCellId {
@@ -49,7 +24,7 @@ impl Check {
                     },
                 },
                 completed: self.index as u8,
-                total: (VideoFormat::FORMATS.len() * PATHS_PER_FORMAT) as u8,
+                total: (CodecFormat::ALL.len() * PATHS_PER_FORMAT) as u8,
             })
         } else if self.cancelled {
             CodecProbeState::Cancelled
@@ -64,13 +39,11 @@ impl Check {
         };
         let rows = std::array::from_fn(|i| CodecRowView {
             format: CodecFormat::ALL[i],
-            encode: self.cell(i * 2, chinese, developer),
-            decode: self.cell(i * 2 + 1, chinese, developer),
+            encode: self.cell(i * 2, chinese),
+            decode: self.cell(i * 2 + 1, chinese),
         });
         CodecCapabilitiesView {
             locale: locale(chinese),
-            default_format: ui_format(default),
-            selectable_formats: selectable,
             target_spec: if chinese {
                 "1080p30 · 本机短测"
             } else {
@@ -79,11 +52,9 @@ impl Check {
             target_fps: Some(30),
             probe: state,
             rows,
-            session_busy: self.busy,
-            developer_mode: developer,
         }
     }
-    fn cell(&self, index: usize, chinese: bool, developer: bool) -> CodecCellView<'_> {
+    fn cell(&self, index: usize, chinese: bool) -> CodecCellView<'_> {
         use CodecCapabilityStatus as S;
         let text = |zh, en| if chinese { zh } else { en };
         let path_start = index * 2;
@@ -108,15 +79,32 @@ impl Check {
         };
         let status = active.status;
         let reason = match status {
-            S::Passed => text(
-                "短测出帧并达到 30 fps。",
-                "Produced verified frames at 30 fps in this short check.",
-            ),
+            S::Passed => match (hardware.status, software.status) {
+                (S::Passed, S::Passed) => text(
+                    "硬件和软件路径均达到短测目标 30 fps。",
+                    "Both hardware and software met the 30 fps target in this check.",
+                ),
+                (S::Passed, _) => text(
+                    "硬件路径达到短测目标 30 fps。",
+                    "The hardware path met the 30 fps target in this check.",
+                ),
+                _ => text(
+                    "软件路径达到短测目标 30 fps。",
+                    "The software path met the 30 fps target in this check.",
+                ),
+            },
             S::BelowTarget => text(
                 "已出帧，本次短测低于目标帧率。",
                 "Produced verified frames below the target rate.",
             ),
-            S::Unavailable => text("两种路径均不可用。", "Neither path is available."),
+            S::Unavailable if index.is_multiple_of(2) => text(
+                "本次检测未找到 MoQCast 可用的编码路径。",
+                "This check found no usable MoQCast encoding path.",
+            ),
+            S::Unavailable => text(
+                "本次检测未找到 MoQCast 可用的解码路径。",
+                "This check found no usable MoQCast decoding path.",
+            ),
             S::Busy => text("编解码器暂时被占用。", "The codec is temporarily busy."),
             S::Incomplete => text("本项结果尚未确认。", "This check has no confirmed result."),
             S::Recheck => text(
@@ -136,7 +124,7 @@ impl Check {
                     spec: SPEC,
                 }),
             developer: None,
-            paths: developer.then_some([hardware, software]),
+            paths: Some([hardware, software]),
         }
     }
 

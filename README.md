@@ -71,7 +71,7 @@ On Linux with X11 and multiple monitors, stop sharing before connecting, disconn
 
 ## Quick start
 
-New installations share H.264 by default. In Settings you can save a different default, or choose a format just for the current share. The player selects its decoder automatically. Developer mode adds optional local tests for hardware and software encoding and decoding.
+New installations share H.264 by default. In Settings you can save a different default, or choose a format just for the current share. The player selects its decoder automatically. When sharing or watching, MoQCast tries hardware first, then an available software backend for the same format. You can start a session with a fresh installation.
 
 ### Nearby
 
@@ -157,6 +157,12 @@ Linux:
 ```bash
 cd linux
 cargo run --locked --release
+```
+
+For a separate diagnostic window, run the following command from the same platform directory with the same native build dependencies. The standalone tool uses synthetic video to test this build's encoding and decoding paths. Its saved results are private to the tool. To test one path and print JSON, append `-- --local-codec-check H.265 decode hardware`.
+
+```bash
+cargo run --locked --release --features codec-check --bin moqcast-codec-check
 ```
 
 `main` is the stable and release line, using a fixed upstream MoQ `main` baseline. `dev` is reserved for development based on upstream MoQ `dev`.

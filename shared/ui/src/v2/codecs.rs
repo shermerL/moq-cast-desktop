@@ -2,7 +2,8 @@
 //!
 //! This module provides business-neutral `egui` presentation primitives shared by the
 //! macOS, Windows, and Linux desktop shells. Platform crates retain ownership of
-//! persisted storage, probe subprocesses, active media sessions, and navigation state.
+//! their sharing preferences, active media sessions and navigation state. The
+//! standalone checker owns its measurements, subprocesses and storage.
 
 use crate::PlayerInfoLocale;
 use egui::{
@@ -161,9 +162,7 @@ pub struct CodecLastValid<'a> {
     pub spec: &'a str,
 }
 
-/// Technical probe telemetry shown only when `developer_mode` is enabled.
-///
-/// Ordinary mode never reads or paints any field from this struct.
+/// Technical measurements shown in the standalone codec checker.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CodecDeveloperDetails<'a> {
     /// Actual backend observed by the probe (for example `"VideoToolbox"`, `"libaom"`).
@@ -212,7 +211,7 @@ pub struct CodecCellView<'a> {
     pub reason: &'a str,
     /// Preserved last valid result kept separate from running, busy, cancelled, or stale states.
     pub last_valid: Option<CodecLastValid<'a>>,
-    /// Developer-only technical telemetry, ignored unless `developer_mode == true`.
+    /// Measurements from the standalone checker when per-path results are unavailable.
     pub developer: Option<CodecDeveloperDetails<'a>>,
     /// Separate hardware and software results, in that order.
     pub paths: Option<[CodecPathView<'a>; 2]>,
@@ -328,18 +327,11 @@ impl Default for CodecPanelState {
     }
 }
 
-/// Read-only view model for the Settings → Video Codecs detail view.
+/// Read-only measurements displayed by the standalone codec checker.
 #[derive(Clone, Copy, Debug)]
 pub struct CodecCapabilitiesView<'a> {
     /// Active UI language.
     pub locale: PlayerInfoLocale,
-    /// Saved default sharing format (persisted by platform `FormatDraft`).
-    pub default_format: CodecFormat,
-    /// Formats selectable as the default sharing format.
-    ///
-    /// Pass `&CodecFormat::ALL` when all five formats are selectable; an empty slice
-    /// means no formats are currently selectable and disables the selector.
-    pub selectable_formats: &'a [CodecFormat],
     /// Target specification label displayed beside the table header (for example `"1080p · 30 fps"`).
     pub target_spec: &'a str,
     /// Optional target FPS used for concise below-target cell labels (for example `Some(30)`).
@@ -348,14 +340,6 @@ pub struct CodecCapabilitiesView<'a> {
     pub probe: CodecProbeState,
     /// Fixed five-format rows in product order: `[H.264, H.265, AV1, VP8, VP9]`.
     pub rows: [CodecRowView<'a>; 5],
-    /// True when the application currently owns an active share or watch session.
-    ///
-    /// Prevents starting a probe that could contend with or interrupt the active session.
-    pub session_busy: bool,
-    /// Mirrors the application's existing Developer Mode switch.
-    ///
-    /// Controls visibility of technical details only; never exposes a watch decoder selector.
-    pub developer_mode: bool,
 }
 
 /// Explicit user actions emitted by the Settings → Video Codecs view.
@@ -367,6 +351,11 @@ pub enum CodecAction {
     CloseDialog,
     /// Save a new default sharing format (applies to the next session).
     SelectDefault(CodecFormat),
+}
+
+/// Actions issued by the standalone checker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeAction {
     /// Start an initial local capability check.
     Start,
     /// Re-run local capability check after completion, cancellation, or stale cache.
@@ -387,7 +376,7 @@ pub struct DetailHeaderResponse {
 /// Optional start-failure recovery banner shown inside [`share_format_picker`] (D3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareFormatRecovery<'a> {
-    /// Selected encoder could not start while H.264 fallback is confirmed available.
+    /// Selected encoder could not start; the user may try H.264 for this session.
     FallbackToH264 {
         /// Short user-facing reason while preserving the current draft.
         reason: &'a str,
@@ -400,11 +389,6 @@ pub enum ShareFormatRecovery<'a> {
     /// No encoder opened for this format during an ordinary media session.
     CannotStart {
         /// Localized explanation, without diagnostic actions.
-        reason: &'a str,
-    },
-    /// No usable encoder path; user can open Settings → Video Codecs.
-    NoEncoder {
-        /// Short user-facing reason.
         reason: &'a str,
     },
 }
@@ -440,8 +424,6 @@ pub enum ShareFormatAction {
     UseH264ForSession,
     /// Retry starting share with the preserved draft.
     RetryStart,
-    /// Open Settings → Video Codecs to inspect local capabilities.
-    OpenDeviceCheck,
 }
 
 /// Origin surface for watch incompatible return action.
@@ -718,13 +700,14 @@ struct DetailJumpState {
 
 /// Complete Video Codecs subpage designed to live directly inside [`super::settings_dialog`].
 ///
-/// Keeps the back/close header pinned while the body scrolls independently with a reserved gutter.
+/// Changing the default affects future shares, regardless of diagnostic results.
 pub fn settings_detail_view(
     ui: &mut Ui,
-    view: &CodecCapabilitiesView<'_>,
-    state: &mut CodecPanelState,
+    locale: PlayerInfoLocale,
+    default_format: CodecFormat,
+    selectable: &[CodecFormat],
 ) -> Option<CodecAction> {
-    let header = settings_detail_header(ui, view.locale);
+    let header = settings_detail_header(ui, locale);
     let mut action = if header.close {
         Some(CodecAction::CloseDialog)
     } else if header.back {
@@ -742,15 +725,68 @@ pub fn settings_detail_view(
         action = Some(CodecAction::Back);
     }
 
+    let p = Palette::for_ui(ui);
+    ui.spacing_mut().item_spacing.y = 8.0;
+    // 1. Default sharing format (D3 + Item 31 B)
+    let mut chosen_default = default_format;
+    let empty_label = text(locale, "无可用格式", "No available format");
+    settings_row(
+        ui,
+        text(locale, "默认共享格式", "Default sharing format"),
+        |ui| {
+            let can_select = !selectable.is_empty();
+            let selected_text = if can_select {
+                chosen_default.label()
+            } else {
+                empty_label
+            };
+            let combo_w = codec_select_width(ui, selectable, empty_label);
+            ui.add_enabled_ui(can_select, |ui| {
+                select_with_width(
+                    ui,
+                    ComboBox::from_id_salt("v2-default-share-codec").selected_text(selected_text),
+                    combo_w,
+                    |ui| {
+                        for &fmt in selectable {
+                            ui.selectable_value(&mut chosen_default, fmt, fmt.label());
+                        }
+                    },
+                );
+            });
+        },
+    );
+    if action.is_none() && !selectable.is_empty() && chosen_default != default_format {
+        action = Some(CodecAction::SelectDefault(chosen_default));
+    }
+
+    ui.add(
+        egui::Label::new(
+            RichText::new(text(
+                locale,
+                "自动保存，下一场 Nearby 与 Relay 共享生效。开播前可临时改为仅本场。",
+                "Saved automatically for the next Nearby or Relay share. Can be overridden per session.",
+            ))
+            .size(12.5)
+            .color(p.muted),
+        )
+        .wrap(),
+    );
+
+    action
+}
+
+/// Displays the standalone codec check, its per-path results and selected cell.
+/// Running the check never changes the default or current sharing format.
+pub fn probe_view(
+    ui: &mut Ui,
+    view: &CodecCapabilitiesView<'_>,
+    state: &mut CodecPanelState,
+) -> Option<ProbeAction> {
     let jump_id = ui.make_persistent_id("v2-codecs-detail-jump-state");
     let mut jump = ui.ctx().data(|data| {
         data.get_temp::<DetailJumpState>(jump_id)
             .unwrap_or_default()
     });
-    if action.is_some() {
-        jump = DetailJumpState::default();
-    }
-
     let full_body_top = ui.cursor().top();
     let full_body_height = ui.available_height().max(0.0);
     let full_body_bottom = full_body_top + full_body_height;
@@ -761,7 +797,6 @@ pub fn settings_detail_view(
         full_body_height.max(80.0)
     };
 
-    let mut detail_rect = Rect::NOTHING;
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt("v2-codecs-detail-scroll")
         .auto_shrink([false, true])
@@ -769,13 +804,8 @@ pub fn settings_detail_view(
     if let Some(target_y) = jump.pending_scroll_y.take() {
         scroll = scroll.vertical_scroll_offset(target_y);
     }
-    let scroll_output = scroll.show(ui, |ui| {
-        let (body_action, card_rect) = capabilities_body_with_detail_rect(ui, view, state);
-        detail_rect = card_rect;
-        if action.is_none() {
-            action = body_action;
-        }
-    });
+    let scroll_output = scroll.show(ui, |ui| capabilities_body_with_detail_rect(ui, view, state));
+    let (action, detail_rect) = scroll_output.inner;
 
     let viewport_top = scroll_output.inner_rect.top();
     let detail_content_y =
@@ -792,7 +822,7 @@ pub fn settings_detail_view(
         && detail_starts_below_top
         && can_scroll_further;
 
-    if view.developer_mode && jump.show_bar && action.is_none() {
+    if jump.show_bar && action.is_none() {
         let p = Palette::for_ui(ui);
         let sep_rect = ui.available_rect_before_wrap();
         ui.painter().line_segment(
@@ -849,120 +879,14 @@ pub fn settings_detail_view(
     action
 }
 
-/// Renders the scrollable body of Settings → Video Codecs:
-/// 1. Default sharing format selector (D3, auto-saved for next session)
-/// 2. Device capabilities header (`1080p · 30 fps` + Start/Cancel/Retest)
-/// 3. Active-session contention guard notice (when `session_busy == true`)
-/// 4. Read-only clickable 5×2 capability matrix (`H.264`, `H.265`, `AV1`, `VP8`, `VP9`)
-/// 5. Selected cell detail card (ordinary reason + last valid + developer-only telemetry)
-pub fn capabilities_body(
-    ui: &mut Ui,
-    view: &CodecCapabilitiesView<'_>,
-    state: &mut CodecPanelState,
-) -> Option<CodecAction> {
-    capabilities_body_with_detail_rect(ui, view, state).0
-}
-
 fn capabilities_body_with_detail_rect(
     ui: &mut Ui,
     view: &CodecCapabilitiesView<'_>,
     state: &mut CodecPanelState,
-) -> (Option<CodecAction>, Rect) {
+) -> (Option<ProbeAction>, Rect) {
     let p = Palette::for_ui(ui);
-    let locale = view.locale;
-    let mut action = None;
-
     ui.spacing_mut().item_spacing.y = 8.0;
-
-    // 1. Default sharing format (D3 + Item 31 B)
-    let selectable = view.selectable_formats;
-    let mut chosen_default = view.default_format;
-    let empty_label = text(locale, "无可用格式", "No available format");
-    settings_row(
-        ui,
-        text(locale, "默认共享格式", "Default sharing format"),
-        |ui| {
-            let can_select = !selectable.is_empty();
-            let selected_text = if can_select {
-                chosen_default.label()
-            } else {
-                empty_label
-            };
-            let combo_w = codec_select_width(ui, selectable, empty_label);
-            ui.add_enabled_ui(can_select, |ui| {
-                select_with_width(
-                    ui,
-                    ComboBox::from_id_salt("v2-default-share-codec").selected_text(selected_text),
-                    combo_w,
-                    |ui| {
-                        for &fmt in selectable {
-                            ui.selectable_value(&mut chosen_default, fmt, fmt.label());
-                        }
-                    },
-                );
-            });
-        },
-    );
-    if !selectable.is_empty() && chosen_default != view.default_format {
-        action = Some(CodecAction::SelectDefault(chosen_default));
-    }
-
-    ui.add(
-        egui::Label::new(
-            RichText::new(text(
-                locale,
-                "自动保存，下一场 Nearby 与 Relay 共享生效。开播前可临时改为仅本场。",
-                "Saved automatically for the next Nearby or Relay share. Can be overridden per session.",
-            ))
-            .size(12.5)
-            .color(p.muted),
-        )
-        .wrap(),
-    );
-
-    if !view.developer_mode {
-        return (action, Rect::NOTHING);
-    }
-
-    if let Some(default_row) = view.rows.iter().find(|r| r.format == view.default_format)
-        && matches!(
-            default_row.encode.status,
-            CodecCapabilityStatus::Unavailable | CodecCapabilityStatus::Recheck
-        )
-    {
-        let keep_note = match locale {
-            PlayerInfoLocale::Chinese => format!(
-                "已保留所选格式 {}；下次开播前将按当前本机能力核验。",
-                view.default_format.label()
-            ),
-            PlayerInfoLocale::English => format!(
-                "{} is kept and will be verified against current device capability before sharing.",
-                view.default_format.label()
-            ),
-        };
-        ui.add(egui::Label::new(RichText::new(keep_note).size(12.5).color(p.warning)).wrap());
-    }
-
-    ui.add_space(2.0);
-
-    // 2. Device capabilities header & probe action (D2)
-    let probe_action = paint_capabilities_header(ui, view, p);
-    if action.is_none() {
-        action = probe_action;
-    }
-
-    // Active-session contention warning: never interrupts active share/watch
-    if view.session_busy {
-        notice(
-            ui,
-            StatusTone::Warning,
-            text(
-                locale,
-                "当前正在共享或观看，可能争用编解码资源；请结束本场后再检测。",
-                "An active share or watch session may contend for codec resources. Stop the session before checking.",
-            ),
-        );
-    }
+    let action = paint_capabilities_header(ui, view, p);
 
     // 3. 5×2 read-only clickable capability grid (D2)
     paint_capability_table(ui, view, state, p);
@@ -1099,13 +1023,6 @@ fn paint_share_recovery_notice(
             ActionTone::Neutral,
             ShareFormatAction::RetryStart,
         ),
-        ShareFormatRecovery::NoEncoder { reason } => (
-            StatusTone::Error,
-            reason,
-            text(locale, "查看本机检测", "View device check"),
-            ActionTone::Neutral,
-            ShareFormatAction::OpenDeviceCheck,
-        ),
     };
 
     let mut emitted = None;
@@ -1157,14 +1074,18 @@ fn paint_capabilities_header(
     ui: &mut Ui,
     view: &CodecCapabilitiesView<'_>,
     p: Palette,
-) -> Option<CodecAction> {
+) -> Option<ProbeAction> {
     let locale = view.locale;
     let mut action = None;
 
-    let heading = text(locale, "本机能力", "Device capabilities");
+    let heading = text(
+        locale,
+        "MoQCast 编解码检测（Beta）",
+        "MoQCast codec check (Beta)",
+    );
     let spec_text = view.target_spec.trim();
 
-    let (btn_label, btn_tone, btn_enabled, btn_action, progress_text) = match view.probe {
+    let (btn_label, btn_tone, btn_action, progress_text) = match view.probe {
         CodecProbeState::Running(prog) => {
             let step = prog.completed.min(prog.total);
             let prog_str = format!(
@@ -1177,23 +1098,20 @@ fn paint_capabilities_header(
             (
                 text(locale, "取消", "Cancel"),
                 ActionTone::Neutral,
-                true,
-                CodecAction::Cancel,
+                ProbeAction::Cancel,
                 Some(prog_str),
             )
         }
         CodecProbeState::Idle => (
-            text(locale, "检测本机", "Check this device"),
+            text(locale, "开始检测", "Run check"),
             ActionTone::Primary,
-            !view.session_busy,
-            CodecAction::Start,
+            ProbeAction::Start,
             None,
         ),
         CodecProbeState::Completed | CodecProbeState::Cancelled => (
             text(locale, "重新检测", "Check again"),
             ActionTone::Primary,
-            !view.session_busy,
-            CodecAction::Retest,
+            ProbeAction::Retest,
             None,
         ),
     };
@@ -1242,12 +1160,6 @@ fn paint_capabilities_header(
         + 2.0 * ui.spacing().button_padding.x;
 
     let stacked = ui.available_width() < heading_galley.size().x + spec_w + btn_min_w + 24.0;
-    let busy_tip = text(
-        locale,
-        "当前正在共享或观看，请结束本场后再检测。",
-        "Stop the active share or watch session before checking.",
-    );
-
     if stacked {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
@@ -1271,11 +1183,10 @@ fn paint_capabilities_header(
             let resp = (Action {
                 label: btn_label,
                 size: vec2(96.0, 40.0),
-                enabled: btn_enabled,
+                enabled: true,
                 tone: btn_tone,
             })
-            .show(ui)
-            .on_disabled_hover_text(busy_tip);
+            .show(ui);
             if resp.clicked() {
                 action = Some(btn_action);
             }
@@ -1301,11 +1212,10 @@ fn paint_capabilities_header(
                     let resp = (Action {
                         label: btn_label,
                         size: vec2(96.0, 40.0),
-                        enabled: btn_enabled,
+                        enabled: true,
                         tone: btn_tone,
                     })
-                    .show(ui)
-                    .on_disabled_hover_text(busy_tip);
+                    .show(ui);
                     if resp.clicked() {
                         action = Some(btn_action);
                     }
@@ -1828,42 +1738,39 @@ fn paint_cell_detail_card(
             let footer_note = match selected.direction {
                 CodecDirection::WatchDecode => text(
                     locale,
-                    "查询结果只读；观看时应用会自动选择本机可解轨道，无需手动挑选解码器。",
-                    "Read-only result; playback automatically selects a compatible track and decoder.",
+                    "观看时，MoQCast 会为可播放的视频轨自动选择解码器。",
+                    "MoQCast automatically selects a decoder for a compatible video track.",
                 ),
                 CodecDirection::ShareEncode => text(
                     locale,
-                    "查询结果只读；若默认格式无法开播，会保留草稿并提示改用可用格式。",
-                    "Read-only result; if the default format cannot start, your draft is preserved with recovery.",
+                    "若默认格式无法开播，MoQCast 会保留草稿并提示改用其他格式。",
+                    "If the default format cannot start, MoQCast keeps your draft and offers another format.",
                 ),
             };
             ui.add(egui::Label::new(RichText::new(footer_note).size(12.0).color(p.muted)).wrap());
 
-            // Developer-only telemetry block (strictly gated on view.developer_mode — D4)
-            if view.developer_mode {
-                ui.add_space(2.0);
-                let sep_rect = ui.available_rect_before_wrap();
-                ui.painter().line_segment(
-                    [sep_rect.left_top(), pos2(sep_rect.right(), sep_rect.top())],
-                    Stroke::new(1.0, p.border),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(text(locale, "开发者详情", "Developer details"))
-                        .size(12.0)
-                        .variation(b"wght", 600.0)
-                        .color(p.accent),
-                );
-                if let Some(paths) = cell.paths {
-                    let labels = [text(locale, "硬件", "Hardware"), text(locale, "软件", "Software")];
-                    for (label, path) in labels.into_iter().zip(paths) {
-                        let status = path.status.short_label(locale, view.target_fps);
-                        ui.strong(format!("{label} · {status}"));
-                        paint_developer_rows(ui, locale, Some(path.developer), p);
-                    }
-                } else {
-                    paint_developer_rows(ui, locale, cell.developer, p);
+            ui.add_space(2.0);
+            let sep_rect = ui.available_rect_before_wrap();
+            ui.painter().line_segment(
+                [sep_rect.left_top(), pos2(sep_rect.right(), sep_rect.top())],
+                Stroke::new(1.0, p.border),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(text(locale, "开发者详情", "Developer details"))
+                    .size(12.0)
+                    .variation(b"wght", 600.0)
+                    .color(p.accent),
+            );
+            if let Some(paths) = cell.paths {
+                let labels = [text(locale, "硬件路径", "Hardware path"), text(locale, "软件路径", "Software path")];
+                for (label, path) in labels.into_iter().zip(paths) {
+                    let status = path.status.short_label(locale, view.target_fps);
+                    ui.strong(format!("{label} · {status}"));
+                    paint_developer_rows(ui, locale, Some(path.developer), p);
                 }
+            } else {
+                paint_developer_rows(ui, locale, cell.developer, p);
             }
         })
         .response
@@ -1990,10 +1897,10 @@ fn default_reason(
 ) -> &'static str {
     match (status, direction, locale) {
         (CodecCapabilityStatus::Untested, _, PlayerInfoLocale::Chinese) => {
-            "尚未实测本机能力。点击「检测本机」进行检测。"
+            "点击「开始检测」，查看 MoQCast 在这台电脑上可用的编解码路径。"
         }
         (CodecCapabilityStatus::Untested, _, PlayerInfoLocale::English) => {
-            "Not tested yet. Click \"Check this device\" to run a check."
+            "Not tested yet. Click \"Run check\" to run a check."
         }
         (
             CodecCapabilityStatus::Running,
@@ -2016,16 +1923,16 @@ fn default_reason(
             PlayerInfoLocale::English,
         ) => "Testing watch decode with local test samples…",
         (CodecCapabilityStatus::Passed, CodecDirection::ShareEncode, PlayerInfoLocale::Chinese) => {
-            "通过共享编码测试，可用于屏幕共享。"
+            "MoQCast 已成功编码此格式的测试画面。"
         }
         (CodecCapabilityStatus::Passed, CodecDirection::ShareEncode, PlayerInfoLocale::English) => {
-            "Passed share encode check and ready for screen sharing."
+            "MoQCast encoded the test frames in this format."
         }
         (CodecCapabilityStatus::Passed, CodecDirection::WatchDecode, PlayerInfoLocale::Chinese) => {
-            "通过观看解码测试，本机可直接观看此格式共享。"
+            "MoQCast 已成功解码此格式的测试画面。"
         }
         (CodecCapabilityStatus::Passed, CodecDirection::WatchDecode, PlayerInfoLocale::English) => {
-            "Passed watch decode check. This device can play streams in this format."
+            "MoQCast decoded the test stream in this format."
         }
         (CodecCapabilityStatus::BelowTarget, _, PlayerInfoLocale::Chinese) => {
             "可以出帧，但未达到目标规格。动态画面可能掉帧。"
@@ -2037,22 +1944,22 @@ fn default_reason(
             CodecCapabilityStatus::Unavailable,
             CodecDirection::ShareEncode,
             PlayerInfoLocale::Chinese,
-        ) => "本机没有可用的共享编码路径，可改用 H.264 或其他可用格式。",
+        ) => "本次检测未找到可用于此格式的 MoQCast 编码路径。",
         (
             CodecCapabilityStatus::Unavailable,
             CodecDirection::ShareEncode,
             PlayerInfoLocale::English,
-        ) => "No usable share encode path on this device. Use H.264 or another available format.",
+        ) => "This check found no usable MoQCast encoding path for this format.",
         (
             CodecCapabilityStatus::Unavailable,
             CodecDirection::WatchDecode,
             PlayerInfoLocale::Chinese,
-        ) => "本机没有可用的观看解码路径。",
+        ) => "本次检测未找到可用于此格式的 MoQCast 解码路径。",
         (
             CodecCapabilityStatus::Unavailable,
             CodecDirection::WatchDecode,
             PlayerInfoLocale::English,
-        ) => "No usable watch decode path on this device.",
+        ) => "This check found no usable MoQCast decoding path for this format.",
         (CodecCapabilityStatus::Busy, _, PlayerInfoLocale::Chinese) => {
             "当前编解码资源被占用，请结束本场后再检测。"
         }

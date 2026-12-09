@@ -114,6 +114,10 @@ jobs:
       # Real mDNS and LAN smoke tests require a local network and remain a Mac/device acceptance gate.
       - name: Run default-feature tests
         run: cargo test --locked --all-targets
+
+      - name: Test standalone codec check
+        run: cargo test --locked --features codec-check --bin moqcast-codec-check
+
       - name: Run no-default-features contract tests
         run: cargo test --locked --no-default-features --lib
       - name: Run default-feature Clippy

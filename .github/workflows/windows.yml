@@ -108,6 +108,10 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --all-targets
+
+      - name: Test standalone codec check
+        run: cargo test --locked --features codec-check --bin moqcast-codec-check
+
       - name: Run shared diagnostics tests
         working-directory: shared/diagnostics
         run: cargo test --locked --all-targets

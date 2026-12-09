@@ -93,7 +93,6 @@ impl Locale {
 pub(crate) struct MoqCastApp {
     page: Page,
     format: media_diagnostics::FormatDraft,
-    first_use: media_diagnostics::FirstUse<MediaIntent>,
     relay_ui: crate::relay::controls::Ui,
     nearby_system_audio: bool,
     /// The editable Relay request for which the user opted into system audio.
@@ -157,8 +156,7 @@ impl MoqCastApp {
         let snapshot = runtime.snapshot();
         Self {
             page: Page::Nearby,
-            format: media_diagnostics::FormatDraft::load(context, developer_mode),
-            first_use: Default::default(),
+            format: media_diagnostics::FormatDraft::load(context),
             relay_ui: crate::relay::controls::Ui::from_storage(context.storage),
             nearby_system_audio: true,
             relay_audio_opt_in: None,
@@ -189,15 +187,6 @@ impl MoqCastApp {
     }
 
     fn send(&mut self, command: RuntimeCommand) -> bool {
-        if matches!(
-            &command,
-            RuntimeCommand::ShareScreen { .. }
-                | RuntimeCommand::StartRelayShare { .. }
-                | RuntimeCommand::WatchScreen { .. }
-                | RuntimeCommand::Relay(crate::relay::Command::Watch(_))
-        ) {
-            self.format.check.cancel("Starting media session");
-        }
         match self.runtime.try_send(command) {
             Ok(()) => {
                 self.command_error = None;
@@ -413,9 +402,6 @@ impl eframe::App for MoqCastApp {
             }
             DiscoveryState::Starting | DiscoveryState::Ready | DiscoveryState::Empty => {}
         }
-        self.format
-            .sync_mode(self.developer_mode, app_frame.storage());
-        self.format.check.tick(has_active_media(&self.snapshot));
         let context = ui.ctx().clone();
         self.update_playback_texture(&context);
         let viewing = matches!(
@@ -440,7 +426,6 @@ impl eframe::App for MoqCastApp {
         let fullscreen = viewing && self.page == Page::Watch && viewport_fullscreen;
 
         if fullscreen {
-            self.poll_media(ui.ctx(), false);
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::BLACK))
                 .show(ui, |ui| {
@@ -460,21 +445,10 @@ impl eframe::App for MoqCastApp {
             self.snapshot.media.failed_encoder,
         );
         self.desktop_shell(ui);
-        self.format
-            .sync_mode(self.developer_mode, app_frame.storage());
-        if let Some(intent) = self.first_use.pending() {
-            let valid = self.intent_valid(intent, &self.snapshot);
-            if let Some(intent) = self.poll_media(ui.ctx(), valid) {
-                self.dispatch_media(intent);
-            }
-        }
-        if std::mem::take(&mut self.format.open_requested) {
-            self.settings_open = true;
-        }
         if self.format.needs_save()
             && let Some(storage) = app_frame.storage_mut()
         {
-            self.format.save(storage, self.developer_mode);
+            self.format.save(storage);
             storage.flush();
             self.format.mark_saved();
         }
@@ -491,7 +465,7 @@ impl eframe::App for MoqCastApp {
         }));
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.format.save(storage, self.developer_mode);
+        self.format.save(storage);
         storage.set_string(
             "moqcast.theme",
             match self.theme_preference {

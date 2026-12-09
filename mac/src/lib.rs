@@ -16,27 +16,6 @@ mod watch_session;
 mod app;
 #[cfg(any(feature = "app", test))]
 mod build_info;
-#[cfg(feature = "app")]
-#[path = "../../shared/codec-probe/mod.rs"]
-pub mod codec_probe;
-#[cfg(feature = "app")]
-#[cfg(target_os = "macos")]
-#[path = "../../shared/codec-probe/media.rs"]
-mod local_codec_media;
-#[cfg(all(feature = "app", not(target_os = "macos")))]
-mod local_codec_media {
-    use crate::codec_probe::{DeviceIdentity, Direction, Execution, Outcome};
-    pub fn current_device(_: &str) -> Option<DeviceIdentity> {
-        None
-    }
-    pub fn check(
-        _: crate::video_format::VideoFormat,
-        _: Direction,
-        _: Option<Execution>,
-    ) -> Outcome {
-        Outcome::Unavailable("Platform media unavailable".into())
-    }
-}
 #[cfg(feature = "watch")]
 #[path = "../../shared/video-format.rs"]
 mod video_format;
@@ -63,9 +42,6 @@ pub fn run() -> anyhow::Result<()> {
     use eframe::egui;
     use moqcast_diagnostics::{Config, Paths};
 
-    if codec_probe::dispatch()? {
-        return Ok(());
-    }
     let build = build_info::diagnostics();
     let diagnostics_config = match Paths::discover() {
         Ok(paths) => Config::new(paths, build),

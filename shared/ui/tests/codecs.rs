@@ -12,8 +12,8 @@ use egui::{
 use moqcast_ui::v2::codecs::{
     self, CodecAction, CodecCapabilitiesView, CodecCapabilityStatus, CodecCellId, CodecCellView,
     CodecDeveloperDetails, CodecDirection, CodecFormat, CodecLastValid, CodecPanelState,
-    CodecProbeProgress, CodecProbeState, CodecRowView, SettingsSubpage, ShareFormatAction,
-    ShareFormatRecovery, ShareFormatView, WatchReturnOrigin,
+    CodecProbeProgress, CodecProbeState, CodecRowView, ProbeAction, SettingsSubpage,
+    ShareFormatAction, ShareFormatRecovery, ShareFormatView, WatchReturnOrigin,
 };
 use moqcast_ui::v2::{self, Palette};
 use moqcast_ui::{NOTO_SANS_SC, PlayerInfoLocale, install_ui_font};
@@ -331,7 +331,7 @@ fn run_frame<R>(
     ctx: &Context,
     size: [f32; 2],
     events: Vec<Event>,
-    mut ui_fn: impl FnMut(&Context) -> R,
+    mut ui_fn: impl FnMut(&mut egui::Ui) -> R,
 ) -> (egui::FullOutput, R) {
     let mut result = None;
     let input = RawInput {
@@ -342,8 +342,7 @@ fn run_frame<R>(
     let output = ctx.run_ui(input, |root| {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Palette::for_ui(root).canvas))
-            .show(root, |_| {});
-        result = Some(ui_fn(root.ctx()));
+            .show(root, |ui| result = Some(ui_fn(ui)));
     });
     (output, result.expect("ui_fn must execute"))
 }
@@ -352,7 +351,7 @@ fn click_at<R>(
     ctx: &Context,
     size: [f32; 2],
     pos: Pos2,
-    mut ui_fn: impl FnMut(&Context) -> R,
+    mut ui_fn: impl FnMut(&mut egui::Ui) -> R,
 ) -> (egui::FullOutput, R) {
     let (mut o1, _) = run_frame(ctx, size, vec![Event::PointerMoved(pos)], &mut ui_fn);
     o1.textures_delta.clear();
@@ -390,13 +389,10 @@ fn settings_entry_and_back_navigation_preserve_context() {
     let size = [680.0, 520.0];
     let mut settings_open = true;
     let mut subpage = SettingsSubpage::Home;
-    let mut panel = CodecPanelState::default();
-    let rows = CodecRowView::all_untested("1080p · 30 fps");
 
     let render = |ctx: &Context,
                   settings_open: &mut bool,
-                  subpage: &mut SettingsSubpage,
-                  panel: &mut CodecPanelState|
+                  subpage: &mut SettingsSubpage|
      -> Option<CodecAction> {
         if !*settings_open {
             return None;
@@ -417,20 +413,12 @@ fn settings_entry_and_back_navigation_preserve_context() {
                 }
                 close.then_some(CodecAction::CloseDialog)
             }
-            SettingsSubpage::VideoCodecs => {
-                let view = CodecCapabilitiesView {
-                    locale: PlayerInfoLocale::Chinese,
-                    default_format: CodecFormat::H264,
-                    selectable_formats: &CodecFormat::ALL,
-                    target_spec: "1080p · 30 fps",
-                    target_fps: Some(30),
-                    probe: CodecProbeState::Idle,
-                    rows,
-                    session_busy: false,
-                    developer_mode: true,
-                };
-                codecs::settings_detail_view(ui, &view, panel)
-            }
+            SettingsSubpage::VideoCodecs => codecs::settings_detail_view(
+                ui,
+                PlayerInfoLocale::Chinese,
+                CodecFormat::H264,
+                &CodecFormat::ALL,
+            ),
         });
         codecs::apply_modal_navigation(
             ctx,
@@ -444,11 +432,11 @@ fn settings_entry_and_back_navigation_preserve_context() {
 
     // Stabilize modal layout
     let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     out.textures_delta.clear();
     let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     let entry_rect = find_text_rect(&out.shapes, "视频编解码").expect("entry row painted");
     assert!(
@@ -459,7 +447,7 @@ fn settings_entry_and_back_navigation_preserve_context() {
 
     // 1. Click settings entry -> drill into VideoCodecs in the same dialog
     let (mut out, _) = click_at(&ctx, size, entry_rect.center(), |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     out.textures_delta.clear();
     assert!(settings_open);
@@ -467,18 +455,18 @@ fn settings_entry_and_back_navigation_preserve_context() {
 
     // Paint detail view (2 frames to let Modal re-center to new content height) and find Back button
     let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     out.textures_delta.clear();
     let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     let back_rect = find_text_rect(&out.shapes, "设置").expect("back button painted");
     out.textures_delta.clear();
 
     // 2. Click Back -> returns to Settings Home without closing dialog
     let (mut out, action) = click_at(&ctx, size, back_rect.center(), |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     out.textures_delta.clear();
     assert_eq!(action, Some(CodecAction::Back));
@@ -488,7 +476,7 @@ fn settings_entry_and_back_navigation_preserve_context() {
     // 3. Re-enter VideoCodecs and press Escape -> drills up to Home, keeping Settings open
     subpage = SettingsSubpage::VideoCodecs;
     let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-        render(c, &mut settings_open, &mut subpage, &mut panel)
+        render(c.ctx(), &mut settings_open, &mut subpage)
     });
     out.textures_delta.clear();
     let (mut out, _) = run_frame(
@@ -501,7 +489,7 @@ fn settings_entry_and_back_navigation_preserve_context() {
             repeat: false,
             modifiers: Modifiers::NONE,
         }],
-        |c| render(c, &mut settings_open, &mut subpage, &mut panel),
+        |c| render(c.ctx(), &mut settings_open, &mut subpage),
     );
     out.textures_delta.clear();
     assert!(settings_open, "first Escape should only drill up to Home");
@@ -518,7 +506,7 @@ fn settings_entry_and_back_navigation_preserve_context() {
             repeat: false,
             modifiers: Modifiers::NONE,
         }],
-        |c| render(c, &mut settings_open, &mut subpage, &mut panel),
+        |c| render(c.ctx(), &mut settings_open, &mut subpage),
     );
     out.textures_delta.clear();
     assert!(!settings_open, "Escape on Home should close Settings");
@@ -532,22 +520,15 @@ fn five_by_two_grid_clicks_update_selected_cell_and_details() {
     let rows = probed_rows(PlayerInfoLocale::Chinese);
     let mut panel = CodecPanelState::default();
 
-    let render = |ctx: &Context, panel: &mut CodecPanelState| {
-        v2::settings_dialog(ctx, |ui| {
-            let view = CodecCapabilitiesView {
-                locale: PlayerInfoLocale::Chinese,
-                default_format: CodecFormat::H264,
-                selectable_formats: &CodecFormat::ALL,
-                target_spec: "1080p · 30 fps",
-                target_fps: Some(30),
-                probe: CodecProbeState::Completed,
-                rows,
-                session_busy: false,
-                developer_mode: true,
-            };
-            codecs::settings_detail_view(ui, &view, panel)
-        })
-        .inner
+    let render = |ui: &mut egui::Ui, panel: &mut CodecPanelState| {
+        let view = CodecCapabilitiesView {
+            locale: PlayerInfoLocale::Chinese,
+            target_spec: "1080p · 30 fps",
+            target_fps: Some(30),
+            probe: CodecProbeState::Completed,
+            rows,
+        };
+        codecs::probe_view(ui, &view, panel)
     };
 
     // Stabilize layout and measure column X coordinates + row Y coordinates
@@ -606,42 +587,36 @@ fn five_by_two_grid_clicks_update_selected_cell_and_details() {
 }
 
 #[test]
-fn start_cancel_retest_and_busy_session_guard() {
+fn standalone_probe_starts_cancels_and_retests() {
     let size = [1040.0, 700.0];
     let rows = probed_rows(PlayerInfoLocale::Chinese);
 
-    // 1. Idle + not busy -> clicking "检测本机" emits CodecAction::Start
+    // 1. Idle + not busy -> clicking "开始检测" emits ProbeAction::Start
     {
         let ctx = setup_ctx(false, 1.0);
         let mut panel = CodecPanelState::default();
-        let render = |c: &Context, p: &mut CodecPanelState| {
-            v2::settings_dialog(c, |ui| {
-                let view = CodecCapabilitiesView {
-                    locale: PlayerInfoLocale::Chinese,
-                    default_format: CodecFormat::H264,
-                    selectable_formats: &CodecFormat::ALL,
-                    target_spec: "1080p · 30 fps",
-                    target_fps: Some(30),
-                    probe: CodecProbeState::Idle,
-                    rows: CodecRowView::all_untested("1080p · 30 fps"),
-                    session_busy: false,
-                    developer_mode: true,
-                };
-                codecs::settings_detail_view(ui, &view, p)
-            })
-            .inner
+        let render = |ui: &mut egui::Ui, p: &mut CodecPanelState| {
+            let view = CodecCapabilitiesView {
+                locale: PlayerInfoLocale::Chinese,
+                target_spec: "1080p · 30 fps",
+                target_fps: Some(30),
+                probe: CodecProbeState::Idle,
+                rows: CodecRowView::all_untested("1080p · 30 fps"),
+            };
+            codecs::probe_view(ui, &view, p)
         };
         let (mut out, _) = run_frame(&ctx, size, vec![], |c| render(c, &mut panel));
         out.textures_delta.clear();
         let (mut out, _) = run_frame(&ctx, size, vec![], |c| render(c, &mut panel));
-        let btn = find_text_rect(&out.shapes, "检测本机").expect("Start button");
+        assert!(find_text_rect(&out.shapes, "MoQCast 编解码检测（Beta）").is_some());
+        let btn = find_text_rect(&out.shapes, "开始检测").expect("Start button");
         out.textures_delta.clear();
         let (mut out, act) = click_at(&ctx, size, btn.center(), |c| render(c, &mut panel));
         out.textures_delta.clear();
-        assert_eq!(act, Some(CodecAction::Start));
+        assert_eq!(act, Some(ProbeAction::Start));
     }
 
-    // 2. Running -> shows progress + clicking "取消" emits CodecAction::Cancel
+    // 2. Running -> shows progress + clicking "取消" emits ProbeAction::Cancel
     {
         let ctx = setup_ctx(false, 1.0);
         let mut panel = CodecPanelState {
@@ -656,29 +631,22 @@ fn start_cancel_retest_and_busy_session_guard() {
             status: CodecCapabilityStatus::Unavailable,
             spec: "1080p · 30 fps",
         });
-        let render = |c: &Context, p: &mut CodecPanelState| {
-            v2::settings_dialog(c, |ui| {
-                let view = CodecCapabilitiesView {
-                    locale: PlayerInfoLocale::Chinese,
-                    default_format: CodecFormat::H264,
-                    selectable_formats: &CodecFormat::ALL,
-                    target_spec: "1080p · 30 fps",
-                    target_fps: Some(30),
-                    probe: CodecProbeState::Running(CodecProbeProgress {
-                        current: CodecCellId {
-                            format: CodecFormat::Av1,
-                            direction: CodecDirection::ShareEncode,
-                        },
-                        completed: 4,
-                        total: 10,
-                    }),
-                    rows: running_rows,
-                    session_busy: false,
-                    developer_mode: true,
-                };
-                codecs::settings_detail_view(ui, &view, p)
-            })
-            .inner
+        let render = |ui: &mut egui::Ui, p: &mut CodecPanelState| {
+            let view = CodecCapabilitiesView {
+                locale: PlayerInfoLocale::Chinese,
+                target_spec: "1080p · 30 fps",
+                target_fps: Some(30),
+                probe: CodecProbeState::Running(CodecProbeProgress {
+                    current: CodecCellId {
+                        format: CodecFormat::Av1,
+                        direction: CodecDirection::ShareEncode,
+                    },
+                    completed: 4,
+                    total: 10,
+                }),
+                rows: running_rows,
+            };
+            codecs::probe_view(ui, &view, p)
         };
         let (mut out, _) = run_frame(&ctx, size, vec![], |c| render(c, &mut panel));
         out.textures_delta.clear();
@@ -691,29 +659,22 @@ fn start_cancel_retest_and_busy_session_guard() {
         out.textures_delta.clear();
         let (mut out, act) = click_at(&ctx, size, cancel_btn.center(), |c| render(c, &mut panel));
         out.textures_delta.clear();
-        assert_eq!(act, Some(CodecAction::Cancel));
+        assert_eq!(act, Some(ProbeAction::Cancel));
     }
 
-    // 3. Completed + not busy -> clicking "重新检测" emits CodecAction::Retest
+    // 3. Completed + not busy -> clicking "重新检测" emits ProbeAction::Retest
     {
         let ctx = setup_ctx(false, 1.0);
         let mut panel = CodecPanelState::default();
-        let render = |c: &Context, p: &mut CodecPanelState| {
-            v2::settings_dialog(c, |ui| {
-                let view = CodecCapabilitiesView {
-                    locale: PlayerInfoLocale::Chinese,
-                    default_format: CodecFormat::H264,
-                    selectable_formats: &CodecFormat::ALL,
-                    target_spec: "1080p · 30 fps",
-                    target_fps: Some(30),
-                    probe: CodecProbeState::Completed,
-                    rows,
-                    session_busy: false,
-                    developer_mode: true,
-                };
-                codecs::settings_detail_view(ui, &view, p)
-            })
-            .inner
+        let render = |ui: &mut egui::Ui, p: &mut CodecPanelState| {
+            let view = CodecCapabilitiesView {
+                locale: PlayerInfoLocale::Chinese,
+                target_spec: "1080p · 30 fps",
+                target_fps: Some(30),
+                probe: CodecProbeState::Completed,
+                rows,
+            };
+            codecs::probe_view(ui, &view, p)
         };
         let (mut out, _) = run_frame(&ctx, size, vec![], |c| render(c, &mut panel));
         out.textures_delta.clear();
@@ -722,131 +683,48 @@ fn start_cancel_retest_and_busy_session_guard() {
         out.textures_delta.clear();
         let (mut out, act) = click_at(&ctx, size, retest_btn.center(), |c| render(c, &mut panel));
         out.textures_delta.clear();
-        assert_eq!(act, Some(CodecAction::Retest));
-    }
-
-    // 4. Active session (session_busy = true) -> warning painted, Start/Retest disabled so live session cannot be interrupted!
-    {
-        let ctx = setup_ctx(false, 1.0);
-        let mut panel = CodecPanelState::default();
-        let render = |c: &Context, p: &mut CodecPanelState| {
-            v2::settings_dialog(c, |ui| {
-                let view = CodecCapabilitiesView {
-                    locale: PlayerInfoLocale::Chinese,
-                    default_format: CodecFormat::H264,
-                    selectable_formats: &CodecFormat::ALL,
-                    target_spec: "1080p · 30 fps",
-                    target_fps: Some(30),
-                    probe: CodecProbeState::Completed,
-                    rows,
-                    session_busy: true,
-                    developer_mode: true,
-                };
-                codecs::settings_detail_view(ui, &view, p)
-            })
-            .inner
-        };
-        let (mut out, _) = run_frame(&ctx, size, vec![], |c| render(c, &mut panel));
-        out.textures_delta.clear();
-        let (mut out, _) = run_frame(&ctx, size, vec![], |c| render(c, &mut panel));
-        let texts = all_painted_text(&out.shapes);
-        assert!(
-            texts
-                .iter()
-                .any(|(t, _, _)| t.contains("当前正在共享或观看")),
-            "session_busy must show contention warning"
-        );
-        let retest_btn = find_text_rect(&out.shapes, "重新检测").expect("disabled Retest button");
-        out.textures_delta.clear();
-        let (mut out, act) = click_at(&ctx, size, retest_btn.center(), |c| render(c, &mut panel));
-        out.textures_delta.clear();
-        assert_eq!(
-            act, None,
-            "disabled probe action during active session must never emit Start/Retest"
-        );
+        assert_eq!(act, Some(ProbeAction::Retest));
     }
 }
 
 #[test]
-fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selector() {
+fn sharing_preferences_and_standalone_check_show_separate_controls() {
     let size = [1040.0, 700.0];
-    let mut rows = probed_rows(PlayerInfoLocale::Chinese);
-
-    // Ordinary mode: developer_mode = false
-    for &fmt in &CodecFormat::ALL {
-        for dir in [CodecDirection::ShareEncode, CodecDirection::WatchDecode] {
-            let ctx = setup_ctx(false, 1.0);
-            let mut panel = CodecPanelState {
-                selected: CodecCellId {
-                    format: fmt,
-                    direction: dir,
-                },
-            };
-            let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-                v2::settings_dialog(c, |ui| {
-                    let view = CodecCapabilitiesView {
-                        locale: PlayerInfoLocale::Chinese,
-                        default_format: CodecFormat::H264,
-                        selectable_formats: &CodecFormat::ALL,
-                        target_spec: "1080p · 30 fps",
-                        target_fps: Some(30),
-                        probe: CodecProbeState::Completed,
-                        rows,
-                        session_busy: false,
-                        developer_mode: false,
-                    };
-                    codecs::settings_detail_view(ui, &view, &mut panel)
-                })
-            });
-            out.textures_delta.clear();
-            let (mut out, _) = run_frame(&ctx, size, vec![], |c| {
-                v2::settings_dialog(c, |ui| {
-                    let view = CodecCapabilitiesView {
-                        locale: PlayerInfoLocale::Chinese,
-                        default_format: CodecFormat::H264,
-                        selectable_formats: &CodecFormat::ALL,
-                        target_spec: "1080p · 30 fps",
-                        target_fps: Some(30),
-                        probe: CodecProbeState::Completed,
-                        rows,
-                        session_busy: false,
-                        developer_mode: false,
-                    };
-                    codecs::settings_detail_view(ui, &view, &mut panel)
-                })
-            });
-            let joined: String = all_painted_text(&out.shapes)
-                .into_iter()
-                .map(|(t, _, _)| t)
-                .collect::<Vec<_>>()
-                .join("\n");
-            out.textures_delta.clear();
-
-            assert!(joined.contains("默认共享格式"));
-            for forbidden in [
-                "本机能力",
-                "检测本机",
-                "VideoToolbox",
-                "MediaFoundation",
-                "libaom",
-                "dav1d",
-                "libvpx",
-                "Apple M3 GPU",
-                "已实测硬件加速",
-                "软件解码（已核实）",
-                "ENCODER_UNSUPPORTED",
-                "开发者详情",
-                "下次观看解码",
-                "强制软解",
-            ] {
-                assert!(
-                    !joined.contains(forbidden),
-                    "ordinary mode ({fmt:?}/{dir:?}) leaked forbidden technical string: {forbidden}"
-                );
-            }
-        }
+    let ctx = setup_ctx(false, 1.0);
+    let render = |ui: &mut egui::Ui| {
+        v2::settings_dialog(ui.ctx(), |ui| {
+            codecs::settings_detail_view(
+                ui,
+                PlayerInfoLocale::Chinese,
+                CodecFormat::H264,
+                &CodecFormat::ALL,
+            )
+        })
+    };
+    let (mut warmup, _) = run_frame(&ctx, size, vec![], render);
+    warmup.textures_delta.clear();
+    let (mut out, _) = run_frame(&ctx, size, vec![], render);
+    let text = all_painted_text(&out.shapes)
+        .into_iter()
+        .map(|(t, _, _)| t)
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.textures_delta.clear();
+    assert!(text.contains("默认共享格式"));
+    for forbidden in [
+        "MoQCast 编解码检测",
+        "开始检测",
+        "开发者详情",
+        "下次观看解码",
+        "强制软解",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "sharing preferences contain {forbidden}"
+        );
     }
 
+    let mut rows = probed_rows(PlayerInfoLocale::Chinese);
     rows[0].encode.paths = Some([
         codecs::CodecPathView {
             status: CodecCapabilityStatus::Passed,
@@ -865,38 +743,26 @@ fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selecto
             direction: CodecDirection::ShareEncode,
         },
     };
-    let (mut out, _) = run_frame(&ctx, dev_size, vec![], |c| {
-        v2::settings_dialog(c, |ui| {
-            let view = CodecCapabilitiesView {
-                locale: PlayerInfoLocale::Chinese,
-                default_format: CodecFormat::H264,
-                selectable_formats: &CodecFormat::ALL,
-                target_spec: "1080p · 30 fps",
-                target_fps: Some(30),
-                probe: CodecProbeState::Completed,
-                rows,
-                session_busy: false,
-                developer_mode: true,
-            };
-            codecs::settings_detail_view(ui, &view, &mut panel)
-        })
+    let (mut out, _) = run_frame(&ctx, dev_size, vec![], |ui| {
+        let view = CodecCapabilitiesView {
+            locale: PlayerInfoLocale::Chinese,
+            target_spec: "1080p · 30 fps",
+            target_fps: Some(30),
+            probe: CodecProbeState::Completed,
+            rows,
+        };
+        codecs::probe_view(ui, &view, &mut panel)
     });
     out.textures_delta.clear();
-    let (mut out, _) = run_frame(&ctx, dev_size, vec![], |c| {
-        v2::settings_dialog(c, |ui| {
-            let view = CodecCapabilitiesView {
-                locale: PlayerInfoLocale::Chinese,
-                default_format: CodecFormat::H264,
-                selectable_formats: &CodecFormat::ALL,
-                target_spec: "1080p · 30 fps",
-                target_fps: Some(30),
-                probe: CodecProbeState::Completed,
-                rows,
-                session_busy: false,
-                developer_mode: true,
-            };
-            codecs::settings_detail_view(ui, &view, &mut panel)
-        })
+    let (mut out, _) = run_frame(&ctx, dev_size, vec![], |ui| {
+        let view = CodecCapabilitiesView {
+            locale: PlayerInfoLocale::Chinese,
+            target_spec: "1080p · 30 fps",
+            target_fps: Some(30),
+            probe: CodecProbeState::Completed,
+            rows,
+        };
+        codecs::probe_view(ui, &view, &mut panel)
     });
     let joined: String = all_painted_text(&out.shapes)
         .into_iter()
@@ -908,8 +774,8 @@ fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selecto
     for expected in [
         "开发者详情",
         "fixture-driver-1",
-        "硬件 · 可用",
-        "软件 · 未检测",
+        "硬件路径 · 可用",
+        "软件路径 · 未检测",
         "VideoToolbox",
         "已实测硬件加速",
         "Apple M3 GPU",
@@ -925,6 +791,8 @@ fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selecto
         );
     }
     assert!(!joined.contains("下次观看解码"));
+    assert!(!joined.contains("默认共享格式"));
+    assert!(!joined.contains("返回设置"));
 }
 
 #[test]
@@ -1032,21 +900,9 @@ fn share_format_picker_session_override_and_recovery_actions() {
 
     // Empty selectable_formats disables selector without falling back to ALL
     let empty_ctx = setup_ctx(false, 1.0);
-    let render_empty = |c: &Context| {
-        v2::settings_dialog(c, |ui| {
-            let mut panel = CodecPanelState::default();
-            let view = CodecCapabilitiesView {
-                locale: PlayerInfoLocale::Chinese,
-                default_format: CodecFormat::H264,
-                selectable_formats: &[],
-                target_spec: "1080p · 30 fps",
-                target_fps: Some(30),
-                probe: CodecProbeState::Completed,
-                rows: probed_rows(PlayerInfoLocale::Chinese),
-                session_busy: false,
-                developer_mode: false,
-            };
-            codecs::settings_detail_view(ui, &view, &mut panel)
+    let render_empty = |c: &mut egui::Ui| {
+        v2::settings_dialog(c.ctx(), |ui| {
+            codecs::settings_detail_view(ui, PlayerInfoLocale::Chinese, CodecFormat::H264, &[])
         })
     };
     let (mut out, _) = run_frame(&empty_ctx, size, vec![], render_empty);
@@ -1072,11 +928,11 @@ fn retry_only_acts_on_a_submittable_draft() {
     for can_retry in [false, true] {
         let ctx = setup_ctx(false, 1.0);
         let size = [680.0, 520.0];
-        let render = |ctx: &Context| {
+        let render = |root: &mut egui::Ui| {
             let mut action = None;
             egui::Area::new(egui::Id::new("retry-form"))
                 .fixed_pos(Pos2::ZERO)
-                .show(ctx, |ui| {
+                .show(root.ctx(), |ui| {
                     ui.set_width(420.0);
                     action = codecs::share_format_picker(
                         ui,
@@ -1252,6 +1108,39 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
             };
             let mut output = ctx.run_ui(input, |root| {
                 let p = Palette::for_ui(root);
+                if matches!(case.mode, CaseMode::DetailProbedCompact | CaseMode::DetailProbedDeveloper | CaseMode::DetailRunningAndBusy) {
+                        let mut view_rows = rows;
+                        let probe = match case.mode {
+                            CaseMode::DetailProbedCompact | CaseMode::DetailProbedDeveloper => CodecProbeState::Completed,
+                            CaseMode::DetailRunningAndBusy => {
+                                view_rows[2].encode.status = CodecCapabilityStatus::Running;
+                                view_rows[2].encode.last_valid = Some(CodecLastValid {
+                                    status: CodecCapabilityStatus::Unavailable,
+                                    spec: "1080p · 30 fps",
+                                });
+                                CodecProbeState::Running(CodecProbeProgress {
+                                        current: CodecCellId {
+                                            format: CodecFormat::Av1,
+                                            direction: CodecDirection::ShareEncode,
+                                        },
+                                        completed: 4,
+                                        total: 10,
+                                    })
+                            }
+                            _ => unreachable!(),
+                        };
+                        egui::CentralPanel::default().frame(egui::Frame::new().fill(p.canvas).inner_margin(16)).show(root, |ui| {
+                            let view = CodecCapabilitiesView {
+                                locale: case.locale,
+                                target_spec: "1080p · 30 fps",
+                                target_fps: Some(30),
+                                probe,
+                                rows: view_rows,
+                            };
+                            let _ = codecs::probe_view(ui, &view, &mut panel);
+                        });
+                    return;
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(p.canvas).inner_margin(16))
                     .show(root, |ui| {
@@ -1406,53 +1295,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
                                 });
                         });
                     }
-                    CaseMode::DetailProbedCompact
-                    | CaseMode::DetailProbedDeveloper
-                    | CaseMode::DetailRunningAndBusy => {
-                        let mut view_rows = rows;
-                        let (probe, session_busy, dev_mode) = match case.mode {
-                            CaseMode::DetailProbedCompact => {
-                                (CodecProbeState::Completed, false, true)
-                            }
-                            CaseMode::DetailProbedDeveloper => {
-                                (CodecProbeState::Completed, false, true)
-                            }
-                            CaseMode::DetailRunningAndBusy => {
-                                view_rows[2].encode.status = CodecCapabilityStatus::Running;
-                                view_rows[2].encode.last_valid = Some(CodecLastValid {
-                                    status: CodecCapabilityStatus::Unavailable,
-                                    spec: "1080p · 30 fps",
-                                });
-                                (
-                                    CodecProbeState::Running(CodecProbeProgress {
-                                        current: CodecCellId {
-                                            format: CodecFormat::Av1,
-                                            direction: CodecDirection::ShareEncode,
-                                        },
-                                        completed: 4,
-                                        total: 10,
-                                    }),
-                                    true,
-                                    true,
-                                )
-                            }
-                            _ => unreachable!(),
-                        };
-                        v2::settings_dialog(root.ctx(), |ui| {
-                            let view = CodecCapabilitiesView {
-                                locale: case.locale,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
-                                target_spec: "1080p · 30 fps",
-                                target_fps: Some(30),
-                                probe,
-                                rows: view_rows,
-                                session_busy,
-                                developer_mode: dev_mode,
-                            };
-                            let _ = codecs::settings_detail_view(ui, &view, &mut panel);
-                        });
-                    }
+                    CaseMode::DetailProbedCompact | CaseMode::DetailProbedDeveloper | CaseMode::DetailRunningAndBusy => unreachable!(),
                     CaseMode::SharePickerRecovery | CaseMode::Decisions27To32 => {}
                 }
             });

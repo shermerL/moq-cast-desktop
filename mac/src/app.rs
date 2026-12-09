@@ -94,7 +94,6 @@ impl Locale {
 pub(crate) struct MoqCastApp {
     page: Page,
     format: media_diagnostics::FormatDraft,
-    first_use: media_diagnostics::FirstUse<MediaIntent>,
     relay_ui: relay::Ui,
     locale: Locale,
     developer_mode: bool,
@@ -160,8 +159,7 @@ impl MoqCastApp {
         };
         Ok(Self {
             page: Page::Nearby,
-            format: media_diagnostics::FormatDraft::load(context, developer_mode),
-            first_use: Default::default(),
+            format: media_diagnostics::FormatDraft::load(context),
             relay_ui: relay::Ui::from_storage(context.storage),
             locale,
             developer_mode,
@@ -428,17 +426,8 @@ impl eframe::App for MoqCastApp {
         }
         self.update_playback_texture(&snapshot);
         let player_active = self.page == Page::Watch && Self::player_active(&snapshot);
-        self.format
-            .sync_mode(self.developer_mode, app_frame.storage());
-        self.format.check.tick(has_active_media(&snapshot));
-        if self.format.check.running() {
-            // The child can finish while the settings panel is closed and the UI is idle.
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(100));
-        }
         let fullscreen = self.player.reconcile_fullscreen(ui.ctx(), player_active);
         if fullscreen {
-            self.poll_media(ui.ctx(), false);
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::BLACK))
                 .show(ui, |ui| self.watch_player(ui, &snapshot));
@@ -477,21 +466,10 @@ impl eframe::App for MoqCastApp {
             self.picker_pending = false;
         }
         self.show_turn_off_nearby_confirmation(ui.ctx());
-        self.format
-            .sync_mode(self.developer_mode, app_frame.storage());
-        if let Some(intent) = self.first_use.pending() {
-            let valid = self.intent_valid(intent, &snapshot);
-            if let Some(intent) = self.poll_media(ui.ctx(), valid) {
-                self.dispatch_media(intent, &snapshot);
-            }
-        }
-        if std::mem::take(&mut self.format.open_requested) {
-            self.settings_open = true;
-        }
         if self.format.needs_save()
             && let Some(storage) = app_frame.storage_mut()
         {
-            self.format.save(storage, self.developer_mode);
+            self.format.save(storage);
             storage.flush();
             self.format.mark_saved();
         }
@@ -502,7 +480,7 @@ impl eframe::App for MoqCastApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.format.save(storage, self.developer_mode);
+        self.format.save(storage);
         storage.set_string(
             "moqcast.macos.theme",
             match self.theme_preference {

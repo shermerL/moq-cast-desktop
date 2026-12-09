@@ -9,7 +9,6 @@ fn fixture() -> (MoqCastApp, tokio::sync::mpsc::Receiver<UserCommand>) {
         MoqCastApp {
             page: Page::Nearby,
             format: Default::default(),
-            first_use: Default::default(),
             relay_ui: Default::default(),
             selected_peer: None,
             settings_open: false,
@@ -1178,12 +1177,11 @@ fn linux_relay_draft_uses_single_form_card_and_right_aligned_audio_switch() {
 }
 
 #[test]
-fn settings_codec_entry_opens_preferences_and_only_developers_get_the_check() {
+fn settings_codec_entry_opens_sharing_preferences_in_both_modes() {
     for developer in [false, true] {
         let (mut app, mut commands) = fixture();
         app.settings_open = true;
         app.developer_mode = developer;
-        app.format.sync_mode(developer, None);
         let state = AppSnapshot::default();
         let ctx = egui::Context::default();
         theme::configure(&ctx);
@@ -1212,8 +1210,9 @@ fn settings_codec_entry_opens_preferences_and_only_developers_get_the_check() {
         render(&ctx, &mut app, &state, size, vec![]);
         let out = render(&ctx, &mut app, &state, size, vec![]);
         assert!(painted(&out, "Default sharing format").is_positive());
-        assert_eq!(out.shapes.iter().any(|shape|matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text=="Check this device")),developer);
-        assert!(!app.format.check.running());
+        assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text == "Run check"
+        )));
         assert!(commands.try_recv().is_err());
     }
 }

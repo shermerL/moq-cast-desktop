@@ -7,9 +7,6 @@ impl MoqCastApp {
     pub(super) fn nearby_pending(&self) -> bool {
         self.nearby_turn_off_pending
     }
-    pub(super) fn nearby_session(s: &AppSnapshot, _peer: Option<&str>) -> (Option<String>, u64) {
-        (s.local_peer_id.clone(), s.view_generation)
-    }
     pub(super) fn can_watch_target(&self, s: &AppSnapshot, peer: &str, path: &str) -> bool {
         s.remote_screens
             .get(path)
@@ -23,11 +20,9 @@ impl MoqCastApp {
         ))
     }
     pub(super) fn request_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
-        if let Some(intent) = self.offer_media(intent) {
-            self.dispatch_media(intent, state);
+        if !self.intent_valid(&intent, state) {
+            return;
         }
-    }
-    pub(super) fn dispatch_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
         match intent {
             MediaIntent::Share {
                 destination,
@@ -36,7 +31,7 @@ impl MoqCastApp {
                 format,
             } => {
                 match destination {
-                    Destination::Nearby(..) => self.send(UserCommand::StartScreenShare {
+                    Destination::Nearby => self.send(UserCommand::StartScreenShare {
                         source,
                         system_audio,
                         format,
@@ -474,11 +469,7 @@ impl MoqCastApp {
         if self.settings_open {
             let result = v2::settings_dialog(root.ctx(), |ui| {
                 if self.format.detail_open() {
-                    return self.format.detail(
-                        ui,
-                        self.locale == Locale::Chinese,
-                        self.developer_mode,
-                    );
+                    return self.format.detail(ui, self.locale == Locale::Chinese);
                 }
 
                 let close = v2::dialog_header(

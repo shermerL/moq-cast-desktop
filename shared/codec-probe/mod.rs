@@ -180,20 +180,13 @@ pub fn dispatch() -> anyhow::Result<bool> {
 struct Cell {
     last: Option<Outcome>,
     stale: bool,
-    /// Revalidated on every load. Historical measurements remain useful as first-use receipts.
+    /// Revalidated on every load before displaying a saved measurement.
     #[serde(skip)]
     device_unconfirmed: bool,
     #[serde(skip)]
     interrupted: Option<Interruption>,
 }
 impl Cell {
-    fn negative(&self) -> bool {
-        matches!(
-            self.last,
-            Some(Outcome::Unavailable(_) | Outcome::NotIntegrated)
-        )
-    }
-
     fn result_valid(outcome: &Outcome, index: usize) -> bool {
         let Some(trial) = Trial::at(index) else {
             return false;
@@ -252,14 +245,12 @@ pub(crate) struct Check {
     started: Option<Instant>,
     index: usize,
     cancelled: bool,
-    busy: bool,
     pub dirty: bool,
     identity: String,
     adapter: String,
 }
 impl Check {
-    const KEY: &'static str = "moqcast.local-codec-check.v2";
-    const LEGACY_KEY: &'static str = "moqcast.local-codec-check.v1";
+    const KEY: &'static str = "moqcast.codec-check.results.v2";
 
     pub fn load(storage: Option<&dyn eframe::Storage>, adapter: String) -> Self {
         let stamp = std::env::current_exe()
@@ -283,12 +274,8 @@ impl Check {
         let mut check = Self::default();
         check.identity = identity;
         check.adapter = adapter;
-        if let Some(storage) = storage {
-            if let Some(raw) = storage.get_string(Self::KEY) {
-                check.restore_v2(&raw);
-            } else if let Some(raw) = storage.get_string(Self::LEGACY_KEY) {
-                check.restore_legacy(&raw);
-            }
+        if let Some(raw) = storage.and_then(|store| store.get_string(Self::KEY)) {
+            check.restore_v2(&raw);
         }
         check
     }
@@ -375,31 +362,6 @@ impl Check {
         }
     }
 
-    fn restore_legacy(&mut self, raw: &str) {
-        if raw.len() > 256 * 1024 {
-            return;
-        }
-        let Ok((id, _, cells)) = serde_json::from_str::<(String, String, [Cell; 10])>(raw) else {
-            return;
-        };
-        // v1 used auto selection. Its native backend name alone does not attest to hardware execution.
-        for (index, mut cell) in cells.into_iter().enumerate() {
-            let Some(Outcome::Measured(m)) = &mut cell.last else {
-                continue;
-            };
-            let slot = index * 2 + 1;
-            if !matches!(m.backend.as_str(), "libaom" | "libvpx" | "vpx" | "openh264") {
-                continue;
-            }
-            m.execution = Some(Execution::Software);
-            if cell.validate(slot) {
-                cell.stale |= id != self.identity;
-                self.cells[slot] = cell;
-                self.dirty = true;
-            }
-        }
-    }
-
     pub fn save(&self, store: &mut dyn eframe::Storage) {
         let mut results = Vec::new();
         for (i, format) in VideoFormat::FORMATS.iter().enumerate() {
@@ -421,38 +383,11 @@ impl Check {
         );
     }
 
-    fn paths(&self, format: VideoFormat, direction: Direction) -> &[Cell] {
-        let i = VideoFormat::FORMATS
-            .iter()
-            .position(|f| *f == format)
-            .expect("compiled format");
-        let index = i * PATHS_PER_FORMAT + usize::from(direction == Direction::Watch) * 2;
-        &self.cells[index..index + 2]
-    }
-
-    pub(crate) fn has_result(&self, format: VideoFormat, direction: Direction) -> bool {
-        let paths = self.paths(format, direction);
-        paths.iter().any(|c| {
-            !c.stale && matches!(c.last, Some(Outcome::Measured(_) | Outcome::Unverified(_)))
-        }) || paths.iter().all(|c| !c.stale && c.negative())
-    }
-
-    pub(crate) fn unavailable(&self, format: VideoFormat, direction: Direction) -> bool {
-        self.paths(format, direction)
-            .iter()
-            .all(|c| !c.stale && !c.device_unconfirmed && c.negative())
-    }
-
-    pub(crate) fn finished(&self) -> bool {
-        !self.cancelled
-            && self.index == VideoFormat::FORMATS.len() * PATHS_PER_FORMAT
-            && !self.running()
-    }
     pub fn running(&self) -> bool {
         self.active.is_some()
     }
     pub fn start(&mut self) {
-        if self.busy || self.running() {
+        if self.running() {
             return;
         }
         self.index = 0;
@@ -511,12 +446,7 @@ impl Check {
         }
         self.started = None;
     }
-    pub fn tick(&mut self, busy: bool) {
-        self.busy = busy;
-        if busy {
-            self.cancel("Session in use");
-            return;
-        }
+    pub fn tick(&mut self) {
         let Some(child) = self.active.as_mut() else {
             return;
         };
@@ -599,7 +529,7 @@ mod tests {
         }));
         check.active = Some(Command::new("sleep").arg("30").spawn().unwrap());
         check.started = Some(Instant::now() - CELL_LIMIT);
-        check.tick(false);
+        check.tick();
         assert_eq!(check.index, 1);
         assert!(matches!(
             &check.cells[0].interrupted,
@@ -607,11 +537,10 @@ mod tests {
         ));
         assert!(check.running());
         assert!(matches!(check.cells[0].last, Some(Outcome::Measured(_))));
-        check.tick(true);
-        assert!(!check.running() && check.cancelled && check.busy);
+        check.cancel("Cancelled");
+        assert!(!check.running() && check.cancelled);
         assert_eq!(check.index, 1);
-        check.start();
-        assert!(!check.running());
+        assert!(matches!(check.cells[0].last, Some(Outcome::Measured(_))));
     }
 
     #[test]
@@ -627,22 +556,16 @@ mod tests {
             None,
         )));
         check.cells[0].interrupted = Some(Interruption::Busy("resource unavailable".into()));
-        let available = check.selectable();
-        let view = check.view(false, false, VideoFormat::H264, &available);
+        let view = check.view(false);
         let encoder = &view.rows[0].encode;
         assert_eq!(encoder.status, CodecCapabilityStatus::Busy);
         assert_eq!(
             encoder.last_valid.as_ref().unwrap().status,
             CodecCapabilityStatus::Passed
         );
-        assert!(!view.session_busy);
-        check.tick(true);
-        let view = check.view(false, false, VideoFormat::H264, &available);
-        assert!(view.session_busy);
-        assert_eq!(view.rows[0].encode.status, CodecCapabilityStatus::Busy);
         assert_eq!(view.rows[0].decode.status, CodecCapabilityStatus::Untested);
         check.cells[0].interrupted = None;
-        let view = check.view(false, false, VideoFormat::H264, &available);
+        let view = check.view(false);
         assert_eq!(view.rows[0].encode.status, CodecCapabilityStatus::Passed);
         let stored = serde_json::to_string(&check.cells[0]).unwrap();
         let restored: Cell = serde_json::from_str(&stored).unwrap();
@@ -683,6 +606,42 @@ mod tests {
     }
 
     #[test]
+    fn decode_summary_names_the_working_path_and_scopes_unavailability_to_the_app() {
+        use moqcast_ui::v2::codecs::CodecCapabilityStatus;
+
+        let mut check = Check::default();
+        // H.264 can be watched in software when its hardware path refuses the input.
+        check.cells[2].last = Some(Outcome::Unavailable("input type refused".into()));
+        check.cells[3].last = Some(sample("openh264", "avc3.640028", 8));
+        // H.265 has no software path to use when the native decoder is missing.
+        check.cells[6].last = Some(Outcome::Unavailable("no decoder MFT found".into()));
+        check.cells[7].last = Some(Outcome::NotIntegrated);
+        for chinese in [true, false] {
+            let view = check.view(chinese);
+            let decoded = &view.rows[0].decode;
+            assert_eq!(decoded.status, CodecCapabilityStatus::Passed);
+            assert!(decoded.reason.contains(if chinese {
+                "软件路径"
+            } else {
+                "software path"
+            }));
+            let hevc = &view.rows[1].decode;
+            assert_eq!(hevc.status, CodecCapabilityStatus::Unavailable);
+            assert!(hevc.reason.contains("MoQCast"));
+            let [hw, sw] = hevc.paths.unwrap();
+            assert_eq!(hw.developer.detail, Some("no decoder MFT found"));
+            assert_eq!(
+                sw.developer.detail,
+                Some(if chinese {
+                    "当前版本未接入"
+                } else {
+                    "Not integrated in this build"
+                })
+            );
+        }
+    }
+
+    #[test]
     fn independent_paths_survive_reload_and_corruption_of_a_sibling() {
         let mut store = Memory::default();
         let mut check = Check::load(None, "first adapter".into());
@@ -691,23 +650,13 @@ mod tests {
         check.cells[2].last = Some(Outcome::NotIntegrated);
         check.save(&mut store);
         let loaded = Check::load(Some(&store), "first adapter".into());
-        assert!(loaded.has_result(VideoFormat::H264, Direction::Share));
-        assert!(!loaded.has_result(VideoFormat::H264, Direction::Watch));
-        let available = loaded.selectable();
-        let view = loaded.view(false, true, VideoFormat::H264, &available);
+
+        let view = loaded.view(false);
         let [hw, sw] = view.rows[0].encode.paths.unwrap();
         assert_eq!(hw.developer.execution, Some("hardware"));
         assert_eq!(sw.developer.execution, Some("software"));
         assert_eq!(hw.developer.backend, Some("native"));
         assert_eq!(sw.developer.backend, Some("openh264"));
-        assert!(
-            loaded
-                .view(false, false, VideoFormat::H264, &available)
-                .rows[0]
-                .encode
-                .paths
-                .is_none()
-        );
         let moved = Check::load(Some(&store), "new adapter".into());
         assert!(moved.cells[0].stale && !moved.cells[1].stale);
         let mut raw: serde_json::Value =
@@ -716,46 +665,37 @@ mod tests {
         store.set_string(Check::KEY, raw.to_string());
         let partial = Check::load(Some(&store), "first adapter".into());
         assert!(partial.cells[0].last.is_none());
-        assert!(partial.has_result(VideoFormat::H264, Direction::Share));
+
         assert!(matches!(partial.cells[1].last, Some(Outcome::Measured(_))));
     }
 
     #[test]
-    fn negative_only_after_all_paths_refuse_and_migrates_only_verified_classes() {
-        let mut check = Check::load(None, "gpu".into());
-        check.cells[0].last = Some(Outcome::NotIntegrated);
-        assert!(!check.unavailable(VideoFormat::H264, Direction::Share));
-        check.cells[0].last = Some(Outcome::Unavailable("no hardware encoder".into()));
-        assert!(!check.has_result(VideoFormat::H264, Direction::Share));
-        check.cells[1].last = Some(Outcome::Unavailable("no encoder".into()));
-        assert!(check.unavailable(VideoFormat::H264, Direction::Share));
-        assert!(check.has_result(VideoFormat::H264, Direction::Share));
-        check.cells[1].stale = true;
-        assert!(!check.unavailable(VideoFormat::H264, Direction::Share));
-
-        let mut old: [Cell; 10] = Default::default();
-        old[0].last = Some(sample("openh264", "avc3.640028", 30));
-        old[1].last = Some(sample("videotoolbox", "avc3.640028", 8));
+    fn standalone_storage_neither_imports_nor_overwrites_desktop_settings() {
         let mut store = Memory::default();
-        store.set_string(
-            Check::LEGACY_KEY,
-            serde_json::to_string(&(&check.identity, "gpu", old)).unwrap(),
+        let mut seed = Check::load(None, "test adapter".into());
+        seed.cells[1].last = Some(sample("openh264", "avc3.640028", 30));
+        seed.save(&mut store);
+        let previous = store.0.remove(Check::KEY).unwrap();
+        for key in [
+            "moqcast.local-codec-check.v1",
+            "moqcast.local-codec-check.v2",
+        ] {
+            store.set_string(key, previous.clone());
+        }
+        store.set_string("moqcast.default-share-format", "VP9".into());
+        let product_values = store.0.clone();
+        let isolated = Check::load(Some(&store), "test adapter".into());
+        assert!(isolated.cells.iter().all(|cell| cell.last.is_none()));
+        isolated.save(&mut store);
+        assert!(store.0.remove(Check::KEY).is_some());
+        assert_eq!(store.0, product_values);
+        store.set_string(Check::KEY, "corrupt".into());
+        assert!(
+            Check::load(Some(&store), "test adapter".into())
+                .cells
+                .iter()
+                .all(|cell| cell.last.is_none())
         );
-        let mut legacy: serde_json::Value =
-            serde_json::from_str(&store.0[Check::LEGACY_KEY]).unwrap();
-        legacy[2][0]["last"]["Measured"]
-            .as_object_mut()
-            .unwrap()
-            .remove("execution");
-        store.set_string(Check::LEGACY_KEY, legacy.to_string());
-        let moved = Check::load(Some(&store), "gpu".into());
-        assert!(moved.dirty);
-        assert!(matches!(moved.cells[1].last, Some(Outcome::Measured(_))));
-        assert!(moved.cells[0].last.is_none());
-        assert!(!moved.has_result(VideoFormat::H264, Direction::Watch));
-        store.set_string(Check::KEY, "corrupt-v2".into());
-        let reset = Check::load(Some(&store), "gpu".into());
-        assert!(!reset.has_result(VideoFormat::H264, Direction::Share));
     }
 
     #[test]
@@ -775,9 +715,8 @@ mod tests {
         let raw = store.0.get(Check::KEY).unwrap();
         let mut restored = Check::load(None, "renderer".into());
         restored.restore_v2_with(raw, |id| (id == device.id).then(|| device.clone()));
-        assert!(restored.has_result(VideoFormat::H264, Direction::Share));
-        let choices = restored.selectable();
-        let view = restored.view(false, true, VideoFormat::H264, &choices);
+
+        let view = restored.view(false);
         let hardware = view.rows[0].encode.paths.unwrap()[0];
         assert_eq!(hardware.developer.adapter, Some("codec-device"));
         assert_eq!(hardware.developer.driver, Some("driver-a"));
@@ -800,7 +739,7 @@ mod tests {
     }
 
     #[test]
-    fn past_device_test_without_device_id_does_not_repeat_first_use() {
+    fn hardware_receipt_without_device_id_requires_recheck_after_reload() {
         use moqcast_ui::v2::codecs::CodecCapabilityStatus;
         let mut store = Memory::default();
         let mut check = Check::load(None, "display".into());
@@ -811,28 +750,13 @@ mod tests {
         check.save(&mut store);
         for _ in 0..2 {
             let previous = Check::load(Some(&store), "display".into());
-            assert!(previous.has_result(VideoFormat::H265, Direction::Watch));
-            let formats = previous.selectable();
-            let view = previous.view(false, true, VideoFormat::H264, &formats);
+
+            let view = previous.view(false);
             let hardware = view.rows[1].decode.paths.unwrap()[0];
             assert_eq!(hardware.status, CodecCapabilityStatus::Recheck);
             assert_eq!(hardware.developer.adapter, None);
             previous.save(&mut store);
         }
-        assert!(
-            !Check::load(Some(&store), "changed".into())
-                .has_result(VideoFormat::H265, Direction::Watch)
-        );
-        check.cells[6].last = Some(Outcome::Unavailable("no decoder".into()));
-        check.save(&mut store);
-        let restored = Check::load(Some(&store), "display".into());
-        assert!(restored.has_result(VideoFormat::H265, Direction::Watch));
-        assert!(!restored.unavailable(VideoFormat::H265, Direction::Watch));
-        check.cells[6].last = Some(Outcome::NotIntegrated);
-        check.save(&mut store);
-        let unchanged_build = Check::load(Some(&store), "changed".into());
-        assert!(unchanged_build.has_result(VideoFormat::H265, Direction::Watch));
-        assert!(unchanged_build.unavailable(VideoFormat::H265, Direction::Watch));
     }
 
     #[test]
@@ -842,8 +766,7 @@ mod tests {
             unreachable!()
         };
         check.cells[2].last = Some(Outcome::Unverified(output));
-        let selectable = check.selectable();
-        let view = check.view(false, true, VideoFormat::H264, &selectable);
+        let view = check.view(false);
         let path = view.rows[0].decode.paths.unwrap()[0];
         assert_eq!(
             path.status,
@@ -851,12 +774,11 @@ mod tests {
         );
         assert_eq!(path.developer.execution, Some("Unconfirmed"));
         assert_eq!(path.developer.frames, Some(8));
-        assert!(check.has_result(VideoFormat::H264, Direction::Watch));
-        assert!(!check.unavailable(VideoFormat::H264, Direction::Watch));
+
         let mut store = Memory::default();
         check.save(&mut store);
         let restored = Check::load(Some(&store), "renderer".into());
-        assert!(restored.has_result(VideoFormat::H264, Direction::Watch));
+
         assert!(matches!(
             restored.cells[2].last,
             Some(Outcome::Unverified(_))

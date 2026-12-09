@@ -412,18 +412,14 @@ fn codec_table_uses_neutral_selection_light_green_available_and_full_36pt_hit_wi
                 },
                 |root| {
                     egui::CentralPanel::default().show(root, |ui| {
-                        action = codecs::settings_detail_view(
+                        action = codecs::probe_view(
                             ui,
                             &CodecCapabilitiesView {
                                 locale: PlayerInfoLocale::Chinese,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
                                 target_spec: "1080p · 30 fps",
                                 target_fps: Some(30),
                                 probe: CodecProbeState::Completed,
                                 rows: sample_codec_rows(),
-                                session_busy: false,
-                                developer_mode: true,
                             },
                             state,
                         );
@@ -749,18 +745,14 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                 },
                 |root| {
                     v2::settings_dialog(root.ctx(), |ui| {
-                        codecs::settings_detail_view(
+                        codecs::probe_view(
                             ui,
                             &CodecCapabilitiesView {
                                 locale,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
                                 target_spec: "1080p · 30 fps",
                                 target_fps: Some(30),
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("H265 sustained below target.", false),
-                                session_busy: false,
-                                developer_mode: true,
                             },
                             state,
                         )
@@ -905,18 +897,14 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                 },
                 |root| {
                     v2::settings_dialog(root.ctx(), |ui| {
-                        codecs::settings_detail_view(
+                        codecs::probe_view(
                             ui,
                             &CodecCapabilitiesView {
                                 locale: PlayerInfoLocale::Chinese,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
                                 target_spec: "1080p · 30 fps",
                                 target_fps: Some(30),
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("H265 detail.", false),
-                                session_busy: false,
-                                developer_mode: true,
                             },
                             state,
                         )
@@ -996,18 +984,14 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                 },
                 |root| {
                     v2::settings_dialog(root.ctx(), |ui| {
-                        codecs::settings_detail_view(
+                        codecs::probe_view(
                             ui,
                             &CodecCapabilitiesView {
                                 locale: PlayerInfoLocale::Chinese,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
                                 target_spec: "1080p · 30 fps",
                                 target_fps: Some(30),
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("Short detail.", false),
-                                session_busy: false,
-                                developer_mode: true,
                             },
                             &mut state,
                         )
@@ -1042,18 +1026,14 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                 },
                 |root| {
                     v2::settings_dialog(root.ctx(), |ui| {
-                        codecs::settings_detail_view(
+                        codecs::probe_view(
                             ui,
                             &CodecCapabilitiesView {
                                 locale: PlayerInfoLocale::Chinese,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
                                 target_spec: "1080p · 30 fps",
                                 target_fps: Some(30),
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("Long developer mode detail explanation.", true),
-                                session_busy: false,
-                                developer_mode: true,
                             },
                             state,
                         )
@@ -1264,18 +1244,14 @@ fn selected_codec_cell_steps_neutral_fill_across_rest_hover_press_release_and_le
                 },
                 |root| {
                     egui::CentralPanel::default().show(root, |ui| {
-                        action = codecs::settings_detail_view(
+                        action = codecs::probe_view(
                             ui,
                             &CodecCapabilitiesView {
                                 locale: PlayerInfoLocale::Chinese,
-                                default_format: CodecFormat::H264,
-                                selectable_formats: &CodecFormat::ALL,
                                 target_spec: "1080p · 30 fps",
                                 target_fps: Some(30),
                                 probe: CodecProbeState::Completed,
                                 rows: sample_codec_rows(),
-                                session_busy: false,
-                                developer_mode: true,
                             },
                             state,
                         );
@@ -1425,18 +1401,14 @@ fn item_26_codec_matrix_composite_tab_group_and_arrow_navigation() {
             },
             |root| {
                 v2::settings_dialog(root.ctx(), |ui| {
-                    action = codecs::settings_detail_view(
+                    action = codecs::probe_view(
                         ui,
                         &CodecCapabilitiesView {
                             locale: PlayerInfoLocale::Chinese,
-                            default_format: CodecFormat::H264,
-                            selectable_formats: &CodecFormat::ALL,
                             target_spec: "1080p · 30 fps",
                             target_fps: Some(30),
                             probe: CodecProbeState::Completed,
                             rows: make_rows(),
-                            session_busy: false,
-                            developer_mode: true,
                         },
                         state,
                     );
@@ -1974,18 +1946,14 @@ fn item_30_readonly_badges_only_session_override_has_soft_fill() {
                         can_retry: false,
                     },
                 );
-                let _ = codecs::settings_detail_view(
+                let _ = codecs::probe_view(
                     ui,
                     &CodecCapabilitiesView {
                         locale: PlayerInfoLocale::Chinese,
-                        default_format: CodecFormat::H264,
-                        selectable_formats: &CodecFormat::ALL,
                         target_spec: "1080p · 30 fps",
                         target_fps: Some(30),
                         probe: CodecProbeState::Completed,
                         rows: CodecRowView::all_untested("1080p · 30 fps"),
-                        session_busy: false,
-                        developer_mode: true,
                     },
                     &mut state,
                 );
@@ -2052,7 +2020,6 @@ fn item_31_codec_dropdowns_right_aligned_stable_width_and_empty_copy() {
                          locale: PlayerInfoLocale,
                          settings_mode: bool|
      -> (Rect, f32) {
-        let mut state = CodecPanelState::default();
         let mut row_right = 0.0;
         let mut out = ctx.run_ui(
             RawInput {
@@ -2063,21 +2030,7 @@ fn item_31_codec_dropdowns_right_aligned_stable_width_and_empty_copy() {
                 egui::CentralPanel::default().show(root, |ui| {
                     row_right = ui.available_rect_before_wrap().right();
                     if settings_mode {
-                        let _ = codecs::settings_detail_view(
-                            ui,
-                            &CodecCapabilitiesView {
-                                locale,
-                                default_format: selected,
-                                selectable_formats: selectable,
-                                target_spec: "1080p · 30 fps",
-                                target_fps: Some(30),
-                                probe: CodecProbeState::Completed,
-                                rows: CodecRowView::all_untested("1080p · 30 fps"),
-                                session_busy: false,
-                                developer_mode: false,
-                            },
-                            &mut state,
-                        );
+                        let _ = codecs::settings_detail_view(ui, locale, selected, selectable);
                     } else {
                         let _ = codecs::share_format_picker(
                             ui,

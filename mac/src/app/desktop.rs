@@ -10,9 +10,6 @@ impl MoqCastApp {
     pub(super) fn nearby_pending(&self) -> bool {
         self.nearby_action_pending.is_some()
     }
-    pub(super) fn nearby_session(s: &AppSnapshot, _peer: Option<&str>) -> (Option<String>, u64) {
-        (s.local_peer_id.clone(), s.session.generation().value())
-    }
     pub(super) fn can_watch_target(&self, s: &AppSnapshot, peer: &str, path: &str) -> bool {
         s.can_watch(peer, path)
     }
@@ -27,12 +24,9 @@ impl MoqCastApp {
         Some((source.clone(), s.share_system_audio))
     }
     pub(super) fn request_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
-        if let Some(intent) = self.offer_media(intent) {
-            self.dispatch_media(intent, state);
+        if !self.intent_valid(&intent, state) {
+            return;
         }
-    }
-    pub(super) fn dispatch_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
-        self.format.check.cancel("Starting media session");
         match intent {
             MediaIntent::Share {
                 destination,
@@ -40,7 +34,7 @@ impl MoqCastApp {
                 ..
             } => {
                 let sent = match destination {
-                    Destination::Nearby(..) => self.runtime.start_sharing(format),
+                    Destination::Nearby => self.runtime.start_sharing(format),
                     Destination::Relay(connection, prefix, request) => {
                         let sent = self.runtime.start_relay_share(connection, prefix, format);
                         if sent {
@@ -270,11 +264,7 @@ impl MoqCastApp {
         if self.settings_open {
             let response = moqcast_ui::v2::settings_dialog(root.ctx(), |ui| {
                 if self.format.detail_open() {
-                    return self.format.detail(
-                        ui,
-                        self.locale == Locale::Chinese,
-                        self.developer_mode,
-                    );
+                    return self.format.detail(ui, self.locale == Locale::Chinese);
                 }
 
                 let close = dialog_header(

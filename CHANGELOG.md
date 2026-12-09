@@ -13,7 +13,7 @@ MoQCast 会为所选视频格式优先尝试可用的硬件编解码器，并在
 #### 更新
 
 - **默认格式与本场选择。** 在设置中保存常用的共享格式，也可以在开播前只为本场选择 H.264、H.265、AV1、VP8 或 VP9。观看时可在播放信息中查看实际收到的格式。
-- **本机编解码检测。** 开启开发者模式后可分别检测五种格式的硬件和软件编码、解码，并在本机保存结果。日常共享与观看可直接开始。各设备可用的后端取决于系统、驱动和格式。
+- **会话信息。** 共享和观看都可以直接开始，无需预先检测。开启开发者模式后，可在会话信息中查看实际使用的后端。
 - **桌面操作。** 在 Relay 已连接状态栏点击地址即可复制服务器地址并看到确认提示。附近设备列表可区分同名设备。
 
 #### 下载与安装
@@ -31,7 +31,7 @@ MoQCast now tries an available hardware codec first and can fall back to a softw
 #### Changes
 
 - **Default and per-session formats.** Save your preferred sharing format in Settings, or choose H.264, H.265, AV1, VP8, or VP9 for a single session before starting it. Playback information shows the format received.
-- **Local codec checks.** In developer mode, you can test hardware and software encoding and decoding separately for all five formats and save the results on this computer. You can start sharing or watching immediately in normal use. Available backends depend on the system, driver, and format.
+- **Session information.** You can start sharing or watching without running a codec check. In developer mode, session information shows which backend was used.
 - **Desktop controls.** Click the connected relay address to copy the server address and see confirmation. The Nearby list helps distinguish devices with the same name.
 
 #### Downloads and installation

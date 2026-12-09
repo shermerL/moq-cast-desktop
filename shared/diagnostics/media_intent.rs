@@ -1,12 +1,10 @@
-//! A clicked media action may wait for a developer capability check. Revalidate the
-//! original source or announcement before sending it to the platform's media owner.
-use super::{IntentSnapshot, IntentSource, Locale, MoqCastApp, Page, RelayGeneration};
+//! Validate the selected source or announced track before dispatching to the media owner.
+use super::{IntentSnapshot, IntentSource, MoqCastApp, Page, RelayGeneration};
 use crate::{relay, video_format::VideoFormat};
-use eframe::egui;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Destination {
-    Nearby(Option<String>, u64),
+    Nearby,
     Relay(RelayGeneration, relay::PublishPrefix, u64),
 }
 
@@ -21,7 +19,6 @@ pub(super) enum MediaIntent {
     WatchNearby {
         peer: String,
         path: String,
-        session: (Option<String>, u64),
         revision: u64,
     },
     WatchRelay(relay::Selection),
@@ -45,8 +42,7 @@ impl MoqCastApp {
                 )
             }
             Page::ScreenShare if state.access().publish() && !self.nearby_pending() => {
-                let (id, epoch) = Self::nearby_session(state, None);
-                Destination::Nearby(id, epoch)
+                Destination::Nearby
             }
             _ => return None,
         };
@@ -66,23 +62,10 @@ impl MoqCastApp {
         path: String,
     ) -> Option<MediaIntent> {
         Some(MediaIntent::WatchNearby {
-            session: Self::nearby_session(state, Some(&peer)),
             revision: state.remote_screens.get(&path)?.revision,
             peer,
             path,
         })
-    }
-
-    pub(super) fn offer_media(&mut self, intent: MediaIntent) -> Option<MediaIntent> {
-        let missing = self.developer_mode
-            && match &intent {
-                MediaIntent::Share { format, .. } => self.format.needs_share_check(*format),
-                // Both announcement directories expose paths before subscribing to the catalog.
-                MediaIntent::WatchNearby { .. } | MediaIntent::WatchRelay(_) => {
-                    self.format.needs_watch_check(None)
-                }
-            };
-        self.first_use.offer(intent, missing)
     }
 
     pub(super) fn intent_valid(&self, intent: &MediaIntent, state: &IntentSnapshot) -> bool {
@@ -98,12 +81,10 @@ impl MoqCastApp {
             MediaIntent::WatchNearby {
                 peer,
                 path,
-                session,
                 revision,
             } => {
                 self.page == Page::Nearby
                     && !self.nearby_pending()
-                    && Self::nearby_session(state, Some(peer)) == *session
                     && state
                         .remote_screens
                         .get(path)
@@ -111,15 +92,5 @@ impl MoqCastApp {
                     && self.can_watch_target(state, peer, path)
             }
         }
-    }
-
-    pub(super) fn poll_media(&mut self, ctx: &egui::Context, valid: bool) -> Option<MediaIntent> {
-        self.first_use.poll(
-            ctx,
-            self.locale == Locale::Chinese,
-            self.developer_mode,
-            &mut self.format.check,
-            |_| valid,
-        )
     }
 }
