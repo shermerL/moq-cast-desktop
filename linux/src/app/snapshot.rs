@@ -211,6 +211,8 @@ impl PeerSnapshot {
 /// One remote screen path retained across announcement withdrawal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteScreenSnapshot {
+    /// Identity of the announcement, including another publication at the same path.
+    pub(crate) revision: u64,
     /// Peer id encoded in the screen broadcast path.
     pub peer_id: String,
     /// Current announcement state.
@@ -395,6 +397,15 @@ impl AppSnapshot {
 
     /// Apply one remote screen announcement or withdrawal.
     pub fn update_remote_screen(&mut self, path: String, available: bool) -> bool {
+        self.update_remote_announcement(path, available, false)
+    }
+
+    pub(crate) fn update_remote_announcement(
+        &mut self,
+        path: String,
+        available: bool,
+        replaced: bool,
+    ) -> bool {
         let Some(peer_id) = screen_path::peer_id(&path).map(str::to_owned) else {
             return false;
         };
@@ -407,16 +418,17 @@ impl AppSnapshot {
         } else {
             ScreenAvailability::Withdrawn
         };
-        if self
-            .remote_screens
-            .get(&path)
-            .is_some_and(|screen| screen.peer_id == peer_id && screen.availability == availability)
+        if !replaced
+            && self.remote_screens.get(&path).is_some_and(|screen| {
+                screen.peer_id == peer_id && screen.availability == availability
+            })
         {
             return false;
         }
         self.remote_screens.insert(
             path.clone(),
             RemoteScreenSnapshot {
+                revision: moqcast_lan_state::next_announcement_revision(),
                 peer_id: peer_id.clone(),
                 availability: availability.clone(),
             },

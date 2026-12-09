@@ -4,6 +4,76 @@ use egui::{Align, Layout, RichText, UiBuilder, vec2};
 use moqcast_ui::v2::{self, Action, ActionTone, Metrics, Palette, StatusTone};
 
 impl MoqCastApp {
+    pub(super) fn nearby_pending(&self) -> bool {
+        self.nearby_turn_off_pending
+    }
+    pub(super) fn nearby_session(s: &AppSnapshot, _peer: Option<&str>) -> (Option<String>, u64) {
+        (s.local_peer_id.clone(), s.view_generation)
+    }
+    pub(super) fn can_watch_target(&self, s: &AppSnapshot, peer: &str, path: &str) -> bool {
+        s.remote_screens
+            .get(path)
+            .is_some_and(|screen| screen.peer_id == peer)
+            && s.can_watch(path)
+    }
+    pub(super) fn intent_source(&self, s: &AppSnapshot) -> Option<(IntentSource, bool)> {
+        Some((
+            s.sources.selected(self.selected_source.as_ref())?,
+            self.system_audio,
+        ))
+    }
+    pub(super) fn request_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
+        if let Some(intent) = self.offer_media(intent) {
+            self.dispatch_media(intent, state);
+        }
+    }
+    pub(super) fn dispatch_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
+        match intent {
+            MediaIntent::Share {
+                destination,
+                source,
+                audio: system_audio,
+                format,
+            } => {
+                match destination {
+                    Destination::Nearby(..) => self.send(UserCommand::StartScreenShare {
+                        source,
+                        system_audio,
+                        format,
+                    }),
+                    Destination::Relay(connection, prefix, request) => {
+                        self.send(UserCommand::StartRelayShare {
+                            connection,
+                            prefix,
+                            source,
+                            system_audio,
+                            format,
+                        });
+                        if self.command_error.is_none() {
+                            self.relay_ui.publish_pending = Some((connection, request));
+                        }
+                    }
+                };
+                if self.command_error.is_none() {
+                    self.format.submitted(state.failed_encoder);
+                }
+            }
+            MediaIntent::WatchNearby { path, revision, .. } => {
+                self.send(UserCommand::StartWatching { path, revision });
+                if self.command_error.is_none() {
+                    self.page = Page::Watch;
+                }
+            }
+            MediaIntent::WatchRelay(selection) => {
+                let cmd = crate::relay::Command::Watch(selection);
+                self.send(UserCommand::Relay(cmd.clone()));
+                if self.command_error.is_none() {
+                    self.relay_ui.queued(&cmd, &state.relay);
+                }
+            }
+        }
+    }
+
     pub(super) fn desktop_shell(&mut self, root: &mut egui::Ui, snapshot: &AppSnapshot) {
         // Keep local shutdown intent until the resource owner has finished releasing LAN state.
         if !snapshot.lan_stopping
@@ -279,6 +349,9 @@ impl MoqCastApp {
                             status: (tone, status),
                         },
                     ) {
+                        Some(ActionRequest::Command(crate::relay::Command::Watch(selection))) => {
+                            self.request_media(MediaIntent::WatchRelay(selection), snapshot);
+                        }
                         Some(ActionRequest::Command(command)) => {
                             self.send(UserCommand::Relay(command.clone()));
                             if self.command_error.is_none() {
@@ -376,18 +449,14 @@ impl MoqCastApp {
                             })
                             .inner;
                         if enabled && let Some(command) = command {
-                            let publish = matches!(command, UserCommand::StartRelayShare { .. });
-                            let starting =
-                                publish || matches!(command, UserCommand::StartScreenShare { .. });
-                            self.send(command);
-                            if starting && self.command_error.is_none() {
-                                self.format.submitted(snapshot.failed_encoder);
-                            }
-                            if publish && self.command_error.is_none() {
-                                self.relay_ui.publish_pending = Some((
-                                    snapshot.relay.lifecycle.generation(),
-                                    snapshot.relay.publish_request,
-                                ));
+                            match command {
+                                UserCommand::StartRelayShare { .. }
+                                | UserCommand::StartScreenShare { .. } => {
+                                    if let Some(intent) = self.share_intent(snapshot) {
+                                        self.request_media(intent, snapshot);
+                                    }
+                                }
+                                command => self.send(command),
                             }
                         }
                     }
@@ -424,6 +493,7 @@ impl MoqCastApp {
                     &mut self.theme_preference,
                     &mut self.developer_mode,
                     &mut self.diagnostics,
+                    &mut self.format,
                 ) {
                     self.locale = locale;
                 }
@@ -603,9 +673,11 @@ impl MoqCastApp {
         ) {
             match action {
                 pages::nearby::NearbyAction::Details(id) => self.selected_peer = Some(id),
-                pages::nearby::NearbyAction::Watch(command) => {
-                    self.page = Page::Watch;
-                    self.send(command);
+                pages::nearby::NearbyAction::Watch(peer) => {
+                    let path = crate::screen_path::for_peer(&peer);
+                    if let Some(intent) = self.nearby_watch_intent(snapshot, peer, path) {
+                        self.request_media(intent, snapshot);
+                    }
                 }
             }
         }

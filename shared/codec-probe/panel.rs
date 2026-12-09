@@ -1,5 +1,5 @@
 //! Project measured cells into the shared native controls.
-use super::{Check, Interruption, Outcome};
+use super::{Check, Direction, Interruption, Outcome, PATHS_PER_FORMAT, Trial};
 use crate::video_format::VideoFormat;
 use moqcast_ui::{PlayerInfoLocale, v2::codecs::*};
 
@@ -25,12 +25,9 @@ impl Check {
     pub(crate) fn selectable(&self) -> Vec<CodecFormat> {
         VideoFormat::FORMATS
             .iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                let c = &self.cells[i * 2];
-                !matches!(c.last, Some(Outcome::Unavailable(_))) || c.stale
-            })
-            .map(|(_, f)| ui_format(*f))
+            .copied()
+            .filter(|f| !self.unavailable(*f, Direction::Share))
+            .map(ui_format)
             .collect()
     }
 
@@ -44,15 +41,15 @@ impl Check {
         let state = if self.running() {
             CodecProbeState::Running(CodecProbeProgress {
                 current: CodecCellId {
-                    format: CodecFormat::ALL[self.index / 2],
-                    direction: if self.index.is_multiple_of(2) {
+                    format: CodecFormat::ALL[self.index / PATHS_PER_FORMAT],
+                    direction: if (self.index / 2).is_multiple_of(2) {
                         CodecDirection::ShareEncode
                     } else {
                         CodecDirection::WatchDecode
                     },
                 },
                 completed: self.index as u8,
-                total: (VideoFormat::FORMATS.len() * 2) as u8,
+                total: (VideoFormat::FORMATS.len() * PATHS_PER_FORMAT) as u8,
             })
         } else if self.cancelled {
             CodecProbeState::Cancelled
@@ -89,48 +86,27 @@ impl Check {
     fn cell(&self, index: usize, chinese: bool, developer: bool) -> CodecCellView<'_> {
         use CodecCapabilityStatus as S;
         let text = |zh, en| if chinese { zh } else { en };
-        let c = &self.cells[index];
-        let (last, mut details) = match &c.last {
-            Some(Outcome::Measured(m)) => (
-                if m.passed() {
-                    S::Passed
-                } else {
-                    S::BelowTarget
-                },
-                CodecDeveloperDetails {
-                    backend: Some(&m.backend),
-                    profile: Some(&m.profile),
-                    frames: Some(m.frames as u32),
-                    elapsed_ms: Some(m.elapsed_us / 1000),
-                    measured_fps: Some(m.fps() as f32),
-                    payload_bytes: Some(m.bytes),
-                    bitrate_kbps: Some((m.bitrate() / 1000) as u32),
-                    spec: Some(SPEC),
-                    ..Default::default()
-                },
-            ),
-            Some(Outcome::Unavailable(reason)) => (
-                S::Unavailable,
-                CodecDeveloperDetails {
-                    detail: Some(reason),
-                    ..Default::default()
-                },
-            ),
-            _ => (S::Untested, Default::default()),
+        let path_start = index * 2;
+        let (hardware, hw_last) = self.path_view(path_start, chinese);
+        let (software, sw_last) = self.path_view(path_start + 1, chinese);
+        // A working tier makes the format usable. Otherwise incomplete/unknown paths take
+        // precedence over "unavailable" so a partial run never turns into a false negative.
+        let priority = |s| match s {
+            S::Running => 8,
+            S::Passed => 7,
+            S::BelowTarget => 6,
+            S::Busy => 5,
+            S::Recheck => 4,
+            S::Incomplete => 3,
+            S::Untested => 2,
+            S::Unavailable => 1,
         };
-        let status = if index / 2 >= VideoFormat::FORMATS.len() {
-            S::Unavailable
-        } else if self.running() && index == self.index {
-            S::Running
-        } else if matches!(c.interrupted, Some(Interruption::Busy(_))) {
-            S::Busy
-        } else if c.interrupted.is_some() {
-            S::Incomplete
-        } else if c.stale {
-            S::Recheck
+        let (active, last) = if priority(software.status) > priority(hardware.status) {
+            (software, sw_last)
         } else {
-            last
+            (hardware, hw_last)
         };
+        let status = active.status;
         let reason = match status {
             S::Passed => text(
                 "短测出帧并达到 30 fps。",
@@ -138,38 +114,113 @@ impl Check {
             ),
             S::BelowTarget => text(
                 "已出帧，本次短测低于目标帧率。",
-                "Produced frames below the target rate in this short check.",
+                "Produced verified frames below the target rate.",
             ),
-            S::Unavailable => text(
-                "本机当前没有可用路径。",
-                "No usable local path for this configuration.",
-            ),
-            S::Busy => text(
-                "编码器暂时被占用，请稍后重新检测。",
-                "The encoder is busy. Run the check again later.",
-            ),
-            S::Incomplete => text(
-                "本项未完成，可重新检测。",
-                "This check did not finish. Run it again.",
-            ),
+            S::Unavailable => text("两种路径均不可用。", "Neither path is available."),
+            S::Busy => text("编解码器暂时被占用。", "The codec is temporarily busy."),
+            S::Incomplete => text("本项结果尚未确认。", "This check has no confirmed result."),
             S::Recheck => text(
-                "环境已变化，可重新检测。",
-                "The environment changed. Run the check again.",
+                "显示上次检测结果，可重新检测。",
+                "Showing a previous result. Run the check to verify it.",
             ),
             _ => "",
         };
-        if let Some(Interruption::Busy(error) | Interruption::Incomplete(error)) = &c.interrupted {
-            details.detail = Some(error);
-        }
         CodecCellView {
             status,
-            spec: SPEC,
             reason,
-            last_valid: (last != S::Untested && status != last).then_some(CodecLastValid {
-                status: last,
-                spec: SPEC,
-            }),
-            developer: developer.then_some(details),
+            spec: SPEC,
+            last_valid: (matches!(last, S::Passed | S::BelowTarget | S::Unavailable)
+                && last != status)
+                .then_some(CodecLastValid {
+                    status: last,
+                    spec: SPEC,
+                }),
+            developer: None,
+            paths: developer.then_some([hardware, software]),
         }
+    }
+
+    fn path_view(&self, index: usize, chinese: bool) -> (CodecPathView<'_>, CodecCapabilityStatus) {
+        use CodecCapabilityStatus as S;
+        let c = &self.cells[index];
+        let trial = Trial::at(index);
+        let (last, mut developer) = match &c.last {
+            Some(result @ (Outcome::Measured(m) | Outcome::Unverified(m))) => {
+                let verified = matches!(result, Outcome::Measured(_));
+                let status = if !verified {
+                    S::Incomplete
+                } else if m.passed() {
+                    S::Passed
+                } else {
+                    S::BelowTarget
+                };
+                (
+                    status,
+                    CodecDeveloperDetails {
+                        backend: Some(&m.backend),
+                        execution: Some(
+                            m.execution.map(|path| path.label()).unwrap_or(if chinese {
+                                "未确认"
+                            } else {
+                                "Unconfirmed"
+                            }),
+                        ),
+                        adapter: m.device.as_ref().map(|device| device.id.as_str()),
+                        driver: m
+                            .device
+                            .as_ref()
+                            .and_then(|device| device.driver.as_deref()),
+                        profile: Some(&m.profile),
+                        frames: Some(m.frames as u32),
+                        elapsed_ms: Some(m.elapsed_us / 1000),
+                        measured_fps: Some(m.fps() as f32),
+                        payload_bytes: Some(m.bytes),
+                        bitrate_kbps: u32::try_from(m.bitrate() / 1000).ok(),
+                        spec: Some(SPEC),
+                        ..Default::default()
+                    },
+                )
+            }
+            Some(Outcome::Unavailable(reason)) => (
+                S::Unavailable,
+                CodecDeveloperDetails {
+                    detail: Some(reason),
+                    ..Default::default()
+                },
+            ),
+            Some(Outcome::NotIntegrated) => (
+                S::Unavailable,
+                CodecDeveloperDetails {
+                    detail: Some(if chinese {
+                        "当前版本未接入"
+                    } else {
+                        "Not integrated in this build"
+                    }),
+                    ..Default::default()
+                },
+            ),
+            _ => (S::Untested, Default::default()),
+        };
+        let status = if trial.is_none() {
+            developer.detail = Some(if chinese {
+                "当前版本未接入"
+            } else {
+                "Not integrated in this build"
+            });
+            S::Unavailable
+        } else if self.running() && index == self.index {
+            S::Running
+        } else if let Some(Interruption::Busy(error)) = &c.interrupted {
+            developer.detail = Some(error);
+            S::Busy
+        } else if let Some(Interruption::Incomplete(error)) = &c.interrupted {
+            developer.detail = Some(error);
+            S::Incomplete
+        } else if c.stale || c.device_unconfirmed {
+            S::Recheck
+        } else {
+            last
+        };
+        (CodecPathView { status, developer }, last)
     }
 }

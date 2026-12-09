@@ -547,6 +547,7 @@ pub(crate) enum RuntimeCommand {
     DisconnectRelay(Generation),
     WatchRelay(relay::Selection),
     WatchScreen {
+        revision: u64,
         peer: String,
         path: String,
     },
@@ -698,9 +699,13 @@ impl RuntimeOwner {
         self.frames.borrow().clone()
     }
 
-    pub(crate) fn watch_screen(&self, peer: String, path: String) -> bool {
+    pub(crate) fn watch_screen(&self, peer: String, path: String, revision: u64) -> bool {
         self.commands
-            .try_send(RuntimeCommand::WatchScreen { peer, path })
+            .try_send(RuntimeCommand::WatchScreen {
+                peer,
+                path,
+                revision,
+            })
             .is_ok()
     }
 
@@ -1152,9 +1157,17 @@ async fn run(
                     }
                 }
             }
-            RuntimeInput::Command(Some(RuntimeCommand::WatchScreen { peer, path })) => {
+            RuntimeInput::Command(Some(RuntimeCommand::WatchScreen {
+                peer,
+                path,
+                revision,
+            })) => {
                 if let Some(services) = &services
                     && snapshot.can_watch(&peer, &path)
+                    && snapshot
+                        .remote_screens
+                        .get(&path)
+                        .is_some_and(|s| s.revision == revision)
                 {
                     if let Err(error) = playback.stop().await {
                         snapshot.media_error = Some(error);
@@ -1980,6 +1993,7 @@ mod tests {
         snapshot.remote_screens.insert(
             path.clone(),
             ScreenView {
+                revision: 0,
                 peer_id: "peer".into(),
                 availability: ScreenAvailability::Available,
             },
@@ -2014,6 +2028,7 @@ mod tests {
         snapshot.remote_screens.insert(
             path.clone(),
             ScreenView {
+                revision: 0,
                 peer_id: "peer".into(),
                 availability: ScreenAvailability::Available,
             },
@@ -2534,6 +2549,7 @@ mod tests {
         snapshot.remote_screens.insert(
             crate::contract::screen_path("remote-peer"),
             ScreenView {
+                revision: 0,
                 peer_id: "remote-peer".to_owned(),
                 availability: ScreenAvailability::Available,
             },
@@ -2792,6 +2808,7 @@ mod tests {
                 replaced: false,
                 path: crate::contract::screen_path("internal-peer"),
                 view: ScreenView {
+                    revision: 0,
                     peer_id: "internal-peer".to_owned(),
                     availability: ScreenAvailability::Available,
                 },
@@ -2835,6 +2852,7 @@ mod tests {
                 replaced: false,
                 path: path.clone(),
                 view: ScreenView {
+                    revision: 0,
                     peer_id: "passive-peer".to_owned(),
                     availability: ScreenAvailability::Available,
                 },
@@ -2858,6 +2876,7 @@ mod tests {
                 replaced: false,
                 path,
                 view: ScreenView {
+                    revision: 0,
                     peer_id: "passive-peer".to_owned(),
                     availability: ScreenAvailability::Withdrawn,
                 },
@@ -2890,6 +2909,7 @@ mod tests {
                 replaced: false,
                 path: crate::contract::screen_path("passive-peer"),
                 view: ScreenView {
+                    revision: 0,
                     peer_id: "passive-peer".to_owned(),
                     availability: ScreenAvailability::Withdrawn,
                 },
@@ -2944,6 +2964,7 @@ mod tests {
                 replaced: false,
                 path: path.clone(),
                 view: ScreenView {
+                    revision: 0,
                     peer_id: "peer".into(),
                     availability: ScreenAvailability::Available,
                 },
@@ -2971,6 +2992,7 @@ mod tests {
         snapshot.remote_screens.insert(
             path.clone(),
             ScreenView {
+                revision: 0,
                 peer_id: "passive-peer".to_owned(),
                 availability: ScreenAvailability::Available,
             },
@@ -2999,6 +3021,7 @@ mod tests {
         snapshot.remote_screens.insert(
             path.clone(),
             ScreenView {
+                revision: 0,
                 peer_id: "passive-peer".to_owned(),
                 availability: ScreenAvailability::Unavailable,
             },
@@ -3695,6 +3718,7 @@ mod initial_scan_tests {
             s.remote_screens.insert(
                 path.clone(),
                 ScreenView {
+                    revision: 0,
                     peer_id: "peer".into(),
                     availability: ScreenAvailability::Available,
                 },

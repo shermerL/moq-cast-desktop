@@ -17,6 +17,7 @@ pub(crate) enum ScreenAvailability {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RemoteScreenView {
+    pub(crate) revision: u64,
     pub(crate) peer_id: String,
     pub(crate) availability: ScreenAvailability,
 }
@@ -33,7 +34,7 @@ struct Event {
 }
 
 pub(crate) struct Directory {
-    broadcasts: BTreeMap<String, moq_net::broadcast::Consumer>,
+    broadcasts: BTreeMap<String, (moq_net::broadcast::Consumer, u64)>,
     events: mpsc::Receiver<Event>,
     task: JoinHandle<()>,
 }
@@ -91,16 +92,33 @@ impl Directory {
 
     pub(crate) async fn recv(&mut self) -> Option<Update> {
         let event = self.events.recv().await?;
-        let availability = if let Some(broadcast) = event.broadcast {
-            self.broadcasts.insert(event.path.clone(), broadcast);
-            ScreenAvailability::Available
+        let (availability, revision) = if let Some(broadcast) = event.broadcast {
+            let revision = self
+                .broadcasts
+                .get(&event.path)
+                .filter(|(old, _)| {
+                    old.is_clone(&broadcast)
+                        || (old.info().epoch.is_some()
+                            && old.info().epoch == broadcast.info().epoch)
+                })
+                .map_or_else(
+                    moqcast_lan_state::next_announcement_revision,
+                    |(_, revision)| *revision,
+                );
+            self.broadcasts
+                .insert(event.path.clone(), (broadcast, revision));
+            (ScreenAvailability::Available, revision)
         } else {
-            self.broadcasts.remove(&event.path);
-            ScreenAvailability::Withdrawn
+            let revision = self
+                .broadcasts
+                .remove(&event.path)
+                .map_or(0, |(_, rev)| rev);
+            (ScreenAvailability::Withdrawn, revision)
         };
         Some(Update {
             path: event.path,
             view: RemoteScreenView {
+                revision,
                 peer_id: event.peer_id,
                 availability,
             },
@@ -108,7 +126,9 @@ impl Directory {
     }
 
     pub(crate) fn broadcast(&self, path: &str) -> Option<moq_net::broadcast::Consumer> {
-        self.broadcasts.get(path).cloned()
+        self.broadcasts
+            .get(path)
+            .map(|(broadcast, _)| broadcast.clone())
     }
 
     pub(crate) async fn stop(self) -> Result<(), String> {
@@ -159,6 +179,7 @@ mod tests {
             .expect("announcement bounded")
             .expect("available");
         assert_eq!(available.view.availability, ScreenAvailability::Available);
+        let first_revision = available.view.revision;
         let previous = directory
             .broadcast(&available.path)
             .expect("first broadcast");
@@ -180,6 +201,7 @@ mod tests {
             .expect("restart bounded")
             .expect("available again");
         assert_eq!(available.view.availability, ScreenAvailability::Available);
+        assert_ne!(first_revision, available.view.revision);
         let current = directory.broadcast(&available.path).expect("new broadcast");
         assert!(!current.is_closed());
         assert!(!current.is_clone(&previous));

@@ -9,6 +9,7 @@ pub(in crate::app) fn show(
     theme: &mut egui::ThemePreference,
     developer: &mut bool,
     diagnostics: &mut DiagnosticsUi,
+    format: &mut crate::app::media_diagnostics::FormatDraft,
 ) -> Option<Locale> {
     let mut selected = locale;
     egui::ScrollArea::vertical()
@@ -90,6 +91,7 @@ pub(in crate::app) fn show(
             if previous && !*developer {
                 diagnostics.hide_window();
             }
+            format.settings(ui, locale == Locale::Chinese);
             if *developer {
                 if diagnostics.dropped_count() > 0 {
                     v2::notice(

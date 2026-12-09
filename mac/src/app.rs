@@ -5,6 +5,12 @@ mod desktop;
 mod diagnostics;
 #[path = "../../shared/diagnostics/native_ui.rs"]
 mod media_diagnostics;
+#[path = "../../shared/diagnostics/media_intent.rs"]
+mod media_intent;
+use media_intent::{Destination, MediaIntent};
+type IntentSource = crate::publication::Selection;
+type IntentSnapshot = AppSnapshot;
+use crate::runtime::Generation as RelayGeneration;
 mod player;
 mod relay;
 mod system_lifecycle;
@@ -88,6 +94,7 @@ impl Locale {
 pub(crate) struct MoqCastApp {
     page: Page,
     format: media_diagnostics::FormatDraft,
+    first_use: media_diagnostics::FirstUse<MediaIntent>,
     relay_ui: relay::Ui,
     locale: Locale,
     developer_mode: bool,
@@ -153,7 +160,8 @@ impl MoqCastApp {
         };
         Ok(Self {
             page: Page::Nearby,
-            format: media_diagnostics::FormatDraft::load(context),
+            format: media_diagnostics::FormatDraft::load(context, developer_mode),
+            first_use: Default::default(),
             relay_ui: relay::Ui::from_storage(context.storage),
             locale,
             developer_mode,
@@ -420,6 +428,8 @@ impl eframe::App for MoqCastApp {
         }
         self.update_playback_texture(&snapshot);
         let player_active = self.page == Page::Watch && Self::player_active(&snapshot);
+        self.format
+            .sync_mode(self.developer_mode, app_frame.storage());
         self.format.check.tick(has_active_media(&snapshot));
         if self.format.check.running() {
             // The child can finish while the settings panel is closed and the UI is idle.
@@ -428,6 +438,7 @@ impl eframe::App for MoqCastApp {
         }
         let fullscreen = self.player.reconcile_fullscreen(ui.ctx(), player_active);
         if fullscreen {
+            self.poll_media(ui.ctx(), false);
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::BLACK))
                 .show(ui, |ui| self.watch_player(ui, &snapshot));
@@ -466,15 +477,23 @@ impl eframe::App for MoqCastApp {
             self.picker_pending = false;
         }
         self.show_turn_off_nearby_confirmation(ui.ctx());
+        self.format
+            .sync_mode(self.developer_mode, app_frame.storage());
+        if let Some(intent) = self.first_use.pending() {
+            let valid = self.intent_valid(intent, &snapshot);
+            if let Some(intent) = self.poll_media(ui.ctx(), valid) {
+                self.dispatch_media(intent, &snapshot);
+            }
+        }
         if std::mem::take(&mut self.format.open_requested) {
             self.settings_open = true;
         }
-        if self.format.check.dirty
+        if self.format.needs_save()
             && let Some(storage) = app_frame.storage_mut()
         {
-            self.format.save(storage);
+            self.format.save(storage, self.developer_mode);
             storage.flush();
-            self.format.check.dirty = false;
+            self.format.mark_saved();
         }
         self.relay_ui.memory.flush(app_frame.storage_mut());
         if self.diagnostics.show_window(ui.ctx(), self.locale) {
@@ -483,7 +502,7 @@ impl eframe::App for MoqCastApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.format.save(storage);
+        self.format.save(storage, self.developer_mode);
         storage.set_string(
             "moqcast.macos.theme",
             match self.theme_preference {

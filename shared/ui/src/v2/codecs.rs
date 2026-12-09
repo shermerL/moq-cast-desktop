@@ -172,6 +172,8 @@ pub struct CodecDeveloperDetails<'a> {
     pub execution: Option<&'a str>,
     /// Graphics adapter or device name when reported.
     pub adapter: Option<&'a str>,
+    /// Driver version reported for the media adapter.
+    pub driver: Option<&'a str>,
     /// Codec profile / bit-depth summary when reported.
     pub profile: Option<&'a str>,
     /// Measured specification string (for example `"1920×1080 · 30 fps"`).
@@ -190,6 +192,15 @@ pub struct CodecDeveloperDetails<'a> {
     pub detail: Option<&'a str>,
 }
 
+/// Result for one explicitly requested execution path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CodecPathView<'a> {
+    /// State of the independently tested path.
+    pub status: CodecCapabilityStatus,
+    /// Measurement and evidence returned for that path.
+    pub developer: CodecDeveloperDetails<'a>,
+}
+
 /// Read-only view model for one cell in the 5×2 capability matrix.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CodecCellView<'a> {
@@ -203,6 +214,8 @@ pub struct CodecCellView<'a> {
     pub last_valid: Option<CodecLastValid<'a>>,
     /// Developer-only technical telemetry, ignored unless `developer_mode == true`.
     pub developer: Option<CodecDeveloperDetails<'a>>,
+    /// Separate hardware and software results, in that order.
+    pub paths: Option<[CodecPathView<'a>; 2]>,
 }
 
 impl<'a> CodecCellView<'a> {
@@ -214,6 +227,7 @@ impl<'a> CodecCellView<'a> {
             reason: "",
             last_valid: None,
             developer: None,
+            paths: None,
         }
     }
 }
@@ -381,6 +395,11 @@ pub enum ShareFormatRecovery<'a> {
     /// Encoder is temporarily occupied; user can retry without losing the draft.
     Busy {
         /// Short user-facing reason.
+        reason: &'a str,
+    },
+    /// No encoder opened for this format during an ordinary media session.
+    CannotStart {
+        /// Localized explanation, without diagnostic actions.
         reason: &'a str,
     },
     /// No usable encoder path; user can open Settings → Video Codecs.
@@ -773,7 +792,7 @@ pub fn settings_detail_view(
         && detail_starts_below_top
         && can_scroll_further;
 
-    if jump.show_bar && action.is_none() {
+    if view.developer_mode && jump.show_bar && action.is_none() {
         let p = Palette::for_ui(ui);
         let sep_rect = ui.available_rect_before_wrap();
         ui.painter().line_segment(
@@ -900,6 +919,10 @@ fn capabilities_body_with_detail_rect(
         )
         .wrap(),
     );
+
+    if !view.developer_mode {
+        return (action, Rect::NOTHING);
+    }
 
     if let Some(default_row) = view.rows.iter().find(|r| r.format == view.default_format)
         && matches!(
@@ -1058,6 +1081,10 @@ fn paint_share_recovery_notice(
     p: Palette,
 ) -> Option<ShareFormatAction> {
     let (tone, reason, cta_label, cta_tone, cta_action) = match recovery {
+        ShareFormatRecovery::CannotStart { reason } => {
+            notice(ui, StatusTone::Error, reason);
+            return None;
+        }
         ShareFormatRecovery::FallbackToH264 { reason } => (
             StatusTone::Error,
             reason,
@@ -1827,7 +1854,16 @@ fn paint_cell_detail_card(
                         .variation(b"wght", 600.0)
                         .color(p.accent),
                 );
-                paint_developer_rows(ui, locale, cell.developer, p);
+                if let Some(paths) = cell.paths {
+                    let labels = [text(locale, "硬件", "Hardware"), text(locale, "软件", "Software")];
+                    for (label, path) in labels.into_iter().zip(paths) {
+                        let status = path.status.short_label(locale, view.target_fps);
+                        ui.strong(format!("{label} · {status}"));
+                        paint_developer_rows(ui, locale, Some(path.developer), p);
+                    }
+                } else {
+                    paint_developer_rows(ui, locale, cell.developer, p);
+                }
             }
         })
         .response
@@ -1850,6 +1886,13 @@ fn paint_developer_rows(
         }
         if let Some(v) = dev.adapter.filter(|s| !s.trim().is_empty()) {
             rows.push((text(locale, "适配器", "Adapter"), v.to_owned(), false));
+        }
+        if let Some(v) = dev.driver.filter(|s| !s.trim().is_empty()) {
+            rows.push((
+                text(locale, "驱动版本", "Driver version"),
+                v.to_owned(),
+                false,
+            ));
         }
         if let Some(v) = dev.profile.filter(|s| !s.trim().is_empty()) {
             rows.push((

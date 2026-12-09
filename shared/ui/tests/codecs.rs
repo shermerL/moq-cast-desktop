@@ -43,6 +43,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Passed 1080p · 30 fps share encode check. Best compatibility."
                 },
+                paths: None,
                 last_valid: None,
                 developer: Some(CodecDeveloperDetails {
                     backend: Some("VideoToolbox"),
@@ -52,6 +53,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                         "Verified hardware"
                     }),
                     adapter: Some("Apple M3 GPU"),
+                    driver: Some("fixture-driver-1"),
                     profile: Some("High · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: Some(60),
@@ -70,6 +72,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Passed 1080p · 30 fps watch decode check."
                 },
+                paths: None,
                 last_valid: None,
                 developer: Some(CodecDeveloperDetails {
                     backend: Some("VideoToolbox"),
@@ -79,6 +82,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                         "Verified hardware"
                     }),
                     adapter: Some("Apple M3 GPU"),
+                    driver: None,
                     profile: Some("High · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: Some(60),
@@ -100,6 +104,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Produces frames, but did not sustain 1080p · 30 fps. Motion may drop frames."
                 },
+                paths: None,
                 last_valid: None,
                 developer: Some(CodecDeveloperDetails {
                     backend: Some("MediaFoundation"),
@@ -109,6 +114,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                         "Unverified (backend name alone is not proof)"
                     }),
                     adapter: Some("Display Adapter 0"),
+                    driver: None,
                     profile: Some("Main · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: Some(36),
@@ -127,6 +133,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Passed 1080p · 30 fps watch decode check."
                 },
+                paths: None,
                 last_valid: None,
                 developer: Some(CodecDeveloperDetails {
                     backend: Some("VideoToolbox"),
@@ -136,6 +143,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                         "Verified hardware"
                     }),
                     adapter: Some("Apple M3 GPU"),
+                    driver: None,
                     profile: Some("Main · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: Some(60),
@@ -157,6 +165,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "No usable AV1 share encode path on this device. Use H.264 or another format."
                 },
+                paths: None,
                 last_valid: None,
                 developer: Some(CodecDeveloperDetails {
                     backend: Some("libaom"),
@@ -166,6 +175,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                         "No encoder available"
                     }),
                     adapter: Some("CPU"),
+                    driver: None,
                     profile: Some("Main · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: Some(0),
@@ -184,6 +194,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Passed 1080p · 30 fps watch decode check. This device can watch AV1 streams."
                 },
+                paths: None,
                 last_valid: None,
                 developer: Some(CodecDeveloperDetails {
                     backend: Some("dav1d"),
@@ -193,6 +204,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                         "Software decode (verified)"
                     }),
                     adapter: Some("CPU"),
+                    driver: None,
                     profile: Some("Main · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: Some(48),
@@ -214,6 +226,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Encoder resources temporarily in use. Stop active media and retry."
                 },
+                paths: None,
                 last_valid: Some(CodecLastValid {
                     status: CodecCapabilityStatus::Passed,
                     spec: "1080p · 30 fps",
@@ -222,6 +235,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                     backend: Some("libvpx"),
                     execution: Some(if zh { "资源占用" } else { "Resource busy" }),
                     adapter: Some("CPU"),
+                    driver: None,
                     profile: Some("Profile 0 · 8-bit"),
                     spec: Some("1920x1080 @ 30 fps"),
                     frames: None,
@@ -240,6 +254,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Check cancelled before completion. Click \"Check again\" to retry."
                 },
+                paths: None,
                 last_valid: Some(CodecLastValid {
                     status: CodecCapabilityStatus::Passed,
                     spec: "1080p · 30 fps",
@@ -248,6 +263,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                     backend: Some("libvpx"),
                     execution: Some(if zh { "检测已取消" } else { "Cancelled" }),
                     adapter: Some("CPU"),
+                    driver: None,
                     profile: Some("Profile 0 · 8-bit"),
                     spec: None,
                     frames: Some(12),
@@ -269,6 +285,7 @@ fn probed_rows(locale: PlayerInfoLocale) -> [CodecRowView<'static>; 5] {
                 } else {
                     "Device environment may have changed. Run Check again to verify."
                 },
+                paths: None,
                 last_valid: Some(CodecLastValid {
                     status: CodecCapabilityStatus::Unavailable,
                     spec: "1080p · 30 fps",
@@ -410,7 +427,7 @@ fn settings_entry_and_back_navigation_preserve_context() {
                     probe: CodecProbeState::Idle,
                     rows,
                     session_busy: false,
-                    developer_mode: false,
+                    developer_mode: true,
                 };
                 codecs::settings_detail_view(ui, &view, panel)
             }
@@ -526,7 +543,7 @@ fn five_by_two_grid_clicks_update_selected_cell_and_details() {
                 probe: CodecProbeState::Completed,
                 rows,
                 session_busy: false,
-                developer_mode: false,
+                developer_mode: true,
             };
             codecs::settings_detail_view(ui, &view, panel)
         })
@@ -608,7 +625,7 @@ fn start_cancel_retest_and_busy_session_guard() {
                     probe: CodecProbeState::Idle,
                     rows: CodecRowView::all_untested("1080p · 30 fps"),
                     session_busy: false,
-                    developer_mode: false,
+                    developer_mode: true,
                 };
                 codecs::settings_detail_view(ui, &view, p)
             })
@@ -657,7 +674,7 @@ fn start_cancel_retest_and_busy_session_guard() {
                     }),
                     rows: running_rows,
                     session_busy: false,
-                    developer_mode: false,
+                    developer_mode: true,
                 };
                 codecs::settings_detail_view(ui, &view, p)
             })
@@ -692,7 +709,7 @@ fn start_cancel_retest_and_busy_session_guard() {
                     probe: CodecProbeState::Completed,
                     rows,
                     session_busy: false,
-                    developer_mode: false,
+                    developer_mode: true,
                 };
                 codecs::settings_detail_view(ui, &view, p)
             })
@@ -723,7 +740,7 @@ fn start_cancel_retest_and_busy_session_guard() {
                     probe: CodecProbeState::Completed,
                     rows,
                     session_busy: true,
-                    developer_mode: false,
+                    developer_mode: true,
                 };
                 codecs::settings_detail_view(ui, &view, p)
             })
@@ -753,7 +770,7 @@ fn start_cancel_retest_and_busy_session_guard() {
 #[test]
 fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selector() {
     let size = [1040.0, 700.0];
-    let rows = probed_rows(PlayerInfoLocale::Chinese);
+    let mut rows = probed_rows(PlayerInfoLocale::Chinese);
 
     // Ordinary mode: developer_mode = false
     for &fmt in &CodecFormat::ALL {
@@ -805,7 +822,10 @@ fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selecto
                 .join("\n");
             out.textures_delta.clear();
 
+            assert!(joined.contains("默认共享格式"));
             for forbidden in [
+                "本机能力",
+                "检测本机",
                 "VideoToolbox",
                 "MediaFoundation",
                 "libaom",
@@ -827,8 +847,17 @@ fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selecto
         }
     }
 
-    // Developer mode: developer_mode = true -> technical details visible, still NO decoder selector
-    let dev_size = [1040.0, 960.0];
+    rows[0].encode.paths = Some([
+        codecs::CodecPathView {
+            status: CodecCapabilityStatus::Passed,
+            developer: rows[0].encode.developer.unwrap(),
+        },
+        codecs::CodecPathView {
+            status: CodecCapabilityStatus::Untested,
+            developer: CodecDeveloperDetails::default(),
+        },
+    ]);
+    let dev_size = [1040.0, 1320.0];
     let ctx = setup_ctx(false, 1.0);
     let mut panel = CodecPanelState {
         selected: CodecCellId {
@@ -878,6 +907,9 @@ fn ordinary_mode_hides_backend_and_hardware_certification_and_no_decoder_selecto
 
     for expected in [
         "开发者详情",
+        "fixture-driver-1",
+        "硬件 · 可用",
+        "软件 · 未检测",
         "VideoToolbox",
         "已实测硬件加速",
         "Apple M3 GPU",
@@ -1093,7 +1125,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
     #[derive(Clone, Copy)]
     enum CaseMode {
         SettingsHome,
-        DetailProbedOrdinary,
+        DetailProbedCompact,
         DetailProbedDeveloper,
         DetailRunningAndBusy,
         SharePickerRecovery,
@@ -1115,7 +1147,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
             dark: false,
             zoom: 1.0,
             locale: PlayerInfoLocale::Chinese,
-            mode: CaseMode::DetailProbedOrdinary,
+            mode: CaseMode::DetailProbedCompact,
         },
         RenderCase {
             filename: "03-codecs-680x520-zh-dark.png",
@@ -1123,7 +1155,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
             dark: true,
             zoom: 1.0,
             locale: PlayerInfoLocale::Chinese,
-            mode: CaseMode::DetailProbedOrdinary,
+            mode: CaseMode::DetailProbedCompact,
         },
         RenderCase {
             filename: "04-codecs-680x520-en-light.png",
@@ -1131,7 +1163,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
             dark: false,
             zoom: 1.0,
             locale: PlayerInfoLocale::English,
-            mode: CaseMode::DetailProbedOrdinary,
+            mode: CaseMode::DetailProbedCompact,
         },
         RenderCase {
             filename: "05-codecs-680x520-en-dark-large-125.png",
@@ -1139,7 +1171,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
             dark: true,
             zoom: 1.25,
             locale: PlayerInfoLocale::English,
-            mode: CaseMode::DetailProbedOrdinary,
+            mode: CaseMode::DetailProbedCompact,
         },
         RenderCase {
             filename: "06-codecs-680x520-zh-light-large-125.png",
@@ -1147,7 +1179,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
             dark: false,
             zoom: 1.25,
             locale: PlayerInfoLocale::Chinese,
-            mode: CaseMode::DetailProbedOrdinary,
+            mode: CaseMode::DetailProbedCompact,
         },
         RenderCase {
             filename: "07-codecs-1040x700-zh-light-dev.png",
@@ -1374,13 +1406,13 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
                                 });
                         });
                     }
-                    CaseMode::DetailProbedOrdinary
+                    CaseMode::DetailProbedCompact
                     | CaseMode::DetailProbedDeveloper
                     | CaseMode::DetailRunningAndBusy => {
                         let mut view_rows = rows;
                         let (probe, session_busy, dev_mode) = match case.mode {
-                            CaseMode::DetailProbedOrdinary => {
-                                (CodecProbeState::Completed, false, false)
+                            CaseMode::DetailProbedCompact => {
+                                (CodecProbeState::Completed, false, true)
                             }
                             CaseMode::DetailProbedDeveloper => {
                                 (CodecProbeState::Completed, false, true)
@@ -1401,7 +1433,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
                                         total: 10,
                                     }),
                                     true,
-                                    false,
+                                    true,
                                 )
                             }
                             _ => unreachable!(),
@@ -1434,7 +1466,7 @@ fn offscreen_real_egui_renders_and_layout_matrix() {
         // Layout invariant checks across 680x520, light/dark, bilingual, and 1.25x large font
         if matches!(
             case.mode,
-            CaseMode::DetailProbedOrdinary
+            CaseMode::DetailProbedCompact
                 | CaseMode::DetailProbedDeveloper
                 | CaseMode::DetailRunningAndBusy
         ) {

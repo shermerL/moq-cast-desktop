@@ -362,6 +362,7 @@ fn sample_codec_rows() -> [CodecRowView<'static>; 5] {
         status,
         spec: "1080p · 30 fps",
         reason: "Sample detail",
+        paths: None,
         last_valid: None,
         developer: None,
     };
@@ -422,7 +423,7 @@ fn codec_table_uses_neutral_selection_light_green_available_and_full_36pt_hit_wi
                                 probe: CodecProbeState::Completed,
                                 rows: sample_codec_rows(),
                                 session_busy: false,
-                                developer_mode: false,
+                                developer_mode: true,
                             },
                             state,
                         );
@@ -676,6 +677,7 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
             backend: Some("VideoToolbox"),
             execution: Some("Verified hardware"),
             adapter: Some("Apple GPU"),
+            driver: None,
             profile: Some("Main · 8-bit"),
             spec: Some("1920x1080 @ 30 fps"),
             frames: Some(60),
@@ -689,6 +691,7 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
             status,
             spec: "1080p · 30 fps",
             reason,
+            paths: None,
             last_valid: None,
             developer: details,
         };
@@ -757,7 +760,7 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("H265 sustained below target.", false),
                                 session_busy: false,
-                                developer_mode: false,
+                                developer_mode: true,
                             },
                             state,
                         )
@@ -913,7 +916,7 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("H265 detail.", false),
                                 session_busy: false,
-                                developer_mode: false,
+                                developer_mode: true,
                             },
                             state,
                         )
@@ -1004,7 +1007,7 @@ fn narrow_codec_detail_keeps_table_scroll_shows_jump_button_and_scrolls_to_detai
                                 probe: CodecProbeState::Completed,
                                 rows: make_rows("Short detail.", false),
                                 session_busy: false,
-                                developer_mode: false,
+                                developer_mode: true,
                             },
                             &mut state,
                         )
@@ -1272,7 +1275,7 @@ fn selected_codec_cell_steps_neutral_fill_across_rest_hover_press_release_and_le
                                 probe: CodecProbeState::Completed,
                                 rows: sample_codec_rows(),
                                 session_busy: false,
-                                developer_mode: false,
+                                developer_mode: true,
                             },
                             state,
                         );
@@ -1379,6 +1382,7 @@ fn item_26_codec_matrix_composite_tab_group_and_arrow_navigation() {
             status,
             spec: "1080p · 30 fps",
             reason,
+            paths: None,
             last_valid: None,
             developer: None,
         };
@@ -1432,7 +1436,7 @@ fn item_26_codec_matrix_composite_tab_group_and_arrow_navigation() {
                             probe: CodecProbeState::Completed,
                             rows: make_rows(),
                             session_busy: false,
-                            developer_mode: false,
+                            developer_mode: true,
                         },
                         state,
                     );
@@ -1981,7 +1985,7 @@ fn item_30_readonly_badges_only_session_override_has_soft_fill() {
                         probe: CodecProbeState::Completed,
                         rows: CodecRowView::all_untested("1080p · 30 fps"),
                         session_busy: false,
-                        developer_mode: false,
+                        developer_mode: true,
                     },
                     &mut state,
                 );

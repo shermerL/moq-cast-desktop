@@ -9,6 +9,7 @@ fn fixture() -> (MoqCastApp, tokio::sync::mpsc::Receiver<UserCommand>) {
         MoqCastApp {
             page: Page::Nearby,
             format: Default::default(),
+            first_use: Default::default(),
             relay_ui: Default::default(),
             selected_peer: None,
             settings_open: false,
@@ -1174,4 +1175,45 @@ fn linux_relay_draft_uses_single_form_card_and_right_aligned_audio_switch() {
             egui::Shape::Text(t) if t.galley.job.text.contains("Select a sharing source first"))),
         "leaving disabled Start sharing must dismiss tooltip"
     );
+}
+
+#[test]
+fn settings_codec_entry_opens_preferences_and_only_developers_get_the_check() {
+    for developer in [false, true] {
+        let (mut app, mut commands) = fixture();
+        app.settings_open = true;
+        app.developer_mode = developer;
+        app.format.sync_mode(developer, None);
+        let state = AppSnapshot::default();
+        let ctx = egui::Context::default();
+        theme::configure(&ctx);
+        let size = egui::vec2(1040.0, 800.0);
+        render(&ctx, &mut app, &state, size, vec![]);
+        let out = render(&ctx, &mut app, &state, size, vec![]);
+        let pos = painted(&out, "Video codecs").center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut app,
+                &state,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        assert!(app.format.detail_open());
+        render(&ctx, &mut app, &state, size, vec![]);
+        let out = render(&ctx, &mut app, &state, size, vec![]);
+        assert!(painted(&out, "Default sharing format").is_positive());
+        assert_eq!(out.shapes.iter().any(|shape|matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text=="Check this device")),developer);
+        assert!(!app.format.check.running());
+        assert!(commands.try_recv().is_err());
+    }
 }

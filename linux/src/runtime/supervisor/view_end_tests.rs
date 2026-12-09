@@ -203,6 +203,7 @@ async fn exercise_view_endings() {
             announced(&mut owner, Some(broadcast.consume())).await;
             owner
                 .handle_command(UserCommand::StartWatching {
+                    revision: owner.state.remote_screens[SCREEN].revision,
                     path: SCREEN.into(),
                 })
                 .await;
@@ -341,10 +342,12 @@ async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
     announced(&mut owner, Some(a.consume())).await;
     owner
         .handle_command(UserCommand::StartWatching {
+            revision: owner.state.remote_screens[SCREEN].revision,
             path: SCREEN.into(),
         })
         .await;
     let old = owner.state.view_generation;
+    let old_revision = owner.state.remote_screens[SCREEN].revision;
     let b = source();
     announced(&mut owner, Some(b.consume())).await;
     assert_eq!(
@@ -360,9 +363,18 @@ async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
     owner
         .handle_command(UserCommand::StartWatching {
             path: SCREEN.into(),
+            revision: old_revision,
+        })
+        .await;
+    assert_eq!(owner.state.view_generation, old);
+    owner
+        .handle_command(UserCommand::StartWatching {
+            revision: owner.state.remote_screens[SCREEN].revision,
+            path: SCREEN.into(),
         })
         .await;
     let current = owner.state.view_generation;
+    assert_ne!(old_revision, owner.state.remote_screens[SCREEN].revision);
     owner
         .handle_operation_event(OperationEvent::ScreenAnnouncement {
             path: SCREEN.into(),

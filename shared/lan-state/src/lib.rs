@@ -3,6 +3,13 @@
 
 pub mod bandwidth;
 
+/// Process-local identity for one Nearby publication, including another announcement at the same path.
+pub fn next_announcement_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Only transport facts attributable to this particular peer belong here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Connection {

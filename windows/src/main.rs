@@ -34,8 +34,15 @@ mod remote;
 mod runtime;
 #[cfg(not(target_os = "windows"))]
 mod local_codec_media {
-    use crate::codec_probe::{Direction, Outcome};
-    pub fn check(_: crate::video_format::VideoFormat, _: Direction) -> Outcome {
+    use crate::codec_probe::{DeviceIdentity, Direction, Execution, Outcome};
+    pub fn current_device(_: &str) -> Option<DeviceIdentity> {
+        None
+    }
+    pub fn check(
+        _: crate::video_format::VideoFormat,
+        _: Direction,
+        _: Option<Execution>,
+    ) -> Outcome {
         Outcome::Unavailable("Platform media unavailable".into())
     }
 }

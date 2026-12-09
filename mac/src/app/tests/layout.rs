@@ -10,6 +10,7 @@ pub(in crate::app) fn app() -> (MoqCastApp, impl FnMut() -> bool) {
     let app = MoqCastApp {
         page: Page::Nearby,
         format: Default::default(),
+        first_use: Default::default(),
         relay_ui: relay::Ui::default(),
         locale: Locale::English,
         developer_mode: false,
@@ -653,6 +654,7 @@ fn pending_nearby_off_disables_new_watch_before_runtime_acknowledges() {
         s.remote_screens.insert(
             crate::contract::screen_path("peer-00"),
             crate::remote::ScreenView {
+                revision: 0,
                 peer_id: "peer-00".into(),
                 availability: if available {
                     ScreenAvailability::Available
@@ -1929,5 +1931,122 @@ fn mac_relay_draft_uses_single_form_card_and_right_aligned_audio_switch() {
                         && r.rect.contains(btn_pos))),
             "enabled Start sharing must use Primary soft fill and accent border (dark={dark})"
         );
+    }
+}
+
+#[test]
+fn first_use_watch_preserves_the_clicked_publication_and_dispatches_skip_once() {
+    let (mut app, mut commands) = app();
+    let mut s = snapshot(1);
+    app.developer_mode = true;
+    app.format.sync_mode(true, None);
+    let path = crate::contract::screen_path("peer-00");
+    s.remote_screens.insert(
+        path.clone(),
+        crate::remote::ScreenView {
+            revision: 1,
+            peer_id: "peer-00".into(),
+            availability: ScreenAvailability::Available,
+        },
+    );
+    let intent = app
+        .nearby_watch_intent(&s, "peer-00".into(), path.clone())
+        .unwrap();
+    app.request_media(intent.clone(), &s);
+    assert_eq!(app.first_use.pending(), Some(&intent));
+    assert_eq!(app.page, Page::Nearby);
+    assert!(!commands());
+
+    let ctx = egui::Context::default();
+    moqcast_ui::v2::install(&ctx);
+    let draw = |app: &mut MoqCastApp, state: &AppSnapshot, events| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(960.0, 640.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |root| {
+                let valid = app
+                    .first_use
+                    .pending()
+                    .is_some_and(|i| app.intent_valid(i, state));
+                if let Some(action) = app.poll_media(root.ctx(), valid) {
+                    app.dispatch_media(action, state);
+                }
+            },
+        );
+        out.textures_delta.clear();
+        out
+    };
+    // Replacement at the same path may be coalesced into one UI frame.
+    s.remote_screens.get_mut(&path).unwrap().revision = 2;
+    draw(&mut app, &s, vec![]);
+    assert!(app.first_use.pending().is_none());
+    assert!(!commands());
+    let current = app.nearby_watch_intent(&s, "peer-00".into(), path).unwrap();
+    app.request_media(current, &s);
+    draw(&mut app, &s, vec![]);
+    let out = draw(&mut app, &s, vec![]);
+    let pos = painted(&out, "Skip this time").center();
+    for pressed in [true, false] {
+        draw(
+            &mut app,
+            &s,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert!(app.first_use.pending().is_none());
+    assert_eq!(app.page, Page::Watch);
+    assert!(commands());
+    draw(&mut app, &s, vec![]);
+    assert!(!commands());
+}
+
+#[test]
+fn first_use_share_rechecks_source_options_and_relay_connection() {
+    let (mut app, mut commands) = app();
+    let mut s = snapshot(0);
+    app.developer_mode = true;
+    app.format.sync_mode(true, None);
+    app.capture_permission = CapturePermission::Allowed;
+    s.share_selection = Some(crate::publication::Selection::Display {
+        display_id: 2,
+        primary: true,
+        label: "Test".into(),
+    });
+    for page in [Page::ScreenShare, Page::RelayShare] {
+        app.page = page;
+        app.relay_ui.prefix = "fixture".into();
+        s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+        let intent = app.share_intent(&s).unwrap();
+        app.request_media(intent.clone(), &s);
+        assert!(!commands());
+        assert!(app.relay_ui.publish_pending.is_none());
+        assert!(app.intent_valid(&intent, &s));
+        let mut changed = s.clone();
+        changed.share_system_audio = !s.share_system_audio;
+        assert!(!app.intent_valid(&intent, &changed));
+        changed.share_selection = None;
+        assert!(!app.intent_valid(&intent, &changed));
+        if page == Page::RelayShare {
+            s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+            assert!(!app.intent_valid(&intent, &s));
+        }
+        app.page = Page::Nearby;
+        assert!(app.poll_media(&egui::Context::default(), false).is_none());
+        assert!(app.first_use.pending().is_none());
+        assert!(!commands());
     }
 }

@@ -38,6 +38,7 @@ moq-video = { git = "https://github.com/moq-dev/moq", rev = "f8215bc47199b48512d
 rubato = { version = "=5.0.0", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_KernelStreaming",

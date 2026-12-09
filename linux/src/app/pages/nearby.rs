@@ -1,11 +1,11 @@
 //! Device actions derived from the runtime's independent discovery and media state.
-use super::super::{AppSnapshot, Locale, MediaState, PeerSnapshot, UserCommand};
+use super::super::{AppSnapshot, Locale, MediaState, PeerSnapshot};
 use eframe::egui;
 use moqcast_ui::v2::{self, Palette, StatusTone};
 
 pub(in crate::app) enum NearbyAction {
     Details(String),
-    Watch(UserCommand),
+    Watch(String),
 }
 fn owns_playback(snapshot: &AppSnapshot, id: &str) -> bool {
     if snapshot.route.is_relay() {
@@ -135,9 +135,7 @@ pub(in crate::app) fn show(
                             result = Some(NearbyAction::Details(id.clone()));
                         }
                         if response.watch {
-                            result = Some(NearbyAction::Watch(UserCommand::StartWatching {
-                                path: crate::screen_path::for_peer(id),
-                            }));
+                            result = Some(NearbyAction::Watch(id.clone()));
                         }
                         ui.add_space(8.0);
                     }

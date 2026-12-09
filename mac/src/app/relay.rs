@@ -646,13 +646,10 @@ impl MoqCastApp {
                                 if current {
                                     self.page = Page::Watch;
                                 } else {
-                                    self.format.check.cancel("Starting media session");
-                                    self.command_error =
-                                        !self.runtime.watch_relay(selection.clone());
-                                    if !self.command_error {
-                                        self.relay_ui.watch_pending =
-                                            Some((snapshot.relay.watch_request, selection));
-                                    }
+                                    self.request_media(
+                                        MediaIntent::WatchRelay(selection),
+                                        snapshot,
+                                    );
                                 }
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {

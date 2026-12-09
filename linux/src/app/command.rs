@@ -32,7 +32,7 @@ pub enum UserCommand {
     /// Stop the current screen publication while keeping the peer connected.
     StopScreenShare,
     /// Begin viewing one announced remote screen.
-    StartWatching { path: String },
+    StartWatching { path: String, revision: u64 },
     /// Set the volume of the matching active remote playback session.
     SetPlaybackVolume { generation: u64, percent: u8 },
     /// Stop the current remote screen playback while keeping the mesh connected.

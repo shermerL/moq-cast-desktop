@@ -676,7 +676,18 @@ impl Supervisor {
                 LoopAction::Unchanged
             }
             UserCommand::StopScreenShare => self.stop_publish().await,
-            UserCommand::StartWatching { path } => self.start_view(path),
+            UserCommand::StartWatching { path, revision } => {
+                if self
+                    .state
+                    .remote_screens
+                    .get(&path)
+                    .is_some_and(|s| s.revision == revision)
+                {
+                    self.start_view(path)
+                } else {
+                    LoopAction::Unchanged
+                }
+            }
             UserCommand::SetPlaybackVolume {
                 generation,
                 percent,
@@ -1598,7 +1609,12 @@ impl Supervisor {
                     return LoopAction::Unchanged;
                 }
                 let replaced = available && current.is_some() && !same_epoch;
-                let changed = self.state.update_remote_screen(path.clone(), available);
+                let new_broadcast = current.zip(broadcast.as_ref()).is_some_and(|(old, new)| {
+                    !old.is_clone(new) && (epoch.is_none() || !same_epoch)
+                });
+                let changed =
+                    self.state
+                        .update_remote_announcement(path.clone(), available, new_broadcast);
                 if let Some(broadcast) = broadcast {
                     self.remote_screens.insert(path.clone(), broadcast);
                 } else {

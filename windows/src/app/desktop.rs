@@ -3,6 +3,80 @@ use super::*;
 use egui::{RichText, UiBuilder, vec2};
 use moqcast_ui::v2::{self, Action, ActionTone, Metrics, Palette, StatusTone};
 impl MoqCastApp {
+    pub(super) fn nearby_pending(&self) -> bool {
+        self.nearby_turn_off_pending
+    }
+    pub(super) fn nearby_session(s: &RuntimeSnapshot, peer: Option<&str>) -> (Option<String>, u64) {
+        (
+            s.local_id.clone(),
+            peer.and_then(|id| s.peers.get(id))
+                .map_or(s.media.generation, |peer| peer.transport.generation),
+        )
+    }
+    pub(super) fn can_watch_target(&self, s: &RuntimeSnapshot, peer: &str, path: &str) -> bool {
+        s.peers.contains_key(peer) && s.can_watch(path)
+    }
+    pub(super) fn intent_source(&self, s: &RuntimeSnapshot) -> Option<(IntentSource, bool)> {
+        if !selected_source_ready(s, self.capture_kind) {
+            return None;
+        }
+        let audio = if self.page == Page::RelayShare {
+            self.relay_audio_opt_in
+                == Some((s.relay.lifecycle.generation(), s.relay.publish_request))
+        } else {
+            self.nearby_system_audio
+        };
+        Some((s.media.capture_sources.selected.clone()?, audio))
+    }
+    pub(super) fn request_media(&mut self, intent: MediaIntent) {
+        if let Some(intent) = self.offer_media(intent) {
+            self.dispatch_media(intent);
+        }
+    }
+    pub(super) fn dispatch_media(&mut self, intent: MediaIntent) {
+        match intent {
+            MediaIntent::Share {
+                destination,
+                audio: system_audio,
+                format,
+                ..
+            } => {
+                let sent = match destination {
+                    Destination::Nearby(..) => self.send(RuntimeCommand::ShareScreen {
+                        system_audio,
+                        format,
+                    }),
+                    Destination::Relay(connection, prefix, request) => {
+                        let sent = self.send(RuntimeCommand::StartRelayShare {
+                            connection,
+                            prefix,
+                            system_audio,
+                            format,
+                        });
+                        if sent {
+                            self.relay_ui.publish_pending = Some((connection, request));
+                        }
+                        sent
+                    }
+                };
+                if sent {
+                    self.format.submitted(self.snapshot.media.failed_encoder);
+                }
+            }
+            MediaIntent::WatchNearby { path, revision, .. } => {
+                if self.send(RuntimeCommand::WatchScreen { path, revision }) {
+                    self.page = Page::Watch;
+                }
+            }
+            MediaIntent::WatchRelay(selection) => {
+                let cmd = crate::relay::Command::Watch(selection);
+                if self.send(RuntimeCommand::Relay(cmd.clone())) {
+                    self.relay_ui.queued(&cmd, &self.snapshot.relay);
+                }
+            }
+        }
+    }
+
     fn text<'a>(&self, zh: &'a str, en: &'a str) -> &'a str {
         match self.locale {
             Locale::Chinese => zh,
@@ -286,6 +360,9 @@ impl MoqCastApp {
                             status: local_media_status(self.locale, &self.snapshot),
                         },
                     ) {
+                        Some(ActionRequest::Command(crate::relay::Command::Watch(selection))) => {
+                            self.request_media(MediaIntent::WatchRelay(selection));
+                        }
                         Some(ActionRequest::Command(command)) => {
                             self.send(RuntimeCommand::Relay(command.clone()));
                             if self.command_error.is_none() {
@@ -466,11 +543,13 @@ impl MoqCastApp {
                             self.selected_peer = Some(peer.id.clone());
                         }
                         if response.watch
-                            && self.send(RuntimeCommand::WatchScreen {
-                                path: crate::screen_path::for_peer(&peer.id),
-                            })
+                            && let Some(intent) = self.nearby_watch_intent(
+                                &self.snapshot,
+                                peer.id.clone(),
+                                crate::screen_path::for_peer(&peer.id),
+                            )
                         {
-                            self.page = Page::Watch;
+                            self.request_media(intent);
                         }
                         ui.add_space(8.0);
                     }
@@ -510,7 +589,7 @@ impl MoqCastApp {
         );
         let pending = relay && self.relay_ui.publish_pending.is_some();
         let editable = editing && !active && !pending;
-        let mut prefix = None;
+
         let mut can_start = false;
         let mut relay_disabled_reason: Option<&str> = None;
         let outer = ui.available_rect_before_wrap();
@@ -538,7 +617,7 @@ impl MoqCastApp {
                     .show(ui, |ui| {
                         p.card().inner_margin(16).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            prefix = self.relay_ui.prefix_input(
+                            let prefix = self.relay_ui.prefix_input(
                                 ui,
                                 self.locale == Locale::Chinese,
                                 editable,
@@ -670,42 +749,23 @@ impl MoqCastApp {
                 if response.clicked()
                     || (retry && can_act && editable && (relay || self.snapshot.access().ready))
                 {
-                    let command = if relay && self.snapshot.media.phase == MediaPhase::Sharing {
-                        RuntimeCommand::Relay(crate::relay::Command::Stop(
-                            self.snapshot.route.clone(),
-                        ))
-                    } else if relay {
-                        RuntimeCommand::StartRelayShare {
-                            connection: self.snapshot.relay.lifecycle.generation(),
-                            prefix: prefix.expect("enabled prefix"),
-                            system_audio,
-                            format: self.format.selected(),
+                    if self.snapshot.media.phase == MediaPhase::Sharing {
+                        if relay {
+                            self.send(RuntimeCommand::Relay(crate::relay::Command::Stop(
+                                self.snapshot.route.clone(),
+                            )));
+                        } else {
+                            self.send(RuntimeCommand::StopSharing(self.snapshot.media.generation));
                         }
-                    } else if self.snapshot.media.phase == MediaPhase::Sharing {
-                        RuntimeCommand::StopSharing(self.snapshot.media.generation)
-                    } else if matches!(
-                        self.snapshot.discovery,
-                        DiscoveryState::Stopped | DiscoveryState::Failed
-                    ) {
-                        RuntimeCommand::StartScan
-                    } else {
-                        RuntimeCommand::ShareScreen {
-                            format: self.format.selected(),
-                            system_audio,
-                        }
-                    };
-                    let publishing = matches!(command, RuntimeCommand::StartRelayShare { .. });
-                    let starting =
-                        publishing || matches!(command, RuntimeCommand::ShareScreen { .. });
-                    let sent = self.send(command);
-                    if sent && starting {
-                        self.format.submitted(self.snapshot.media.failed_encoder);
-                    }
-                    if sent && publishing {
-                        self.relay_ui.publish_pending = Some((
-                            self.snapshot.relay.lifecycle.generation(),
-                            self.snapshot.relay.publish_request,
-                        ));
+                    } else if !relay
+                        && matches!(
+                            self.snapshot.discovery,
+                            DiscoveryState::Stopped | DiscoveryState::Failed
+                        )
+                    {
+                        self.send(RuntimeCommand::StartScan);
+                    } else if let Some(intent) = self.share_intent(&self.snapshot) {
+                        self.request_media(intent);
                     }
                 }
             });
@@ -1368,6 +1428,7 @@ mod tests {
             MoqCastApp {
                 page: Page::Nearby,
                 format: Default::default(),
+                first_use: Default::default(),
                 relay_ui: Default::default(),
                 nearby_system_audio: true,
                 relay_audio_opt_in: None,
@@ -1948,6 +2009,7 @@ mod tests {
                 app.snapshot.remote_screens.insert(
                     crate::screen_path::for_peer("peer"),
                     crate::remote::RemoteScreenView {
+                        revision: 0,
                         peer_id: "peer".into(),
                         availability,
                     },
@@ -2211,6 +2273,7 @@ mod tests {
         s.remote_screens.insert(
             crate::screen_path::for_peer(&p.id),
             crate::remote::RemoteScreenView {
+                revision: 0,
                 peer_id: p.id.clone(),
                 availability: ScreenAvailability::Available,
             },
@@ -2403,6 +2466,7 @@ mod tests {
         snapshot.remote_screens.insert(
             crate::screen_path::for_peer("peer"),
             crate::remote::RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".into(),
                 availability: ScreenAvailability::Available,
             },

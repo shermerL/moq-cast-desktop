@@ -46,6 +46,7 @@ fn screen_availability_uses_only_the_canonical_peer_path() {
     screens.insert(
         crate::contract::screen_path("peer-a"),
         crate::remote::ScreenView {
+            revision: 0,
             peer_id: "peer-a".to_owned(),
             availability: crate::remote::ScreenAvailability::Available,
         },
@@ -53,6 +54,7 @@ fn screen_availability_uses_only_the_canonical_peer_path() {
     screens.insert(
         crate::contract::screen_path("peer-b"),
         crate::remote::ScreenView {
+            revision: 0,
             peer_id: "different-peer".to_owned(),
             availability: crate::remote::ScreenAvailability::Available,
         },

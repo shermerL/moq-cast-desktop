@@ -1,5 +1,10 @@
 //! Runs one isolated cell. No capture, transport, storage or diagnostics are initialized.
-use crate::codec_probe::{Direction, Interruption, Measurement, Outcome};
+use crate::codec_probe::{
+    DeviceIdentity, Direction, Execution, Interruption, Measurement, Outcome,
+};
+#[path = "device.rs"]
+mod device;
+pub(crate) use device::current_device;
 #[cfg(target_os = "macos")]
 #[path = "metal.rs"]
 mod metal;
@@ -17,14 +22,36 @@ const FPS: u64 = 30;
 const ENCODE_FRAMES: usize = 30;
 const DECODE_FRAMES: usize = 8;
 
-pub(super) fn measure(format: VideoFormat, direction: Direction) -> Result<Measurement> {
-    match direction {
-        Direction::Share => encode_motion(format),
-        Direction::Watch => decode_vector(format),
+impl Execution {
+    fn encoder(self) -> encode::Kind {
+        match self {
+            Self::Hardware => encode::Kind::Hardware,
+            Self::Software => encode::Kind::Software,
+        }
+    }
+
+    fn decoder(self) -> decode::Kind {
+        match self {
+            Self::Hardware => decode::Kind::Hardware,
+            Self::Software => decode::Kind::Software,
+        }
     }
 }
 
 impl VideoFormat {
+    fn decoder_codec(self) -> decode::Codec {
+        match self {
+            Self::H264 => decode::Codec::H264,
+            Self::H265 => decode::Codec::H265,
+            #[cfg(feature = "software-codecs")]
+            Self::Av1 => decode::Codec::Av1,
+            #[cfg(feature = "software-codecs")]
+            Self::Vp8 => decode::Codec::Vp8,
+            #[cfg(feature = "software-codecs")]
+            Self::Vp9 => decode::Codec::Vp9,
+        }
+    }
+
     fn sdk_codec(self) -> encode::Codec {
         match self {
             Self::H264 => encode::Codec::H264,
@@ -43,10 +70,11 @@ fn timestamp(index: usize) -> Result<Timestamp> {
     Ok(Timestamp::from_micros(index as u64 * 1_000_000 / FPS)?)
 }
 
-fn encode_motion(format: VideoFormat) -> Result<Measurement> {
+fn encode_motion(format: VideoFormat, kind: encode::Kind) -> Result<Measurement> {
     let config = {
         let mut c = encode::Config::new(WIDTH as u32, HEIGHT as u32, moq_video::Rate::new(30, 1)?);
         c.codec = format.sdk_codec();
+        c.kind = kind;
         c
     };
     let mut encoder = encode::Encoder::new(&config)?;
@@ -65,6 +93,8 @@ fn encode_motion(format: VideoFormat) -> Result<Measurement> {
         let frame = Frame::new(Surface::I420(I420::new(size, plane)?), timestamp(i)?);
         packets.extend(encoder.encode(&frame)?);
     }
+    let execution = encoder.execution();
+    let adapter = encoder.adapter_id();
     packets.extend(encoder.finish()?);
     let elapsed = clock.elapsed();
     ensure!(
@@ -89,25 +119,25 @@ fn encode_motion(format: VideoFormat) -> Result<Measurement> {
         catalog.coded_width == Some(WIDTH as u32) && catalog.coded_height == Some(HEIGHT as u32),
         "unexpected coded dimensions"
     );
-    Ok(Measurement::new(
+    let mut m = Measurement::new(
         backend,
         catalog.codec.to_string(),
         packets.len(),
         elapsed,
         bytes,
         Some(target_bps),
-    ))
+    );
+    set_execution(&mut m, execution, adapter);
+    Ok(m)
 }
 
-fn decode_vector(format: VideoFormat) -> Result<Measurement> {
+fn decode_vector(format: VideoFormat, kind: decode::Kind) -> Result<Measurement> {
     let (data, packets, codec) = vectors::vector(format);
     let mut catalog = hang::catalog::VideoConfig::new(codec.parse::<hang::catalog::VideoCodec>()?);
     catalog.coded_width = Some(WIDTH as u32);
     catalog.coded_height = Some(HEIGHT as u32);
-    let mut options = decode::Config::default();
-    if matches!(catalog.codec, hang::catalog::VideoCodec::AV1(_)) {
-        options.kind = decode::Kind::Software;
-    }
+    let mut options = decode::Config::new();
+    options.kind = kind;
     let mut decoder = decode::Decoder::new(&catalog, &options)?;
     #[cfg(target_os = "macos")]
     let mut presenter = metal::Readback::new()?;
@@ -136,6 +166,8 @@ fn decode_vector(format: VideoFormat) -> Result<Measurement> {
             verify(frame)?;
         }
     }
+    let execution = decoder.execution();
+    let adapter = decoder.adapter_id();
     for frame in decoder.flush()? {
         verify(frame)?;
     }
@@ -143,14 +175,29 @@ fn decode_vector(format: VideoFormat) -> Result<Measurement> {
         count == DECODE_FRAMES,
         "decoded {count} of {DECODE_FRAMES} reference pictures"
     );
-    Ok(Measurement::new(
+    let mut m = Measurement::new(
         decoder.name().into(),
         catalog.codec.to_string(),
         count,
         clock.elapsed(),
         packets.iter().map(|&(_, len)| len as u64).sum(),
         None,
-    ))
+    );
+    set_execution(
+        &mut m,
+        decoder.execution().or(execution),
+        decoder.adapter_id().or(adapter),
+    );
+    Ok(m)
+}
+
+fn set_execution(m: &mut Measurement, execution: Option<&str>, adapter: Option<String>) {
+    m.execution = match execution {
+        Some("hardware") => Some(Execution::Hardware),
+        Some("software") => Some(Execution::Software),
+        _ => None,
+    };
+    m.device = adapter.map(|id| current_device(&id).unwrap_or(DeviceIdentity { id, driver: None }));
 }
 
 pub(super) fn verify_pixels(data: &[u8], stride: usize, index: usize) -> Result<()> {
@@ -198,9 +245,35 @@ pub(super) fn verify_pixels(data: &[u8], stride: usize, index: usize) -> Result<
     Ok(())
 }
 
-pub(crate) fn check(format: VideoFormat, direction: Direction) -> Outcome {
-    match measure(format, direction) {
-        Ok(m) => Outcome::Measured(m),
+pub(crate) fn check(
+    format: VideoFormat,
+    direction: Direction,
+    requested: Option<Execution>,
+) -> Outcome {
+    let result = match direction {
+        Direction::Share => {
+            let kind = requested.map(Execution::encoder).unwrap_or_default();
+            if !encode::is_integrated(format.sdk_codec(), &kind) {
+                return Outcome::NotIntegrated;
+            }
+            encode_motion(format, kind)
+        }
+        Direction::Watch => {
+            let kind = requested.map(Execution::decoder).unwrap_or_default();
+            if !decode::is_integrated(format.decoder_codec(), &kind) {
+                return Outcome::NotIntegrated;
+            }
+            decode_vector(format, kind)
+        }
+    };
+    match result {
+        Ok(m) => {
+            if requested.is_some() && requested != m.execution {
+                Outcome::Unverified(m)
+            } else {
+                Outcome::Measured(m)
+            }
+        }
         Err(e)
             if matches!(
                 e.downcast_ref::<moq_video::Error>(),

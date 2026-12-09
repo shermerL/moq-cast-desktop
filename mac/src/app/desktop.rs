@@ -7,6 +7,73 @@ use moqcast_ui::v2::{
 };
 
 impl MoqCastApp {
+    pub(super) fn nearby_pending(&self) -> bool {
+        self.nearby_action_pending.is_some()
+    }
+    pub(super) fn nearby_session(s: &AppSnapshot, _peer: Option<&str>) -> (Option<String>, u64) {
+        (s.local_peer_id.clone(), s.session.generation().value())
+    }
+    pub(super) fn can_watch_target(&self, s: &AppSnapshot, peer: &str, path: &str) -> bool {
+        s.can_watch(peer, path)
+    }
+    pub(super) fn intent_source(&self, s: &AppSnapshot) -> Option<(IntentSource, bool)> {
+        if self.capture_permission != CapturePermission::Allowed || self.picker_pending {
+            return None;
+        }
+        let source = s
+            .share_selection
+            .as_ref()
+            .filter(|s| self.picker_kind.matches(s))?;
+        Some((source.clone(), s.share_system_audio))
+    }
+    pub(super) fn request_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
+        if let Some(intent) = self.offer_media(intent) {
+            self.dispatch_media(intent, state);
+        }
+    }
+    pub(super) fn dispatch_media(&mut self, intent: MediaIntent, state: &AppSnapshot) {
+        self.format.check.cancel("Starting media session");
+        match intent {
+            MediaIntent::Share {
+                destination,
+                format,
+                ..
+            } => {
+                let sent = match destination {
+                    Destination::Nearby(..) => self.runtime.start_sharing(format),
+                    Destination::Relay(connection, prefix, request) => {
+                        let sent = self.runtime.start_relay_share(connection, prefix, format);
+                        if sent {
+                            self.relay_ui.publish_pending = Some((connection, request));
+                        }
+                        sent
+                    }
+                };
+                self.command_error = !sent;
+                if sent {
+                    self.format.submitted(state.failed_encoder);
+                }
+            }
+            MediaIntent::WatchNearby {
+                peer,
+                path,
+                revision,
+                ..
+            } => {
+                self.command_error = !self.runtime.watch_screen(peer, path, revision);
+                if !self.command_error {
+                    self.page = Page::Watch;
+                }
+            }
+            MediaIntent::WatchRelay(selection) => {
+                self.command_error = !self.runtime.watch_relay(selection.clone());
+                if !self.command_error {
+                    self.relay_ui.watch_pending = Some((state.relay.watch_request, selection));
+                }
+            }
+        }
+    }
+
     pub(super) fn desktop_shell(&mut self, root: &mut egui::Ui, snapshot: &AppSnapshot) {
         let p = Palette::for_ui(root);
         let metrics = moqcast_ui::v2::Metrics::for_width(root.ctx().content_rect().width());
@@ -614,13 +681,12 @@ impl MoqCastApp {
                                 self.detail_peer = Some(id.clone());
                             }
                             if response.watch {
-                                if !owned {
-                                    self.format.check.cancel("Starting media session");
-                                }
-                                if owned || self.runtime.watch_screen(id.clone(), path) {
+                                if owned {
                                     self.page = Page::Watch;
-                                } else {
-                                    self.command_error = true;
+                                } else if let Some(intent) =
+                                    self.nearby_watch_intent(snapshot, id.clone(), path)
+                                {
+                                    self.request_media(intent, snapshot);
                                 }
                             }
                         }
@@ -998,28 +1064,10 @@ impl MoqCastApp {
                     if let Some(reason) = relay_disabled_reason {
                         response = response.on_disabled_hover_text(reason);
                     }
-                    if response.clicked() || (retry && can_start) {
-                        self.format.check.cancel("Starting media session");
-                        if relay {
-                            let gen_id = snapshot.relay.lifecycle.generation();
-                            let prefix = crate::relay::PublishPrefix::parse(&self.relay_ui.prefix)
-                                .expect("enabled action has a valid prefix");
-                            self.command_error = !self.runtime.start_relay_share(
-                                gen_id,
-                                prefix,
-                                self.format.selected(),
-                            );
-                            if !self.command_error {
-                                self.relay_ui.publish_pending =
-                                    Some((gen_id, snapshot.relay.publish_request));
-                            }
-                        } else {
-                            self.command_error =
-                                !self.runtime.start_sharing(self.format.selected());
-                        }
-                        if !self.command_error {
-                            self.format.submitted(snapshot.failed_encoder);
-                        }
+                    if (response.clicked() || (retry && can_start))
+                        && let Some(intent) = self.share_intent(snapshot)
+                    {
+                        self.request_media(intent, snapshot);
                     }
                 }
                 if !relay

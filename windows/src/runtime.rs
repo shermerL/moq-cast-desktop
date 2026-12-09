@@ -319,7 +319,7 @@ impl RuntimeSnapshot {
         if self
             .remote_screens
             .get(&path)
-            .is_some_and(|screen| screen.peer_id == peer_id && screen.availability == availability)
+            .is_some_and(|screen| screen == &update.view)
         {
             return false;
         }
@@ -426,6 +426,7 @@ pub(crate) enum RuntimeCommand {
     },
     StopSharing(u64),
     WatchScreen {
+        revision: u64,
         path: String,
     },
     SetPlaybackVolume {
@@ -1515,7 +1516,14 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             }
             false
         }
-        RuntimeCommand::WatchScreen { path } => {
+        RuntimeCommand::WatchScreen { path, revision } => {
+            if snapshot
+                .remote_screens
+                .get(&path)
+                .is_none_or(|s| s.revision != revision)
+            {
+                return false;
+            }
             if let Some(active) = services.services.as_ref() {
                 start_view(path, snapshot, &active.remote, view, view_events, playback);
             } else {
@@ -2189,6 +2197,7 @@ mod tests {
         snapshot.update_remote_screen(crate::remote::Update {
             path: path.into(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".into(),
                 availability: ScreenAvailability::Available,
             },
@@ -2266,6 +2275,7 @@ mod tests {
         assert!(snapshot.update_remote_screen(crate::remote::Update {
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".to_owned(),
                 availability: ScreenAvailability::Available,
             },
@@ -2289,6 +2299,7 @@ mod tests {
         assert!(snapshot.update_remote_screen(crate::remote::Update {
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".to_owned(),
                 availability: ScreenAvailability::Withdrawn,
             },
@@ -2322,6 +2333,7 @@ mod tests {
         assert!(snapshot.update_remote_screen(crate::remote::Update {
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".to_owned(),
                 availability: ScreenAvailability::Available,
             },
@@ -2335,6 +2347,7 @@ mod tests {
         assert!(snapshot.update_remote_screen(crate::remote::Update {
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".to_owned(),
                 availability: ScreenAvailability::Withdrawn,
             },
@@ -2353,6 +2366,7 @@ mod tests {
         snapshot.update_remote_screen(crate::remote::Update {
             path: "moqcast.screen/peer".into(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".into(),
                 availability: ScreenAvailability::Available,
             },
@@ -2369,6 +2383,7 @@ mod tests {
         assert!(snapshot.update_remote_screen(crate::remote::Update {
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: "peer".to_owned(),
                 availability: ScreenAvailability::Available,
             },
@@ -2963,6 +2978,7 @@ mod tests {
         let update = |path: &str, peer_id: &str, availability| crate::remote::Update {
             path: path.to_owned(),
             view: RemoteScreenView {
+                revision: 0,
                 peer_id: peer_id.to_owned(),
                 availability,
             },
