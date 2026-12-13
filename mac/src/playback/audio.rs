@@ -192,11 +192,10 @@ impl OutputClock {
 
     fn discontinuity(&mut self) {
         self.lease.take();
-        self.dropped = true;
     }
 
     fn end_span(&mut self, end: moq_net::Timestamp) {
-        self.lease.take();
+        self.discontinuity();
         self.ended_at = Some(end);
     }
 
@@ -205,9 +204,6 @@ impl OutputClock {
             return false;
         }
         self.ended_at = None;
-        if !self.dropped {
-            self.lease = Some(self.media.audio(self.generation));
-        }
         true
     }
 
@@ -219,6 +215,7 @@ impl OutputClock {
     ) -> bool {
         if dropped_sample_frames > 0 {
             self.discontinuity();
+            self.dropped = true;
             return false;
         }
         // The previous encoder may drain PCM after End. Keep playing it
@@ -226,10 +223,12 @@ impl OutputClock {
         if self.ended_at.is_some() || accepted_sample_frames == 0 {
             return false;
         }
-        if self.dropped {
-            if !buffered_before.is_zero() {
-                return false;
-            }
+        // Only lost sink writes require draining. After a wire gap the
+        // buffered duration can still include normal device latency.
+        if self.dropped && !buffered_before.is_zero() {
+            return false;
+        }
+        if self.lease.is_none() {
             // The playback owner awaits this task's stop before replacing its generation.
             self.lease = Some(self.media.audio(self.generation));
             self.dropped = false;
@@ -745,6 +744,60 @@ mod tests {
         assert!(clock.observe_write(buffered, 480, 0));
         assert!(clock.anchor(Duration::from_millis(30), buffered, now));
         assert!(media.audio_anchor().is_some());
+    }
+
+    #[test]
+    fn gap_after_end_resumes_audio_master_with_device_latency() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let now = Instant::now();
+        let latency = Duration::from_millis(5);
+        let end = moq_net::Timestamp::from_micros(20_000).unwrap();
+        assert!(clock.anchor(Duration::from_millis(10), latency, now));
+        clock.end_span(end);
+        clock.discontinuity();
+        assert!(!clock.resume_at(moq_net::Timestamp::from_micros(19_999).unwrap()));
+        assert!(!clock.observe_write(latency, 48, 0));
+        assert!(media.audio_anchor().is_none());
+
+        assert!(clock.resume_at(moq_net::Timestamp::from_micros(80_000).unwrap()));
+        assert!(!clock.observe_write(latency, 0, 0));
+        assert!(media.audio_anchor().is_none());
+        assert!(clock.observe_write(latency, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(90), latency, now));
+        assert_eq!(
+            media.audio_anchor().unwrap().now_at(now),
+            Duration::from_millis(85)
+        );
+    }
+
+    #[test]
+    fn gap_invalidates_the_anchor_but_does_not_drop_pcm() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let now = Instant::now();
+        let latency = Duration::from_millis(5);
+        assert!(clock.anchor(Duration::from_millis(10), latency, now));
+        clock.discontinuity();
+        assert!(media.audio_anchor().is_none());
+        assert!(clock.observe_write(latency, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(90), latency, now));
+    }
+
+    #[test]
+    fn gap_after_end_cannot_clear_a_real_sink_drop() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let latency = Duration::from_millis(5);
+        let end = moq_net::Timestamp::from_micros(20_000).unwrap();
+        clock.end_span(end);
+        assert!(!clock.observe_write(latency, 240, 240));
+        clock.discontinuity();
+        assert!(clock.resume_at(end));
+        assert!(!clock.observe_write(latency, 480, 0));
+        assert!(media.audio_anchor().is_none());
+        assert!(clock.observe_write(Duration::ZERO, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(40), latency, Instant::now()));
     }
 
     #[test]
