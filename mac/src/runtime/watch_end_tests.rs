@@ -593,3 +593,77 @@ async fn unfinished_video_drop_withdraws_rendition_and_preserves_its_read_error(
     })
     .await?
 }
+
+#[tokio::test]
+async fn nearby_follows_a_resized_h264_track_before_and_after_first_frame() -> anyhow::Result<()> {
+    use moq_video::encode::{Encoder, Publisher};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut watch = Watch::new();
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
+        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        let config = video_config(160)?;
+        let mut publisher = Publisher::new(
+            broadcast
+                .create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+                .unwrap(),
+            catalog.reserve().with_interval(config.effective_join()),
+            config.probe().await?,
+        )?;
+        let generation = watch.start(&route).await?;
+        let mut previous = None;
+        for (i, (width, height)) in [(640, 360), (320, 240)].into_iter().enumerate() {
+            let mut demand = publisher.demand();
+            while !demand.wanted() {
+                demand.wanted_changed().await?;
+            }
+            let mut config =
+                moq_video::encode::Config::new(width, height, moq_video::FrameRate::new(30, 1)?);
+            config.backend = moq_video::encode::Backend::Software;
+            let mut encoder = Encoder::new(&config)?;
+            encoder.cut()?;
+            let size = moq_video::Size::new(width, height);
+            let pixels = [36_u8, 120, 210, 255].repeat(size.pixels() as usize);
+            for n in 0..6 {
+                let frame = moq_video::Frame::new(
+                    net::Timestamp::from_micros((i as u64 * 6 + n) * 33_333)?,
+                    moq_video::Surface::rgba(&pixels, size)?,
+                );
+                encoder.encode(&frame)?;
+                while let Some(unit) = encoder.receive()? {
+                    publisher.publish(&unit)?;
+                }
+                if n == 0 {
+                    let mut successor = publisher.demand();
+                    assert_ne!(demand.name(), successor.name());
+                    while !successor.wanted() {
+                        successor.wanted_changed().await?;
+                    }
+                    encoder.cut()?;
+                }
+            }
+            watch
+                .until(|e| {
+                    matches!(
+                        e,
+                        PlaybackEvent::Started { .. } | PlaybackEvent::VideoChanged { .. }
+                    )
+                })
+                .await;
+            let frame = watch.frames.borrow().clone().unwrap();
+            assert_eq!(frame.display_width, width);
+            assert_eq!(frame.identity.view_generation, generation.value());
+            if let Some(old) = previous {
+                assert!(frame.identity.decoder_generation > old);
+            }
+            previous = Some(frame.identity.decoder_generation);
+        }
+        stop_watch(&mut watch.snapshot, &mut watch.player, &watch.frames).await;
+        watch.directory.stop().await.map_err(anyhow::Error::msg)?;
+        Ok(())
+    })
+    .await?
+}

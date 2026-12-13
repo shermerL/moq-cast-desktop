@@ -983,7 +983,11 @@ pub(crate) async fn run(
                     // immediately, but retain the reader for its typed terminal result.
                     if excluded_tracks.contains_key(&selection.name) && let Some(mut task) = video_task.take() {
                         task.stop().await?;
-                        anyhow::ensure!(presented_video || video_tracks::can_recover(&excluded_tracks), "remote screen video track ended before the first playable frame");
+                        // Nearby's old track can finish before its replacement catalog arrives.
+                        // A closed catalog without a first frame is still a startup failure.
+                        if matches!(watch.source, moqcast_diagnostics::media::WatchSource::Relay) {
+                            anyhow::ensure!(presented_video || video_tracks::can_recover(&excluded_tracks), "remote screen video track ended before the first playable frame");
+                        }
                     }
                     continue;
                 };
