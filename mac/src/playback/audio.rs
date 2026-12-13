@@ -172,7 +172,7 @@ struct OutputClock {
     media: Arc<MediaClock>,
     generation: u64,
     lease: Option<AudioLease>,
-    dropped: bool,
+    frames_since_drop: Option<usize>,
     ended_at: Option<moq_net::Timestamp>,
 }
 
@@ -183,13 +183,16 @@ impl OutputClock {
             media,
             generation,
             lease,
-            dropped: false,
+            frames_since_drop: None,
             ended_at: None,
         }
     }
 
     fn discontinuity(&mut self) {
         self.lease.take();
+        if self.frames_since_drop.is_some() {
+            self.frames_since_drop = Some(0);
+        }
     }
 
     fn end_span(&mut self, end: moq_net::Timestamp) {
@@ -210,10 +213,11 @@ impl OutputClock {
         buffered_before: Duration,
         accepted_sample_frames: usize,
         dropped_sample_frames: usize,
+        sample_rate: u32,
     ) -> bool {
         if dropped_sample_frames > 0 {
             self.discontinuity();
-            self.dropped = true;
+            self.frames_since_drop = Some(0);
             return false;
         }
         // The previous encoder may drain PCM after End. Keep playing it
@@ -221,15 +225,18 @@ impl OutputClock {
         if self.ended_at.is_some() || accepted_sample_frames == 0 {
             return false;
         }
-        // Only lost sink writes require draining. After a wire gap the
-        // buffered duration can still include normal device latency.
-        if self.dropped && !buffered_before.is_zero() {
-            return false;
+        // buffered() includes device latency and may never reach zero. Re-anchor
+        // once uninterrupted PCM since the loss covers the queue before this write.
+        if let Some(frames) = self.frames_since_drop.as_mut() {
+            if accepted_pcm_end(Duration::ZERO, *frames, sample_rate) < buffered_before {
+                *frames = frames.saturating_add(accepted_sample_frames);
+                return false;
+            }
+            self.frames_since_drop = None;
         }
         if self.lease.is_none() {
             // The playback owner awaits this task's stop before replacing its generation.
             self.lease = Some(self.media.audio(self.generation));
-            self.dropped = false;
         }
         true
     }
@@ -634,10 +641,14 @@ async fn run(
                     return;
                 }
             };
+            if write.dropped_sample_frames > 0 {
+                anchored = false;
+            }
             output_trusted &= clock.observe_write(
                 buffered_before,
                 write.accepted_sample_frames,
                 write.dropped_sample_frames,
+                sample_rate,
             );
             if write.accepted_sample_frames > 0 {
                 accepted_end = Some(accepted_pcm_end(
@@ -735,11 +746,11 @@ mod tests {
         clock.end_span(end);
         assert!(media.audio_anchor().is_none());
         assert!(!clock.resume_at(moq_net::Timestamp::from_micros(19_999).unwrap()));
-        assert!(!clock.observe_write(Duration::ZERO, 480, 0));
+        assert!(!clock.observe_write(Duration::ZERO, 480, 0, 48_000));
         assert!(!clock.anchor(Duration::from_millis(20), buffered, now));
         assert!(clock.resume_at(end));
         assert!(!clock.resume_at(end));
-        assert!(clock.observe_write(buffered, 480, 0));
+        assert!(clock.observe_write(buffered, 480, 0, 48_000));
         assert!(clock.anchor(Duration::from_millis(30), buffered, now));
         assert!(media.audio_anchor().is_some());
     }
@@ -755,13 +766,13 @@ mod tests {
         clock.end_span(end);
         clock.discontinuity();
         assert!(!clock.resume_at(moq_net::Timestamp::from_micros(19_999).unwrap()));
-        assert!(!clock.observe_write(latency, 48, 0));
+        assert!(!clock.observe_write(latency, 48, 0, 48_000));
         assert!(media.audio_anchor().is_none());
 
         assert!(clock.resume_at(moq_net::Timestamp::from_micros(80_000).unwrap()));
-        assert!(!clock.observe_write(latency, 0, 0));
+        assert!(!clock.observe_write(latency, 0, 0, 48_000));
         assert!(media.audio_anchor().is_none());
-        assert!(clock.observe_write(latency, 480, 0));
+        assert!(clock.observe_write(latency, 480, 0, 48_000));
         assert!(clock.anchor(Duration::from_millis(90), latency, now));
         assert_eq!(
             media.audio_anchor().unwrap().now_at(now),
@@ -778,7 +789,7 @@ mod tests {
         assert!(clock.anchor(Duration::from_millis(10), latency, now));
         clock.discontinuity();
         assert!(media.audio_anchor().is_none());
-        assert!(clock.observe_write(latency, 480, 0));
+        assert!(clock.observe_write(latency, 480, 0, 48_000));
         assert!(clock.anchor(Duration::from_millis(90), latency, now));
     }
 
@@ -789,28 +800,58 @@ mod tests {
         let latency = Duration::from_millis(5);
         let end = moq_net::Timestamp::from_micros(20_000).unwrap();
         clock.end_span(end);
-        assert!(!clock.observe_write(latency, 240, 240));
+        assert!(!clock.observe_write(latency, 240, 240, 48_000));
         clock.discontinuity();
         assert!(clock.resume_at(end));
-        assert!(!clock.observe_write(latency, 480, 0));
+        assert!(!clock.observe_write(latency, 480, 0, 48_000));
         assert!(media.audio_anchor().is_none());
-        assert!(clock.observe_write(Duration::ZERO, 480, 0));
+        assert!(clock.observe_write(Duration::ZERO, 480, 0, 48_000));
         assert!(clock.anchor(Duration::from_millis(40), latency, Instant::now()));
     }
 
     #[test]
-    fn sink_drop_revokes_audio_master_until_the_output_queue_drains() {
+    fn output_recovers_after_new_pcm_covers_nonzero_device_latency() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let buffered = Duration::from_millis(40);
+        for accepted in [0, 240] {
+            assert!(!clock.observe_write(buffered, accepted, 480, 48_000));
+            assert!(media.audio_anchor().is_none());
+            assert!(!clock.observe_write(buffered, 960, 0, 48_000));
+            assert!(!clock.observe_write(buffered, 960, 0, 48_000));
+            assert!(clock.observe_write(buffered, 960, 0, 48_000));
+            assert!(clock.anchor(Duration::from_millis(100), buffered, Instant::now()));
+            assert!(media.audio_anchor().is_some());
+        }
+    }
+
+    #[test]
+    fn new_drop_or_gap_restarts_the_recovery_window() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media, 1);
+        let buffered = Duration::from_millis(20);
+        assert!(!clock.observe_write(buffered, 240, 240, 48_000));
+        assert!(!clock.observe_write(buffered, 960, 0, 48_000));
+        assert!(!clock.observe_write(buffered, 0, 960, 48_000));
+        assert!(!clock.observe_write(buffered, 960, 0, 48_000));
+        clock.discontinuity();
+        assert!(!clock.observe_write(buffered, 960, 0, 48_000));
+        assert!(clock.observe_write(buffered, 960, 0, 48_000));
+    }
+
+    #[test]
+    fn sink_drop_revokes_audio_master_and_empty_queue_recovers_immediately() {
         let media = Arc::new(MediaClock::default());
         let mut clock = OutputClock::new(media.clone(), 1);
         let now = Instant::now();
         assert!(clock.anchor(Duration::from_millis(20), Duration::from_millis(5), now));
         assert!(media.audio_anchor().is_some());
 
-        assert!(!clock.observe_write(Duration::from_millis(5), 240, 240));
+        assert!(!clock.observe_write(Duration::from_millis(5), 240, 240, 48_000));
         assert!(media.audio_anchor().is_none());
-        assert!(!clock.observe_write(Duration::from_millis(2), 0, 480));
-        assert!(!clock.observe_write(Duration::from_millis(2), 480, 0));
-        assert!(clock.observe_write(Duration::ZERO, 480, 0));
+        assert!(!clock.observe_write(Duration::from_millis(2), 0, 480, 48_000));
+        assert!(!clock.observe_write(Duration::from_millis(2), 480, 0, 48_000));
+        assert!(clock.observe_write(Duration::ZERO, 480, 0, 48_000));
         assert!(clock.anchor(Duration::from_millis(40), Duration::from_millis(5), now));
         assert!(media.audio_anchor().is_some());
     }
