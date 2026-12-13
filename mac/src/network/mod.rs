@@ -187,10 +187,7 @@ impl Services {
         errors.finish()
     }
 
-    pub(crate) fn remote_broadcast(
-        &self,
-        path: &str,
-    ) -> Option<moq_tokio::moq_net::broadcast::Consumer> {
+    pub(crate) fn remote_broadcast(&self, path: &str) -> Option<moq_net::broadcast::Consumer> {
         self.remote.broadcast(path)
     }
 
@@ -198,7 +195,7 @@ impl Services {
         self.discovery.id()
     }
 
-    pub(crate) fn publish_origin(&self) -> moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
         self.sessions.publish_origin()
     }
 

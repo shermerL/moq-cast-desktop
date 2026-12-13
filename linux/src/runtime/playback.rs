@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::watch_session::{WatchSession, WatchStop};
-use moq_tokio::moq_net;
 use moqcast_playback_stats::DecoderCounter;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -81,7 +80,7 @@ impl VideoSelection {
     async fn decoder(
         &mut self,
         session: &moqcast_diagnostics::media::Session,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         max_age: std::time::Duration,
         video: &hang::catalog::Video,
         excluded: &mut video_tracks::Exclusions,

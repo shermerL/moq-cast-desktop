@@ -1,6 +1,6 @@
 use super::*;
 use moq_mux::catalog::{CatalogFormat, Consumer, Stream};
-use moq_tokio::moq_net as net;
+use moq_net as net;
 
 const PATH: &str = "moqcast.screen/fixture";
 

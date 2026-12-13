@@ -88,7 +88,7 @@ mod tests {
             manifest["features"]["network"]
                 .as_array()
                 .expect("network feature array"),
-            &["dep:moq-tokio", "dep:url"],
+            &["dep:moq-net", "dep:moq-tokio", "dep:rind", "dep:url"],
         );
     }
 

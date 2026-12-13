@@ -14,7 +14,7 @@ pub(super) const LIVE_EDGE_BUDGET: Duration = Duration::from_millis(80);
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Identity {
     track: String,
-    broadcast: Option<moq_tokio::moq_net::path::RelativeOwned>,
+    broadcast: Option<moq_net::path::RelativeOwned>,
     codec: hang::catalog::AudioCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -245,7 +245,7 @@ pub(super) struct Task {
 pub(super) struct TaskConfig<'a> {
     pub(super) generation: u64,
     pub(super) path: &'a str,
-    pub(super) broadcast: &'a moq_tokio::moq_net::broadcast::Consumer,
+    pub(super) broadcast: &'a moq_net::broadcast::Consumer,
     pub(super) selection: &'a Selection,
     pub(super) updates: &'a mpsc::Sender<Update>,
     pub(super) engine: &'a Arc<OnceCell<moq_audio::playback::Engine>>,
@@ -313,7 +313,7 @@ impl Drop for Task {
 }
 
 async fn run(
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     selection: Selection,
     events: Events,
     engine: Arc<OnceCell<moq_audio::playback::Engine>>,

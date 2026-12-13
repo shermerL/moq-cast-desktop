@@ -3265,6 +3265,7 @@ dependencies = [
  "hang",
  "moq-audio",
  "moq-mux",
+ "moq-net",
  "moq-tokio",
  "moq-video",
  "moqcast-build-provenance",

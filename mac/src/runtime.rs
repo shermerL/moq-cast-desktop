@@ -1486,7 +1486,7 @@ async fn complete_network_turn_off<F, Fut>(
 enum RuntimeInput {
     Started(Result<Box<network::Services>, NearbyIssue>),
     Relay(relay::Event),
-    RelayBroadcast(Result<moq_tokio::moq_net::broadcast::Consumer, moq_tokio::moq_net::Error>),
+    RelayBroadcast(Result<moq_net::broadcast::Consumer, moq_net::Error>),
     Command(Option<RuntimeCommand>),
     System(SystemEvent),
     Network(Option<NetworkEvent>),
@@ -2596,7 +2596,7 @@ mod tests {
                             moq_video::Size::new(2, 2),
                         )
                         .unwrap(),
-                        moq_tokio::moq_net::Timestamp::ZERO,
+                        moq_net::Timestamp::ZERO,
                     ),
                     quarter_turns: 0,
                     flip: false,

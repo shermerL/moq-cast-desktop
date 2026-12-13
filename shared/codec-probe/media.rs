@@ -10,7 +10,7 @@ pub(crate) use device::current_device;
 mod metal;
 use crate::video_format::VideoFormat;
 use anyhow::{Result, ensure};
-use moq_tokio::moq_net::Timestamp;
+use moq_net::Timestamp;
 use moq_video::{Frame, I420, Size, Surface, decode, encode};
 use std::time::Instant;
 #[path = "vectors.rs"]

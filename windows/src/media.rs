@@ -4,8 +4,6 @@
 #[path = "../../shared/relay/publication.rs"]
 mod local_video;
 
-use moq_tokio::moq_net;
-
 use crate::audio::{AudioSnapshot, StatusUpdate as AudioStatusUpdate};
 #[cfg(test)]
 use crate::screen_path;

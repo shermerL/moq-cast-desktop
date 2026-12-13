@@ -67,7 +67,7 @@ pub(super) async fn accept(
     request: moq_tokio::server::Request,
     credential: &str,
     origins: SessionOrigins,
-) -> Result<moq_tokio::moq_net::Session, AcceptError> {
+) -> Result<moq_net::Session, AcceptError> {
     if !authorized(request.path(), credential) {
         request.reject(moq_tokio::server::Reject::Forbidden).await?;
         return Err(AcceptError::Unauthorized);

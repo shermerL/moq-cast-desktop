@@ -67,8 +67,8 @@ struct Replacement {
 
 #[derive(Clone)]
 struct SessionOrigins {
-    publish: moq_tokio::moq_net::origin::Producer,
-    receive: moq_tokio::moq_net::origin::Producer,
+    publish: moq_net::origin::Producer,
+    receive: moq_net::origin::Producer,
 }
 
 struct OriginDrivers {
@@ -94,11 +94,11 @@ impl SessionFoundation {
         server::bind(bind)
     }
 
-    pub(crate) fn receive_origin(&self) -> moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn receive_origin(&self) -> moq_net::origin::Producer {
         self.origins.receive.clone()
     }
 
-    pub(crate) fn publish_origin(&self) -> moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
         self.origins.publish.clone()
     }
 
@@ -260,7 +260,7 @@ impl SessionFoundation {
                         "outbound connection setup failed"
                     );
                     if result.is_err() {
-                        observed.abort(moq_tokio::moq_net::Error::Cancel);
+                        observed.abort(moq_net::Error::Cancel);
                         tracing::warn!("peer connection exhausted its original setup budget");
                     }
                     let _ = events
@@ -415,7 +415,7 @@ impl BoundServer {
 }
 
 async fn close_outbound(outbound: Outbound) -> Result<(), String> {
-    outbound.connection.abort(moq_tokio::moq_net::Error::Cancel);
+    outbound.connection.abort(moq_net::Error::Cancel);
     outbound.task.abort();
     let mut errors = crate::cleanup::Errors::default();
     errors.join("observer", outbound.task.await, true);
@@ -424,13 +424,12 @@ async fn close_outbound(outbound: Outbound) -> Result<(), String> {
     errors.finish()
 }
 
-fn spawn_origin() -> (moq_tokio::moq_net::origin::Producer, JoinHandle<()>) {
-    let (origin, driver) =
-        moq_tokio::moq_net::origin::Producer::new(moq_tokio::moq_net::origin::Config::default());
+fn spawn_origin() -> (moq_net::origin::Producer, JoinHandle<()>) {
+    let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
     (
         origin,
         tokio::spawn(async move {
-            let _ = moq_tokio::moq_net::time::run(driver).await;
+            let _ = moq_net::time::run(driver).await;
         }),
     )
 }

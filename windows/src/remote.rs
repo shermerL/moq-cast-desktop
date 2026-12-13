@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use moq_tokio::moq_net;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 const EVENT_CAPACITY: usize = 32;
@@ -171,7 +170,7 @@ mod tests {
             .create_broadcast("moqcast.screen/remote")
             .expect("broadcast");
         broadcast
-            .announce(moq_tokio::moq_net::origin::Route::default())
+            .announce(moq_net::origin::Route::default())
             .expect("announcement");
 
         let available = tokio::time::timeout(Duration::from_secs(3), directory.recv())
@@ -194,7 +193,7 @@ mod tests {
 
         let restarted = origin.create_broadcast(&available.path).expect("restart");
         restarted
-            .announce(moq_tokio::moq_net::origin::Route::default())
+            .announce(moq_net::origin::Route::default())
             .expect("new announcement");
         let available = tokio::time::timeout(Duration::from_secs(3), directory.recv())
             .await

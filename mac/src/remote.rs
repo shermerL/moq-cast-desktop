@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use moq_tokio::moq_net;
 use tokio::{sync::mpsc, task::JoinHandle};
 
 const EVENT_CAPACITY: usize = 32;
@@ -179,7 +178,7 @@ mod tests {
     #[tokio::test]
     async fn replacing_the_same_path_ignores_the_old_epoch_withdrawal() {
         use super::Event;
-        use moq_tokio::moq_net as net;
+        use moq_net as net;
 
         let mut directory = Directory::start(moq_tokio::origin::spawn(), "local".into());
         let path = "moqcast.screen/peer";
@@ -235,7 +234,7 @@ mod tests {
             .create_broadcast("moqcast.screen/remote")
             .expect("broadcast");
         broadcast
-            .announce(moq_tokio::moq_net::origin::Route::default())
+            .announce(moq_net::origin::Route::default())
             .expect("announcement");
 
         let available = tokio::time::timeout(Duration::from_secs(3), directory.recv())
@@ -258,7 +257,7 @@ mod tests {
 
         let restarted = origin.create_broadcast(&available.path).expect("restart");
         restarted
-            .announce(moq_tokio::moq_net::origin::Route::default())
+            .announce(moq_net::origin::Route::default())
             .expect("new announcement");
         let available = tokio::time::timeout(Duration::from_secs(3), directory.recv())
             .await

@@ -1,6 +1,5 @@
 // Each access unit is an independent libx265 Main IDR, generated with FFmpeg
 // color=c=black/white:s=160x96 and repeat-headers=1:info=0:bframes=0.
-use moq_tokio::moq_net;
 use std::time::Duration;
 
 pub(crate) fn feed(

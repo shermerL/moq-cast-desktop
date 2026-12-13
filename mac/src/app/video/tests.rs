@@ -1,6 +1,6 @@
 use super::*;
 use eframe::wgpu;
-use moq_tokio::moq_net::Timestamp;
+use moq_net::Timestamp;
 use moq_video::{Color, I420, Size, Surface};
 use std::sync::Arc;
 
