@@ -22,7 +22,6 @@ use crate::runtime::playback_sync::{AudioLease, MediaClock};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Identity {
     track: String,
-    broadcast: Option<moq_net::path::Relative>,
     codec: hang::catalog::AudioCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -81,7 +80,6 @@ impl Selection {
         selected.map_or(Self::Unsupported, |(name, config)| {
             let identity = Identity {
                 track: hang::catalog::Reference::track(&config, &name).to_owned(),
-                broadcast: config.broadcast.clone(),
                 codec: config.codec.clone(),
                 description: config.description.as_deref().map(<[u8]>::to_vec),
                 container: config.container.clone(),

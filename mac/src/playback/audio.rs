@@ -15,7 +15,6 @@ pub(super) const LIVE_EDGE_BUDGET: Duration = Duration::from_millis(80);
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Identity {
     track: String,
-    broadcast: Option<moq_net::path::Relative>,
     codec: hang::catalog::AudioCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -74,7 +73,6 @@ impl Selection {
         selected.map_or(Self::Unsupported, |(name, config)| {
             let identity = Identity {
                 track: config.track(&name).to_owned(),
-                broadcast: config.broadcast.clone(),
                 codec: config.codec.clone(),
                 description: config.description.as_deref().map(<[u8]>::to_vec),
                 container: config.container.clone(),
@@ -851,6 +849,24 @@ mod tests {
             hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 2),
         );
         assert_eq!(Selection::from_catalog(pcm, None), Selection::Unsupported);
+    }
+
+    #[test]
+    fn rejects_opus_in_an_external_broadcast() {
+        let mut audio = hang::catalog::Audio::default();
+        let mut config =
+            hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+        config.broadcast = Some(moq_net::path::Relative::new("./audio").unwrap());
+        audio.renditions.insert("audio".into(), config);
+
+        assert_eq!(
+            Selection::from_catalog(audio.clone(), None),
+            Selection::Unsupported
+        );
+        assert_eq!(
+            Selection::from_catalog(audio, Some("audio")),
+            Selection::Unsupported
+        );
     }
 
     #[test]
