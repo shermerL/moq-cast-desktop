@@ -232,6 +232,9 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
             waiting_for_video(&mut inbox).await;
             assert!(received.borrow().is_none());
             wait_for_demand(first.demand(), false).await?;
+            // The first notification clears the old frame. Wait for the
+            // replacement decoder to reject the incomplete config as well.
+            waiting_for_video(&mut inbox).await;
             catalog.mutate(
                 |entry| {
                     entry.video.renditions.insert("a.avc3".into(), working);
