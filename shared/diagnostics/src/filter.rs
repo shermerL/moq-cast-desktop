@@ -40,6 +40,22 @@ impl FilterPolicy {
     }
 
     pub(crate) fn allows(&self, level: &Level, target: &str) -> bool {
+        if crate::kuic::handles(target) {
+            return *level <= Level::WARN
+                || self.detailed()
+                    && match *level {
+                        Level::DEBUG => matches!(
+                            target,
+                            "kuic::connection"
+                                | "kuic::endpoint"
+                                | "moq_tokio::quic::backend"
+                                | "moq_tokio::accept"
+                                | crate::kuic::DRIVER
+                        ),
+                        Level::TRACE => target == "kuic::connection",
+                        _ => false,
+                    };
+        }
         if self.detailed() && quic_detail_target(target) {
             return true;
         }
@@ -71,7 +87,7 @@ impl FilterPolicy {
 
     pub(crate) fn description(&self) -> String {
         format!(
-            "base=info; detailed={}; moq_tokio=warn; transport_details=debug_when_detailed; quic_details=trace_when_detailed; mdns_sd=warn; mdns_receive_parse_cache=trace_when_detailed",
+            "base=info; detailed={}; moq_tokio=warn; transport_details=debug_when_detailed; quic_details=trace_when_detailed; kuic=warn_and_selected_handshakes_when_detailed; mdns_sd=warn; mdns_receive_parse_cache=trace_when_detailed",
             if self.detailed() { "on" } else { "off" }
         )
     }
