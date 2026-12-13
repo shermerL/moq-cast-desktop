@@ -47,9 +47,15 @@ pinned moq-mux crate.
 This migration prioritizes H.264. Linux tests run in an isolated Ubuntu
 environment and Windows targets are cross-checked with MSVC target bindings.
 Hardware parity for other formats and native device behavior need separate
-verification. The shared AV1 startup retry test currently assumes a native
-decoder that the VideoToolbox and Media Foundation candidates do not advertise.
+verification. The shared AV1 startup tests cover NVDEC fallback on Linux
+and direct software startup on macOS and Windows.
+
+The PipeWire modifier test uses a negotiated format with a fixed size and
+frame rate. PipeWire 0.3.48 rejects the ranges in a format offer when
+parsing a negotiated format. The format offer is tested separately.
 
 AI implementation: gpt-6.1-sol (Pi API Key).
 
 AI 修订：gpt-6.3-astra（SDK 0.22 集成、平台生命周期、测试样本来源与验证范围）
+
+AI 修订：gpt-6.3-astra（PipeWire 协商格式夹具与 AV1 分平台验证范围）

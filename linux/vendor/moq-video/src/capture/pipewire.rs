@@ -1814,13 +1814,33 @@ mod tests {
 
 	#[test]
 	fn negotiated_modifier_must_be_present_and_fixed() {
-		let shared = format_offer(30, VideoFormat::BGRx, false);
+		use spa::param::format::{FormatProperties, MediaSubtype, MediaType};
+		use spa::utils::{Fraction, Rectangle};
+
+		// A negotiated Format has a concrete size and rate. PipeWire 0.3.48
+		// rejects the ranges in an EnumFormat offer. Only the modifier is pending.
+		let size = Rectangle {
+			width: 1920,
+			height: 1080,
+		};
+		let rate = Fraction { num: 30, denom: 1 };
+		let mut negotiated = spa::pod::object!(
+			spa::utils::SpaTypes::ObjectParamFormat,
+			spa::param::ParamType::Format,
+			spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
+			spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
+			spa::pod::property!(FormatProperties::VideoFormat, Id, VideoFormat::BGRx),
+			spa::pod::property!(FormatProperties::VideoSize, Rectangle, size),
+			spa::pod::property!(FormatProperties::VideoFramerate, Fraction, rate),
+		);
+		let shared = serialize_format(negotiated.clone());
 		let shared = spa::pod::Pod::from_bytes(&shared).unwrap();
 		let mut format = VideoInfoRaw::default();
 		format.parse(shared).unwrap();
 		assert_eq!(negotiated_memory(shared, format), Some(NegotiatedMemory::SharedMemory));
 
-		let offered = format_offer(30, VideoFormat::BGRx, true);
+		negotiated.properties.push(linear_modifier());
+		let offered = serialize_format(negotiated);
 		let offered = spa::pod::Pod::from_bytes(&offered).unwrap();
 		format.parse(offered).unwrap();
 		assert_eq!(negotiated_memory(offered, format), Some(NegotiatedMemory::Fixating));
