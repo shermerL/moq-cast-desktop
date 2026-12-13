@@ -271,7 +271,10 @@ impl Services {
             status.bandwidth = Default::default();
             status.session = PeerSession::Waiting;
             status.transport_generation = None;
-        } else if should_connect(update, status.session) {
+        } else if should_connect(update, status.session)
+            // Lost removes the discovery record, but an attributed dial can survive it.
+            || (update == PeerUpdate::Added && self.sessions.replaces_listener(&record))
+        {
             self.connecting = Some(PendingConnection { record, status });
             return;
         }
@@ -349,7 +352,9 @@ enum Input {
 fn should_connect(update: PeerUpdate, phase: PeerSession) -> bool {
     match update {
         PeerUpdate::IdentityReplaced => true,
-        PeerUpdate::CandidatesMerged if phase == PeerSession::Connecting => true,
+        PeerUpdate::Added | PeerUpdate::CandidatesMerged if phase == PeerSession::Connecting => {
+            true
+        }
         PeerUpdate::Added | PeerUpdate::CandidatesMerged | PeerUpdate::Unchanged => matches!(
             phase,
             PeerSession::Waiting
@@ -425,6 +430,10 @@ mod tests {
 
     #[test]
     fn late_candidates_reach_a_pending_dial_without_restarting_healthy_sessions() {
+        assert!(
+            should_connect(PeerUpdate::Added, PeerSession::Connecting),
+            "a new candidate after Lost must reach the current attempt"
+        );
         assert!(should_connect(
             PeerUpdate::CandidatesMerged,
             PeerSession::Connecting

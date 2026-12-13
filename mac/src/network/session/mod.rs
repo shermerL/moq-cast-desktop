@@ -102,6 +102,12 @@ impl SessionFoundation {
         self.origins.publish.clone()
     }
 
+    pub(super) fn replaces_listener(&self, peer: &PeerRecord) -> bool {
+        self.outbound
+            .get(&peer.id)
+            .is_some_and(|outbound| !outbound.record.same_advertisement(peer))
+    }
+
     pub(crate) async fn connect(
         &mut self,
         peer: &PeerRecord,
@@ -115,9 +121,7 @@ impl SessionFoundation {
             if let (Some(outbound), Some(state)) =
                 (self.outbound.get(peer_id), self.states.get(peer_id))
             {
-                let same_identity = outbound.record.credential == record.credential
-                    && outbound.record.fingerprint == record.fingerprint
-                    && outbound.record.has_node == record.has_node;
+                let same_identity = outbound.record.same_advertisement(record);
                 if same_identity
                     && (outbound.connection.connected()
                         || state.phase() == TransportPhase::Connected)
@@ -133,9 +137,6 @@ impl SessionFoundation {
                     // Repeated answers must not restart its clock or cross authentication identities.
                     let previous = &outbound.record;
                     if previous.has_node
-                        || record.has_node
-                        || previous.credential != record.credential
-                        || previous.fingerprint != record.fingerprint
                         || !record
                             .addrs
                             .iter()
@@ -720,10 +721,14 @@ mod tests {
         assert_eq!(foundation.connect(&record).await.unwrap(), first);
         assert_eq!(foundation.outbound["remote"].deadline, deadline);
         // Identity replacement is an existing explicit operation, not an address refresh.
+        assert!(!foundation.replaces_listener(&record));
         record.credential = "replacement".into();
+        assert!(foundation.replaces_listener(&record));
         record.addrs.push(reachable);
         let replaced = foundation.connect(&record).await.unwrap();
         assert!(replaced.state.generation() > first.state.generation());
+        assert_eq!(first.bandwidth.sample(), Default::default());
+        assert!(!foundation.replaces_listener(&record));
         assert_eq!(
             foundation.outbound["remote"].record.credential,
             "replacement"

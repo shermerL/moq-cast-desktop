@@ -15,6 +15,7 @@ pub struct Sample {
 struct State {
     epoch: u64,
     sample: Sample,
+    requested: bool,
 }
 
 /// A non-owning view of one connection task's current estimates.
@@ -30,11 +31,15 @@ impl PartialEq for View {
 impl Eq for View {}
 
 impl View {
-    /// Read the latest observation, or unknown after its owner has stopped.
+    /// Read the latest observation and request another sample, or unknown after its owner stops.
     pub fn sample(&self) -> Sample {
         self.0
             .upgrade()
-            .map(|state| state.lock().unwrap().sample)
+            .map(|state| {
+                let mut state = state.lock().unwrap();
+                state.requested = true;
+                state.sample
+            })
             .unwrap_or_default()
     }
 }
@@ -49,12 +54,17 @@ impl Observation {
         View(Arc::downgrade(&self.0))
     }
 
+    /// Consume display demand since the last check, without keeping a connection alive.
+    /// The runtime owner combines this with diagnostic demand on its existing sampling tick.
+    pub fn take_requested(&self) -> bool {
+        std::mem::take(&mut self.0.lock().unwrap().requested)
+    }
+
     /// Start observing a new transport epoch without carrying over old estimates.
     pub fn reset(&self, epoch: u64) {
-        *self.0.lock().unwrap() = State {
-            epoch,
-            sample: Sample::default(),
-        };
+        let mut state = self.0.lock().unwrap();
+        state.epoch = epoch;
+        state.sample = Sample::default();
     }
 
     /// Accept a sample only for the transport epoch currently being observed.
@@ -69,6 +79,22 @@ impl Observation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_reads_request_sampling_but_handles_alone_do_not() {
+        let owner = Observation::default();
+        let view = owner.view();
+        let cloned = view.clone();
+        assert!(!owner.take_requested());
+        assert_eq!(cloned.sample(), Sample::default());
+        owner.reset(1);
+        assert!(owner.take_requested());
+        assert!(!owner.take_requested());
+        view.sample();
+        assert!(owner.take_requested());
+        drop(owner);
+        assert_eq!(view.sample(), Sample::default());
+    }
 
     #[test]
     fn reconnect_clears_both_directions_and_rejects_old_results() {
