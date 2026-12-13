@@ -12,6 +12,10 @@ under `linux/vendor` is shared by macOS, Windows and Linux.
 
 ## Desktop changes
 
+- After a sink publishes its first access unit successfully, the producer
+  reports the active codec, coded dimensions, encoder and any known execution
+  mode to the publication span. Reopening the encoder starts a fresh observation.
+  Probes and source labels are excluded.
 - The static software codec shim uses libaom for AV1 and libvpx for VP8
   and VP9 encoding. Encoded packets preserve timestamps and keyframe flags.
   The publisher uses the SDK importers and container producer. A change in
@@ -59,3 +63,5 @@ AI implementation: gpt-6.1-sol (Pi API Key).
 AI 修订：gpt-6.3-astra（SDK 0.22 集成、平台生命周期、测试样本来源与验证范围）
 
 AI 修订：gpt-6.3-astra（PipeWire 协商格式夹具与 AV1 分平台验证范围）
+
+AI 修订：gpt-6.3-astra（实际发布首包的编码参数与诊断事件）

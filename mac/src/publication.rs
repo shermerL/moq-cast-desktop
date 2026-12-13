@@ -813,4 +813,70 @@ mod tests {
         video_tx.send(Ok(())).expect("finish video");
         assert!(operation.await.is_ok());
     }
+
+    // The diagnostics subscriber and media history belong to the whole process.
+    #[test]
+    fn publication_observations_follow_real_output() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "publication::tests::observe_synthetic_publication",
+                "--ignored",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    #[ignore = "runs in a separate process from publication_observations_follow_real_output"]
+    async fn observe_synthetic_publication() -> anyhow::Result<()> {
+        use moqcast_diagnostics::{BuildInfo, Config, media};
+        use tracing::Instrument;
+        let _diagnostics = moqcast_diagnostics::init(
+            Config::without_file(BuildInfo::new("test"), "in-memory check").with_stderr(false),
+        );
+        let session = media::Session::publish(9, media::Source::Window, false);
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
+        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        for width in [160, 320] {
+            let mut config =
+                moq_video::encode::Config::new(width, 96, moq_video::FrameRate::new(30, 1)?);
+            config.backend = moq_video::encode::Backend::Software;
+            let mut video = moq_video::encode::Producer::new(
+                &broadcast,
+                catalog.clone(),
+                moq_video::encode::Options::new(config),
+            )
+            .instrument(session.capture_span())
+            .await?;
+            let before = media::publication().unwrap();
+            assert_eq!(
+                before.published_size,
+                if width == 160 { None } else { Some((160, 96)) }
+            );
+            let size = moq_video::Size::new(width, 96);
+            let pixels = [0x77_u8, 0, 0, 255].repeat(size.pixels() as usize);
+            video
+                .write(moq_video::Frame::new(
+                    moq_net::Timestamp::from_micros(0)?,
+                    moq_video::Surface::rgba(&pixels, size)?,
+                ))
+                .instrument(session.capture_span())
+                .await?;
+            let record = media::publication().unwrap();
+            assert_eq!(record.published_codec, Some("H.264"));
+            assert_eq!(record.published_size, Some((width, 96)));
+            assert_eq!(record.backend, Some("openh264"));
+            assert_eq!(record.execution(), Some("software"));
+            drop(video.finish().await?);
+        }
+        session.stopped();
+        assert!(media::publication().is_none());
+        let _new = media::Session::publish(10, media::Source::Window, false);
+        assert!(media::publication().unwrap().awaiting_backend());
+        assert_eq!(media::publication().unwrap().published_size, None);
+        Ok(())
+    }
 }

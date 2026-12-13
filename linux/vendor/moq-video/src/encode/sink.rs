@@ -62,25 +62,36 @@ use threaded::Inner;
 /// runs inline, so a dropped future either had not started the call or had
 /// already finished it. Write to the contract above regardless, or the same code
 /// loses frames elsewhere.
-pub struct Sink(Inner);
+pub struct Sink {
+	inner: Inner,
+	// Read once by the producer, after the first successful publication.
+	pub(super) pending_format: Option<(super::Codec, u32, u32)>,
+}
 
 impl Sink {
 	/// Open an encoder for `config` on its own thread. Returns once the encoder
 	/// is built (or its construction fails), so a bad config or a missing backend
 	/// surfaces here rather than on the first frame.
 	pub async fn open(config: &Config) -> Result<Self, Error> {
-		Ok(Self(Inner::open(config).await?))
+		Ok(Self {
+			inner: Inner::open(config).await?,
+			pending_format: Some((config.codec, config.width, config.height)),
+		})
 	}
 
 	/// The encoder name in use, e.g. `"mediafoundation"`.
 	pub fn name(&self) -> &str {
-		self.0.name()
+		self.inner.name()
+	}
+
+	pub(super) fn execution(&self) -> Option<&'static str> {
+		self.inner.execution()
 	}
 
 	/// The latency and compression controls the backend applied, like the
 	/// encoder's own report.
 	pub fn applied(&self) -> Applied {
-		self.0.applied()
+		self.inner.applied()
 	}
 
 	/// Cut a new group at the next frame, like
@@ -93,7 +104,7 @@ impl Sink {
 	/// [`Error::CutUnsupported`](crate::Error::CutUnsupported), the same answer
 	/// the direct encoder gives, rather than queueing a request it will ignore.
 	pub async fn cut(&mut self) -> Result<(), Error> {
-		self.0.cut().await
+		self.inner.cut().await
 	}
 
 	/// Submit one frame, waiting until the codec has taken it.
@@ -113,7 +124,7 @@ impl Sink {
 	/// the handle rather than a copy of the pixels. Pass a [`Frame`] and it is
 	/// wrapped for you.
 	pub async fn encode(&mut self, frame: impl Into<Arc<Frame>>) -> Result<(), Error> {
-		self.0.encode(frame.into()).await
+		self.inner.encode(frame.into()).await
 	}
 
 	/// Pop the oldest ready access unit, or `None` while the codec holds the rest.
@@ -121,7 +132,7 @@ impl Sink {
 	/// Call until it returns `None` after each [`encode`](Self::encode) and
 	/// [`flush`](Self::flush).
 	pub fn receive(&mut self) -> Result<Option<Encoded>, Error> {
-		self.0.receive()
+		self.inner.receive()
 	}
 
 	/// Retune the encoder, waiting for the backend's verdict.
@@ -130,7 +141,7 @@ impl Sink {
 	/// its rate and keeps encoding (see [`Encoder::set_bitrate`](super::Encoder::set_bitrate)).
 	/// [`Error::CodecGone`] means the encode thread stopped, so the sink cannot continue.
 	pub async fn set_bitrate(&mut self, bitrate: moq_net::bandwidth::Rate) -> Result<(), Error> {
-		self.0.set_bitrate(bitrate).await
+		self.inner.set_bitrate(bitrate).await
 	}
 
 	/// Mark the end of input, so [`receive`](Self::receive) returns every access
@@ -146,7 +157,7 @@ impl Sink {
 	/// Flush and receive before dropping the sink, or its last pictures never
 	/// reach a subscriber.
 	pub async fn flush(&mut self) -> Result<(), Error> {
-		self.0.flush().await
+		self.inner.flush().await
 	}
 }
 
@@ -190,6 +201,7 @@ mod threaded {
 	/// What the encode thread reports once its encoder is open.
 	pub struct Opened {
 		name: String,
+		execution: Option<&'static str>,
 		applied: Applied,
 	}
 
@@ -217,6 +229,7 @@ mod threaded {
 		// If the awaiting `open` was cancelled, give up before encoding.
 		let opened = Opened {
 			name: encoder.name().to_owned(),
+			execution: encoder.execution(),
 			applied: encoder.applied(),
 		};
 		if !ready.ok(opened) {
@@ -268,6 +281,10 @@ mod threaded {
 			&self.worker.info().name
 		}
 
+		pub fn execution(&self) -> Option<&'static str> {
+			self.worker.info().execution
+		}
+
 		pub fn applied(&self) -> Applied {
 			self.worker.info().applied.clone()
 		}
@@ -317,6 +334,10 @@ mod inline {
 
 		pub fn name(&self) -> &str {
 			self.0.name()
+		}
+
+		pub fn execution(&self) -> Option<&'static str> {
+			self.0.execution()
 		}
 
 		pub fn applied(&self) -> Applied {

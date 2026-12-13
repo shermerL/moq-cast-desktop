@@ -414,6 +414,7 @@ impl Producer {
 		let Self {
 			mut publisher,
 			encoding,
+			mut marked,
 			ceiling,
 			reservation,
 			..
@@ -425,10 +426,7 @@ impl Producer {
 			Encoding::Open(mut sink) => {
 				async {
 					sink.flush().await?;
-					while let Some(encoded) = sink.receive()? {
-						publisher.publish(&encoded)?;
-					}
-					Ok::<_, Error>(())
+					Self::publish_from(&mut sink, &mut publisher, &mut marked)
 				}
 				.await
 			}
@@ -553,6 +551,16 @@ impl Producer {
 	fn publish_from(sink: &mut Sink, publisher: &mut Publisher, marked: &mut bool) -> Result<(), Error> {
 		while let Some(encoded) = sink.receive()? {
 			publisher.publish(&encoded)?;
+			if let Some((codec, coded_width, coded_height)) = sink.pending_format.take() {
+				tracing::info!(
+					encoder = sink.name(),
+					execution = sink.execution(),
+					published_codec = codec.as_str(),
+					coded_width,
+					coded_height,
+					"published first video output"
+				);
+			}
 			*marked = false;
 		}
 		Ok(())
