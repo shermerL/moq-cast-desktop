@@ -1249,13 +1249,13 @@ mod tests {
 	}
 
 	#[test]
-	fn av1_is_supported_by_hardware_only() {
+	fn av1_software_decoder_matches_build_features() {
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
-		let config = decode_config(super::Backend::Software);
-		let Err(err) = super::Decoder::new(&catalog, &config) else {
-			panic!("software AV1 decode unexpectedly opened");
-		};
-		assert!(matches!(err, crate::Error::UnsupportedCodec(_)), "{err:?}");
+		let decoder = super::Decoder::new(&catalog, &decode_config(super::Backend::Software));
+		#[cfg(feature = "software-codecs")]
+		assert_eq!(decoder.unwrap().name(), "libaom");
+		#[cfg(not(feature = "software-codecs"))]
+		assert!(matches!(decoder, Err(crate::Error::UnsupportedCodec(_))));
 	}
 
 	#[test]

@@ -306,7 +306,8 @@ mod tests {
 			producer.publish(&encoded).unwrap();
 		}
 
-		let (_, resolved) = rendition(&catalog).expect("the importer should have registered a video rendition");
+		let (name, resolved) = rendition(&catalog).expect("the importer should have registered a video rendition");
+		assert_eq!(name, "video");
 		// Jitter and delay aside, which are measured from the frames rather than declared by either.
 		let (mut before, mut after) = (advertised, resolved.clone());
 		(before.jitter, before.delay) = (None, None);
@@ -541,6 +542,21 @@ mod tests {
 		assert!(subscriber.recv_group().await.unwrap().is_some());
 		drop(finished);
 		assert!(subscriber.recv_group().await.unwrap().is_none());
+	}
+
+	#[cfg(feature = "software-codecs")]
+	#[tokio::test]
+	async fn software_formats_publish_the_probed_rendition() {
+		use hang::catalog::VideoCodec;
+
+		for codec in [Codec::Av1, Codec::Vp8, Codec::Vp9] {
+			let config = roundtrip_rendition(codec, encoder::Backend::Software).await;
+			assert!(matches!(
+				(codec, config.codec),
+				(Codec::Av1, VideoCodec::AV1(_)) | (Codec::Vp8, VideoCodec::VP8) | (Codec::Vp9, VideoCodec::VP9(_))
+			));
+			assert_eq!(config.coded_width.zip(config.coded_height), Some((320, 240)));
+		}
 	}
 
 	#[tokio::test]

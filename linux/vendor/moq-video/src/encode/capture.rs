@@ -1292,6 +1292,8 @@ mod tests {
 		};
 		for (source, expected) in [
 			(Size::new(3840, 2160), Size::new(1920, 1080)),
+			(Size::new(4096, 2160), Size::new(1920, 1012)),
+			(Size::new(5120, 1440), Size::new(1920, 540)),
 			(Size::new(1440, 2560), Size::new(1080, 1920)),
 			(Size::new(2560, 1600), Size::new(1728, 1080)),
 			(Size::new(640, 360), Size::new(640, 360)),
@@ -2264,6 +2266,56 @@ mod tests {
 				}
 				assert!(matches!(last.as_ref().map(State::status), Some(Status::Cancelled)));
 				assert!(publication.is_finished());
+			})
+			.await
+		}
+
+		#[cfg(all(target_os = "linux", feature = "pipewire"))]
+		#[tokio::test]
+		async fn sticky_capture_failure_prevents_reopen_after_demand_idle() {
+			local(async {
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let mut options = Capture {
+					backend: encoder::Backend::Software,
+					on_demand: true,
+					..Capture::default()
+				};
+				let owner = capture::cleanup::Owner::default();
+				let handle = owner.handle();
+				handle.fail("source closed".into());
+				options.capture.cleanup = Some(handle);
+				let (_device, stream) = camera();
+				let source = Streams::new([stream]);
+				let opens = source.opens.clone();
+				let run = publish_from(broadcast.clone(), catalog, options, source);
+				let result = tokio::time::timeout(Duration::from_secs(5), run).await.unwrap();
+				assert!(matches!(result, Err(Error::SourceUnavailable(reason)) if reason == "source closed"));
+				assert_eq!(opens.load(Ordering::SeqCst), 1);
+				assert_eq!(owner.finish().await.unwrap_err(), "source closed");
+			})
+			.await
+		}
+
+		#[tokio::test]
+		async fn a_read_error_ends_capture_without_reopening() {
+			local(async {
+				let mut broadcast = moq_net::broadcast::Info::new().produce();
+				let catalog =
+					moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+				let options = Capture {
+					backend: encoder::Backend::Software,
+					..Capture::default()
+				};
+				let (device, stream) = camera();
+				device.fail(Error::SourceUnavailable("unplugged".into()));
+				let source = Streams::new([stream]);
+				let opens = source.opens.clone();
+				let run = publish_from(broadcast.clone(), catalog, options, source);
+				let result = tokio::time::timeout(Duration::from_secs(5), run).await.unwrap();
+				assert!(matches!(result, Err(Error::SourceUnavailable(reason)) if reason == "unplugged"));
+				assert_eq!(opens.load(Ordering::SeqCst), 1);
 			})
 			.await
 		}

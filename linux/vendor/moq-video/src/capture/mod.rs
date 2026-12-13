@@ -504,6 +504,10 @@ impl Synthetic {
 		self.chan.close();
 	}
 
+	pub(crate) fn fail(&self, error: Error) {
+		self.chan.fail(error);
+	}
+
 	/// Whether the stream reading this device was dropped, as a closed camera is.
 	pub(crate) fn released(&self) -> bool {
 		Arc::strong_count(&self.chan) == 1
@@ -821,6 +825,19 @@ where
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn linux_application_capture_is_refused_without_opening_a_backend() {
+		let config = Config {
+			source: Source::App("org.example.App".into()),
+			..Config::default()
+		};
+		assert!(matches!(
+			open(&config).await,
+			Err(Error::Unsupported(reason)) if reason == "application capture"
+		));
+	}
 
 	#[test]
 	fn source_labels_add_the_source_kind() {
