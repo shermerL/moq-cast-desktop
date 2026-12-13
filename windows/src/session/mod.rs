@@ -57,8 +57,8 @@ struct Outbound {
 
 #[derive(Clone)]
 struct SessionOrigins {
-    publish: moq_tokio::moq_net::origin::Producer,
-    receive: moq_tokio::moq_net::origin::Producer,
+    publish: moq_net::origin::Producer,
+    receive: moq_net::origin::Producer,
 }
 
 struct OriginDrivers {
@@ -88,11 +88,11 @@ impl SessionFoundation {
         &self.advertisement
     }
 
-    pub(crate) fn publish_origin(&self) -> &moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn publish_origin(&self) -> &moq_net::origin::Producer {
         &self.origins.publish
     }
 
-    pub(crate) fn receive_origin(&self) -> &moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn receive_origin(&self) -> &moq_net::origin::Producer {
         &self.origins.receive
     }
 
@@ -224,7 +224,7 @@ impl SessionFoundation {
                         "outbound connection setup failed"
                     );
                     if result.is_err() {
-                        observed.abort(moq_tokio::moq_net::Error::Cancel);
+                        observed.abort(moq_net::Error::Cancel);
                         tracing::warn!("peer connection exhausted its original setup budget");
                     }
                     let _ = events
@@ -325,7 +325,7 @@ impl SessionFoundation {
         let Some(outbound) = self.outbound.remove(peer) else {
             return;
         };
-        outbound.connection.abort(moq_tokio::moq_net::Error::Cancel);
+        outbound.connection.abort(moq_net::Error::Cancel);
         outbound.task.abort();
         self.cleanup
             .join("outbound observer", outbound.task.await, true);
@@ -373,13 +373,12 @@ impl BoundServer {
     }
 }
 
-fn spawn_origin() -> (moq_tokio::moq_net::origin::Producer, JoinHandle<()>) {
-    let (origin, driver) =
-        moq_tokio::moq_net::origin::Producer::new(moq_tokio::moq_net::origin::Config::default());
+fn spawn_origin() -> (moq_net::origin::Producer, JoinHandle<()>) {
+    let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
     (
         origin,
         tokio::spawn(async move {
-            let _ = moq_tokio::moq_net::time::run(driver).await;
+            let _ = moq_net::time::run(driver).await;
         }),
     )
 }

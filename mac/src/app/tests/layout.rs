@@ -825,7 +825,7 @@ fn presentation_failure_reaches_its_session_when_commands_are_full() {
             moq_video::Surface::I420(
                 moq_video::I420::new(moq_video::Size::new(2, 2), vec![128; 6]).unwrap(),
             ),
-            moq_tokio::moq_net::Timestamp::ZERO,
+            moq_net::Timestamp::ZERO,
         ),
         crate::playback::FrameIdentity {
             view_generation: 7,

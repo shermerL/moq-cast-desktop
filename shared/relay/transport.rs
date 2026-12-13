@@ -1,4 +1,4 @@
-use moq_tokio::{Client, Connection, moq_net};
+use moq_tokio::{Client, Connection};
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

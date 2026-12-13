@@ -1,6 +1,5 @@
 //! QUIC listener construction and inbound peer authorization.
 
-use moq_tokio::moq_net;
 use thiserror::Error;
 
 use super::security::authorized;

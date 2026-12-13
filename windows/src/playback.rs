@@ -551,7 +551,7 @@ impl Selection {
     async fn decoder(
         &mut self,
         session: &moqcast_diagnostics::media::Session,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         max_age: std::time::Duration,
         video: &hang::catalog::Video,
         excluded: &mut video_tracks::Exclusions,
@@ -609,7 +609,7 @@ async fn send_unless_cancelled<T: Send>(
 pub(crate) async fn run(
     watch: crate::watch_session::WatchSession,
     path: String,
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     events: mpsc::Sender<ViewEvent>,
     frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     mut cancel: watch::Receiver<Option<WatchStop>>,
@@ -1034,7 +1034,7 @@ pub(crate) async fn run(
 pub(crate) async fn run(
     watch: crate::watch_session::WatchSession,
     _path: String,
-    _broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    _broadcast: moq_net::broadcast::Consumer,
     events: mpsc::Sender<ViewEvent>,
     _frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     _cancel: watch::Receiver<Option<WatchStop>>,
@@ -1665,7 +1665,7 @@ mod color_tests {
             decoder_generation: 3,
             sequence: 19,
         };
-        let timestamp = moq_tokio::moq_net::Timestamp::from_micros(123_456).unwrap();
+        let timestamp = moq_net::Timestamp::from_micros(123_456).unwrap();
         let result = PlaybackFrame::from_video(
             moq_video::Frame::new(Surface::I420(surface), timestamp),
             identity,

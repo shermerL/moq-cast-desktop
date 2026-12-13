@@ -117,12 +117,12 @@ pub(crate) struct Owner {
 pub(crate) struct WatchBroadcast {
     pub source: WatchSource,
     pub path: String,
-    pub consumer: moq_tokio::moq_net::broadcast::Consumer,
+    pub consumer: moq_net::broadcast::Consumer,
 }
 
 struct PlaybackRun {
     path: String,
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     cancel: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<Event>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -245,7 +245,7 @@ impl Drop for Owner {
 #[derive(Clone, Debug, PartialEq)]
 struct VideoIdentity {
     track: String,
-    broadcast: Option<moq_tokio::moq_net::path::RelativeOwned>,
+    broadcast: Option<moq_net::path::RelativeOwned>,
     codec: hang::catalog::VideoCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -307,7 +307,7 @@ impl VideoSelection {
     async fn decoder(
         &mut self,
         session: &moqcast_diagnostics::media::Session,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         max_age: std::time::Duration,
         video: &hang::catalog::Video,
         excluded: &mut video_tracks::Exclusions,
@@ -1246,7 +1246,7 @@ mod tests {
     async fn nearby_audit_cancel_unblocks_queued_playback_end() {
         use std::future::Future;
         use std::task::Poll;
-        let producer = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
+        let producer = moq_net::broadcast::Producer::new(Default::default());
         let broadcast = producer.consume();
         producer.close();
         let (events, _receiver) = mpsc::channel(1);
@@ -1288,7 +1288,7 @@ mod tests {
     async fn reader_returns_observed_track_failure_even_with_a_full_frame_queue()
     -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let broadcast = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
+            let broadcast = moq_net::broadcast::Producer::new(Default::default());
             let track = broadcast.create_track("screen", None)?;
             let demand = track.demand();
             let session = crate::watch_session::WatchSession::new(
@@ -1318,7 +1318,7 @@ mod tests {
                 .unwrap();
             let mut reader = VideoTask::spawn(1, decoder, session.stats.decoder(1), &updates);
             demand.used().await?;
-            track.abort(moq_tokio::moq_net::Error::Dropped)?;
+            track.abort(moq_net::Error::Dropped)?;
             let failure = reader
                 .failure
                 .wait_for(Option::is_some)
@@ -1345,7 +1345,7 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_preferred_hevc_backend_opens_the_other_rendition() {
-        let producer = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
+        let producer = moq_net::broadcast::Producer::new(Default::default());
         let _track = producer.create_track("screen", None).unwrap();
         let mut video = hang::catalog::Video::default();
         video.renditions.insert("screen".into(), h264());
@@ -1524,7 +1524,7 @@ mod color_tests {
             decoder_generation: 3,
             sequence: 19,
         };
-        let timestamp = moq_tokio::moq_net::Timestamp::from_micros(123_456).unwrap();
+        let timestamp = moq_net::Timestamp::from_micros(123_456).unwrap();
         let result = Frame::from_video(
             moq_video::Frame::new(Surface::I420(surface), timestamp),
             identity,
@@ -1657,7 +1657,7 @@ mod hevc_reference;
 #[tokio::test]
 #[ignore = "requires a working native HEVC decoder"]
 async fn watch_external_hevc_reference() -> anyhow::Result<()> {
-    let source = moq_tokio::moq_net::broadcast::Info::new().produce();
+    let source = moq_net::broadcast::Info::new().produce();
     let consumer = source.consume();
     let feed = hevc_reference::feed(source)?;
     let (events, mut inbox) = mpsc::channel(8);

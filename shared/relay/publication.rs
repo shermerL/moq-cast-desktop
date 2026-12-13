@@ -53,7 +53,7 @@ mod tests {
     #[tokio::test]
     async fn optional_audio_is_opened_only_on_request_and_never_owns_video() {
         for enabled in [false, true] {
-            let mut broadcast = moq_tokio::moq_net::broadcast::Info::new().produce();
+            let mut broadcast = moq_net::broadcast::Info::new().produce();
             let catalog =
                 moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
             let opened = std::cell::Cell::new(0);

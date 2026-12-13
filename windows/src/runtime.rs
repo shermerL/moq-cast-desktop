@@ -12,7 +12,7 @@ use std::{
 
 use crate::relay::{self, MediaRoute};
 use crate::watch_session::WatchStop;
-use moq_tokio::{mdns, moq_net};
+use moq_tokio::mdns;
 use moqcast_diagnostics::media::WatchSource;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
 use thiserror::Error;

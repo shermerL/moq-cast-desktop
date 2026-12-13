@@ -6,7 +6,6 @@ mod local_video;
 
 use super::source::CaptureSource;
 
-use moq_tokio::moq_net;
 use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]

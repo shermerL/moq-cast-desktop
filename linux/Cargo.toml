@@ -23,11 +23,13 @@ moqcast-lan-state = { path = "../shared/lan-state" }
 anyhow = "1"
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wayland", "wgpu", "x11"] }
 gethostname = "1.1.0"
+moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }
 moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false, features = ["aws-lc-rs", "mdns", "noq"] }
 moqcast-diagnostics = { path = "../shared/diagnostics" }
 moqcast-playback-stats = { path = "../shared/playback-stats" }
 moqcast-ui = { path = "../shared/ui" }
 rfd = "0.17.2"
+rind = { version = "0.5.0", default-features = false }
 thiserror = "2"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }
 tracing = "0.1"

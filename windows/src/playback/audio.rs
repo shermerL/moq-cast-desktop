@@ -119,13 +119,13 @@ fn volume_scalar(percent: u8) -> f32 {
 }
 
 fn timestamp_rounding(scale: u64) -> Duration {
-    let quantum = scale.min(moq_tokio::moq_net::Timescale::default().as_u64());
+    let quantum = scale.min(moq_net::Timescale::default().as_u64());
     Duration::from_micros(1_000_000u64.div_ceil(quantum) + 1_000_000u64.div_ceil(scale) + 1)
 }
 
 impl Playback {
     async fn open(
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         name: &str,
         config: &hang::catalog::AudioConfig,
     ) -> anyhow::Result<Self> {
@@ -196,7 +196,7 @@ pub(super) struct Task {
 
 impl Task {
     pub(super) fn spawn(
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         selection: &Selection,
         events: Events,
         volume: watch::Receiver<u8>,
@@ -223,7 +223,7 @@ impl Drop for Task {
 }
 
 async fn run(
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     selection: Selection,
     events: Events,
     clock: AudioClockWriter,

@@ -3,8 +3,6 @@
 use std::future::{Future, pending};
 use std::pin::Pin;
 
-use moq_tokio::moq_net;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Selection {
     Display {

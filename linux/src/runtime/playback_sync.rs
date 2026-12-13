@@ -145,7 +145,7 @@ impl Drop for AudioLease {
     }
 }
 
-pub(super) fn timestamp(timestamp: moq_tokio::moq_net::Timestamp) -> Duration {
+pub(super) fn timestamp(timestamp: moq_net::Timestamp) -> Duration {
     timestamp_from_micros(timestamp.as_micros())
 }
 
@@ -154,7 +154,7 @@ pub(super) fn timestamp_from_micros(micros: u128) -> Duration {
 }
 
 pub(super) fn pcm_frame_end(
-    frame_timestamp: moq_tokio::moq_net::Timestamp,
+    frame_timestamp: moq_net::Timestamp,
     bytes: usize,
     sample_rate: u32,
     channels: u32,
@@ -331,8 +331,7 @@ mod tests {
 
     #[test]
     fn pcm_frame_end_uses_wire_pts_and_interleaved_sample_count() {
-        let wire =
-            moq_tokio::moq_net::Timestamp::from_micros(1_000_000).expect("valid wire timestamp");
+        let wire = moq_net::Timestamp::from_micros(1_000_000).expect("valid wire timestamp");
         let ten_ms_stereo_f32 = 480 * 2 * size_of::<f32>();
 
         assert_eq!(timestamp(wire), at(1_000_000));

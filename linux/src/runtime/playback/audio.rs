@@ -22,7 +22,7 @@ use crate::runtime::playback_sync::{self, AudioLease, MediaClock};
 #[derive(Clone, Debug, PartialEq)]
 struct Identity {
     track: String,
-    broadcast: Option<moq_tokio::moq_net::path::RelativeOwned>,
+    broadcast: Option<moq_net::path::RelativeOwned>,
     codec: hang::catalog::AudioCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -161,7 +161,7 @@ fn volume_scalar(percent: u8) -> f32 {
 
 impl Playback {
     async fn open(
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         name: &str,
         config: &hang::catalog::AudioConfig,
         engine: &OnceCell<moq_audio::playback::Engine>,
@@ -202,7 +202,7 @@ impl Task {
     pub(super) fn spawn(
         generation: u64,
         path: &str,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         selection: &Selection,
         updates: &mpsc::Sender<Update>,
         engine: &Arc<OnceCell<moq_audio::playback::Engine>>,
@@ -270,7 +270,7 @@ impl Drop for Task {
 }
 
 async fn run(
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     selection: Selection,
     events: Events,
     engine: Arc<OnceCell<moq_audio::playback::Engine>>,
@@ -599,7 +599,7 @@ mod tests {
     fn rejects_supported_codec_in_an_external_broadcast() {
         let mut config =
             hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-        config.broadcast = Some(moq_tokio::moq_net::path::Relative::new("./audio").into_owned());
+        config.broadcast = Some(moq_net::path::Relative::new("./audio").into_owned());
         let mut audio = hang::catalog::Audio::default();
         audio.renditions.insert("audio".into(), config);
 

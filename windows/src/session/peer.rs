@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use moq_tokio::{Addrs, mdns, moq_net};
+use moq_tokio::{Addrs, mdns};
 use thiserror::Error;
 use url::Url;
 
@@ -107,8 +107,6 @@ fn carries_request_path(version: &moq_net::Version) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{net::SocketAddr, time::Duration};
-
-    use moq_tokio::moq_net;
 
     use super::PeerRecord;
 

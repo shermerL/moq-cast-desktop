@@ -1,6 +1,6 @@
 //! Observe existing connections without changing media or dial policy.
 
-use moq_tokio::{Connection, moq_net};
+use moq_tokio::Connection;
 use moqcast_lan_state::bandwidth::{Observation, Sample};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

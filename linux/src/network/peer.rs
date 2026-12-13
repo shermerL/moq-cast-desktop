@@ -2,7 +2,6 @@
 
 use std::time::Duration;
 
-use moq_tokio::moq_net;
 use thiserror::Error;
 
 use super::discovery::PeerRecord;
@@ -75,7 +74,6 @@ mod tests {
     use std::net::SocketAddr;
     use std::time::Duration;
 
-    use moq_tokio::moq_net;
     use url::Url;
 
     use super::dial;

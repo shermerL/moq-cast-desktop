@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use moq_tokio::{Addrs, moq_net};
+use moq_tokio::Addrs;
 use thiserror::Error;
 
 use super::SessionOrigins;
@@ -82,8 +82,6 @@ fn carries_request_path(version: &moq_net::Version) -> bool {
 #[cfg(test)]
 mod tests {
     use std::{net::SocketAddr, time::Duration};
-
-    use moq_tokio::moq_net;
 
     use super::{dial, direct_config};
     use crate::network::{

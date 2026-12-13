@@ -345,7 +345,7 @@ impl Normalizer {
 #[cfg(target_os = "windows")]
 fn anchor_epoch(
     producer: &mut moq_audio::encode::Producer,
-    timestamp: moq_tokio::moq_net::Timestamp,
+    timestamp: moq_net::Timestamp,
     needs_anchor: &mut bool,
 ) -> Result<(), moq_audio::Error> {
     if *needs_anchor {
@@ -358,7 +358,7 @@ fn anchor_epoch(
 
 #[cfg(target_os = "windows")]
 pub(crate) async fn publish(
-    mut broadcast: moq_tokio::moq_net::broadcast::Producer,
+    mut broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
     clock: moq_mux::Clock,
     generation: u64,
@@ -485,9 +485,7 @@ async fn capture_packets(
                         gap = false;
                     }
 
-                    let timestamp = match moq_tokio::moq_net::Timestamp::from_micros(
-                        packet.timestamp_us,
-                    ) {
+                    let timestamp = match moq_net::Timestamp::from_micros(packet.timestamp_us) {
                         Ok(timestamp) => timestamp,
                         Err(error) => {
                             tracing::warn!(stage = "audio-clock", %error, "invalid audio timestamp");
@@ -648,7 +646,7 @@ mod tests {
     async fn resampled_audio_pts_anchors_to_first_packet_after_each_discontinuity() {
         use std::time::Duration;
 
-        let mut broadcast = moq_tokio::moq_net::broadcast::Info::new().produce();
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
         let catalog =
             moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())
                 .unwrap();
@@ -662,8 +660,7 @@ mod tests {
             .track("0.opus")
             .unwrap()
             .subscribe(
-                moq_tokio::moq_net::track::Subscription::default()
-                    .with_max_delay(Duration::from_secs(1)),
+                moq_net::track::Subscription::default().with_max_delay(Duration::from_secs(1)),
             )
             .await
             .unwrap();
@@ -688,13 +685,13 @@ mod tests {
                 needs_anchor = true;
             }
 
-            let first = moq_tokio::moq_net::Timestamp::from_micros(epoch_us).unwrap();
+            let first = moq_net::Timestamp::from_micros(epoch_us).unwrap();
             anchor_epoch(&mut producer, first, &mut needs_anchor).unwrap();
             assert!(normalizer.normalize(&[0.25; 100]).unwrap().is_empty());
 
             for packet in 1..=3 {
                 let timestamp =
-                    moq_tokio::moq_net::Timestamp::from_micros(epoch_us + packet * 10_000).unwrap();
+                    moq_net::Timestamp::from_micros(epoch_us + packet * 10_000).unwrap();
                 anchor_epoch(&mut producer, timestamp, &mut needs_anchor).unwrap();
                 let samples = normalizer.normalize(&vec![0.25; 441 * 2]).unwrap();
                 if !samples.is_empty() {

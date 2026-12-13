@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::watch_session::{WatchSession, WatchStop};
-use moq_tokio::moq_net;
 use moqcast_diagnostics::media::WatchSource;
 use moqcast_playback_stats::PlaybackStats;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
@@ -2751,7 +2750,7 @@ mod tests {
         let mut supervisor = supervisor();
         supervisor.state.start_discovery();
         let old = supervisor.discovery.generation;
-        let broadcast = super::moq_net::broadcast::Producer::new(Default::default());
+        let broadcast = moq_net::broadcast::Producer::new(Default::default());
         supervisor
             .operation_tx
             .try_send(OperationEvent::ScreenAnnouncement {
@@ -3224,7 +3223,7 @@ mod tests {
         );
         assert!(connection.connected());
         supervisor.stop_lan().await;
-        session.abort(moq_tokio::moq_net::Error::Cancel);
+        session.abort(moq_net::Error::Cancel);
         listener.close().await;
     }
 

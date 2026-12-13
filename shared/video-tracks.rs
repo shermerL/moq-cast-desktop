@@ -238,7 +238,7 @@ pub(crate) async fn open<'a>(
     video: &'a Video,
     preferred: &str,
     excluded: &mut Exclusions,
-    broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: &moq_net::broadcast::Consumer,
     session: &moqcast_diagnostics::media::Session,
     options: moq_video::decode::Options,
 ) -> anyhow::Result<Option<(&'a str, moq_video::decode::Consumer)>> {
