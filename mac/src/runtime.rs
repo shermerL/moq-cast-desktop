@@ -1829,6 +1829,13 @@ fn apply_network_event(
                 );
             let peer_id = update.view.peer_id.clone();
             let available = update.view.availability == ScreenAvailability::Available;
+            tracing::debug!(
+                available,
+                revision = update.view.revision,
+                replaced = update.replaced,
+                media_idle = snapshot.media.phase() == MediaPhase::Idle,
+                "Nearby screen update applied to runtime snapshot"
+            );
             snapshot.remote_screens.insert(update.path, update.view);
             if available && !snapshot.peers.contains_key(&peer_id) {
                 // Route availability is independent of mDNS presence and inbound attribution.
@@ -3393,6 +3400,62 @@ mod tests {
         assert!(!snapshot.share_system_audio);
         assert_eq!(snapshot.share_audio, ShareAudioPhase::Off);
         assert!(snapshot.share_audio_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn nearby_watch_is_available_when_the_peer_starts_after_local_stop() {
+        let mut snapshot = AppSnapshot::default();
+        let discovery = snapshot.discovery.begin(DiscoveryPhase::Scanning);
+        let session = snapshot.session.begin(SessionPhase::Listening);
+        snapshot.peers.insert(
+            "peer".into(),
+            PeerSnapshot {
+                bandwidth: Default::default(),
+                ordinal: 1,
+                discovered: true,
+                session: PeerSession::Connected,
+            },
+        );
+        assert!(snapshot.select_share_source(display_selection()));
+        for _ in 0..3 {
+            let start = snapshot.begin_share().unwrap();
+            assert!(snapshot.publication_announced(
+                start.generation,
+                crate::contract::screen_path("local"),
+                publication::AudioStatus::Included,
+            ));
+            let stop = snapshot.begin_stop_share().unwrap();
+            assert!(snapshot.finish_stop_media(stop));
+        }
+
+        let path = crate::contract::screen_path("peer");
+        let origin = moq_tokio::origin::spawn();
+        let mut directory = crate::remote::Directory::start(origin.clone(), "local".into());
+        let route = origin.route(path.as_str(), Default::default()).unwrap();
+        let (tx, rx) = watch::channel(Arc::new(snapshot.clone()));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        assert!(!rx.borrow().can_watch("peer", &path));
+        for available in [true, false] {
+            if !available {
+                route.withdraw();
+            }
+            let update = tokio::time::timeout(Duration::from_secs(3), directory.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!apply_network_event(
+                &mut snapshot,
+                discovery,
+                session,
+                NetworkEvent::Screen(update),
+            ));
+            publish_snapshot(&tx, &snapshot, &wake);
+            let view = rx.borrow();
+            assert_eq!(view.can_watch("peer", &path), available);
+            assert_eq!(view.peers.len(), 1);
+            assert_eq!(view.session.generation(), session);
+        }
+        directory.stop().await.unwrap();
     }
 
     #[test]

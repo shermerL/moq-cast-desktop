@@ -183,6 +183,62 @@ mod tests {
         accept.abort();
     }
 
+    #[cfg(feature = "watch")]
+    #[tokio::test]
+    async fn nearby_directory_can_reverse_publication_on_an_existing_connection() {
+        use crate::remote::{Directory, ScreenAvailability};
+        use moq_net::origin::RouteOptions;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut listener, addr, fingerprint) = listener().await;
+            let a = origins();
+            let b = origins();
+            let mut at_a = Directory::start(a.receive.clone(), "a".into());
+            let mut at_b = Directory::start(b.receive.clone(), "b".into());
+            let server_origins = b.clone();
+            let accept = tokio::spawn(async move {
+                let request = listener.accept().await.unwrap();
+                let session = server::accept(request, "proof", server_origins)
+                    .await
+                    .unwrap();
+                (listener, session)
+            });
+            let client = dial(&peer(addr, fingerprint, "proof"), a.clone())
+                .unwrap()
+                .await
+                .unwrap();
+            let (_listener, server) = accept.await.unwrap();
+            for (origin, path, directory) in [
+                (&a.publish, "moqcast.screen/a", &mut at_b),
+                (&b.publish, "moqcast.screen/b", &mut at_a),
+            ] {
+                let mut last_revision = None;
+                for _ in 0..3 {
+                    let route = origin.route(path, RouteOptions::hidden()).unwrap();
+                    route.announce().unwrap();
+                    let available = directory.recv().await.unwrap().view;
+                    assert_eq!(available.availability, ScreenAvailability::Available);
+                    assert_ne!(last_revision, Some(available.revision));
+                    last_revision = Some(available.revision);
+                    let remote = directory.broadcast(path).unwrap();
+                    assert_eq!(remote.info().identity, Some(route.identity()));
+                    route.withdraw();
+                    let withdrawn = directory.recv().await.unwrap().view;
+                    assert_eq!(withdrawn.availability, ScreenAvailability::Withdrawn);
+                    assert_eq!(withdrawn.revision, available.revision);
+                    assert!(directory.broadcast(path).is_none());
+                }
+            }
+            assert!(client.connected());
+            at_a.stop().await.unwrap();
+            at_b.stop().await.unwrap();
+            client.abort(moq_net::SessionError::Cancel.into());
+            server.abort(moq_net::SessionError::Cancel.into());
+        })
+        .await
+        .expect("two-way announcements on the original session");
+    }
+
     #[tokio::test]
     async fn three_peer_mesh_does_not_forward_remote_broadcasts() {
         let (mut listener, addr, fingerprint) = listener().await;
