@@ -91,6 +91,7 @@ impl Vaapi {
 		let codec = match config.codec {
 			Codec::H264 => kodecs_vaapi::Codec::H264,
 			Codec::H265 => kodecs_vaapi::Codec::H265,
+			other => return Err(Error::UnsupportedCodec(format!("VA-API cannot encode {other:?}"))),
 		};
 		let (min_qp, max_qp) = config.qp.resolve(kodecs_vaapi::encode::DEFAULT_MIN_QP);
 		if max_qp == 0 {
