@@ -61,7 +61,9 @@ async fn publication(end: End, audio: bool, check_receipt_count: impl Fn(usize))
     let (events, _incoming) = mpsc::channel(1);
     let (permit, release) = oneshot::channel();
     let (drained, finished) = oneshot::channel();
-    let origin = link.publish_origin(&snapshot.relay, connection).unwrap();
+    let origin = link
+        .publish_origin(&mut snapshot.relay, connection, PATH)
+        .unwrap();
     owner.start(
         Session::publish(generation, Source::Window, false),
         move |stop| async move {
@@ -95,10 +97,14 @@ async fn publication(end: End, audio: bool, check_receipt_count: impl Fn(usize))
         if name == "0.opus" && !audio {
             continue;
         }
+        // This observer checks every group through EOF. The default live join
+        // expires the group in hand as soon as a newer group arrives.
         let mut sub = broadcast
             .track(name)
             .unwrap()
-            .subscribe(None)
+            .subscribe(moq_net::track::Subscription::from(
+                moq_net::track::Range::ALL,
+            ))
             .await
             .unwrap();
         let mut group = sub.recv_group().await.unwrap().unwrap();

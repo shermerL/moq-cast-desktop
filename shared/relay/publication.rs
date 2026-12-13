@@ -6,13 +6,15 @@ pub(crate) async fn run<F: std::future::Future>(
     catalog: &moq_mux::catalog::Producer,
     ready: Option<impl std::future::Future<Output = ()>>,
 ) -> F::Output {
+    use moq_mux::catalog::Stream;
+
     let Some(ready) = ready else {
         return video.await;
     };
     let signal = async {
         if let Ok(mut local) = catalog.consume() {
             while let Ok(Some(snapshot)) = local.next().await {
-                if !snapshot.video.renditions.is_empty() {
+                if !snapshot.value.video.renditions.is_empty() {
                     ready.await;
                     return;
                 }

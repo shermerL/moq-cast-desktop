@@ -59,14 +59,15 @@ impl Link {
 
     pub(crate) fn publish_origin(
         &self,
-        state: &Snapshot,
+        state: &mut Snapshot,
         connection: Generation,
+        path: &str,
     ) -> Option<moq_net::origin::Producer> {
         if state.lifecycle.phase() != Phase::Connected || state.lifecycle.generation() != connection
         {
             return None;
         }
-        Some(self.owner.as_ref()?.publish_origin())
+        self.owner.as_ref()?.start_publish(state, path)
     }
 
     pub(crate) fn request(&mut self, state: &Snapshot, selection: &Selection) -> bool {
@@ -126,6 +127,118 @@ impl Link {
         } else {
             Phase::Disconnected
         });
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use std::{
+        future::Future,
+        task::{Context, Waker},
+        time::Duration,
+    };
+
+    #[tokio::test]
+    async fn cancelled_waits_disconnect_and_reconnect_keep_connection_ownership() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (addr, pin, server) = test_server::listen().await;
+            let config = Config::parse(&format!("moqt://{addr}/"), &pin).unwrap();
+            let mut state = Snapshot::default();
+            let mut link = Link::default();
+            link.connect(&mut state, config.clone());
+            {
+                // The caller can select a command while waiting on the initial handshake.
+                let mut wait = std::pin::pin!(link.next(&mut state));
+                assert!(
+                    wait.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+            }
+            assert_eq!(state.lifecycle.phase(), Phase::Connecting);
+            link.close(&mut state, None).await;
+            assert_eq!(state.lifecycle.phase(), Phase::Disconnected);
+
+            let mut publisher = Owner::start(config.clone()).unwrap();
+            assert!(matches!(publisher.recv().await, Event::Connected));
+            let path = "test/reconnect";
+            let origin = publisher.publish_origin(path).unwrap();
+            let claim = origin.route(path, Default::default()).unwrap();
+            let mut previous = None;
+            for _ in 0..2 {
+                link.connect(&mut state, config.clone());
+                let generation = state.lifecycle.generation();
+                assert!(matches!(link.next(&mut state).await, Update::Directory));
+                assert_eq!(state.lifecycle.phase(), Phase::Connected);
+                assert!(
+                    link.publish_origin(&mut state, generation, "test/local")
+                        .is_some()
+                );
+                while !state.entries.contains_key(path) {
+                    assert!(matches!(link.next(&mut state).await, Update::Directory));
+                }
+                let current = Selection {
+                    generation,
+                    path: path.into(),
+                    revision: state.entries[path],
+                };
+                if let Some(old) = &previous {
+                    assert!(!link.request(&state, old));
+                    assert_ne!(old.generation, current.generation);
+                    assert_eq!(old.revision, current.revision);
+                    assert!(
+                        link.publish_origin(&mut state, old.generation, "test/local")
+                            .is_none()
+                    );
+                }
+                assert!(link.request(&state, &current));
+                assert!(!link.request(&state, &current));
+                link.cancel_request();
+                assert!(link.request(&state, &current));
+                let Update::Broadcast(Ok(received)) = link.next(&mut state).await else {
+                    panic!("expected a broadcast for the active request");
+                };
+                assert_eq!(received.info().identity.as_ref(), Some(&claim.identity()));
+                drop(received);
+                assert!(link.request(&state, &current));
+                link.close(&mut state, None).await;
+                assert!(link.request.is_none());
+                assert!(state.entries.is_empty());
+                assert!(state.version.is_none());
+                assert_eq!(state.lifecycle.phase(), Phase::Disconnected);
+                previous = Some(current);
+            }
+            drop((claim, origin));
+            publisher.close().await.unwrap();
+            server.abort();
+        })
+        .await
+        .expect("bounded manual connection lifecycle");
+    }
+
+    #[tokio::test]
+    async fn peer_disconnect_needs_an_explicit_new_connect() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (addr, pin, server) = test_server::listen().await;
+            let config = Config::parse(&format!("https://{addr}/"), &pin).unwrap();
+            let mut state = Snapshot::default();
+            let mut link = Link::default();
+            link.connect(&mut state, config);
+            assert!(matches!(link.next(&mut state).await, Update::Directory));
+            server.close_connections();
+            let Update::Closed(error) = link.next(&mut state).await else {
+                panic!("manual relay attempted transparent recovery");
+            };
+            link.close(&mut state, Some(error)).await;
+            assert_eq!(state.lifecycle.phase(), Phase::Failed);
+            assert!(state.error.is_some());
+            assert!(link.owner.is_none());
+            assert!(state.version.is_none());
+            server.abort();
+        })
+        .await
+        .expect("bounded peer disconnect");
     }
 }
 

@@ -1236,16 +1236,18 @@ async fn run(
                     .publish_request
                     .checked_add(1)
                     .expect("relay request sequence exhausted");
+                let path = prefix.broadcast_path();
                 if snapshot.relay.lifecycle.generation() == connection
                     && snapshot.relay.lifecycle.phase() == relay::Phase::Connected
                     && let Some(owner) = &relay_owner
+                    && let Some(origin) = owner.start_publish(&mut snapshot.relay, &path)
                     && let Some(start) = snapshot.begin_share()
                 {
                     snapshot.media_source = MediaSource::RelayShare(connection);
                     publication.start(
                         start.generation.value(),
-                        owner.publish_origin(),
-                        publication::Destination::Relay(prefix),
+                        origin,
+                        publication::Destination::Relay(path),
                         start.selection,
                         format,
                         start.system_audio,
@@ -2591,12 +2593,12 @@ mod tests {
                     display_width: 2,
                     display_height: 2,
                     video: moq_video::Frame::new(
+                        moq_net::Timestamp::ZERO,
                         moq_video::Surface::rgba(
                             &[0, 0, 0, 255].repeat(4),
                             moq_video::Size::new(2, 2),
                         )
                         .unwrap(),
-                        moq_net::Timestamp::ZERO,
                     ),
                     quarter_turns: 0,
                     flip: false,

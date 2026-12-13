@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use hang::catalog::Reference;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
@@ -19,7 +20,7 @@ fn remote_audio_decode_config() -> moq_audio::decode::Options {
     let mut options = moq_audio::decode::Options::new();
     options.start = moq_audio::decode::Start::Latest;
     options.output.format = moq_audio::Format::F32;
-    options.max_delay = super::AV_LIVE_EDGE_BUDGET;
+    options.delay.max = Some(super::AV_LIVE_EDGE_BUDGET);
     options
 }
 
@@ -51,6 +52,7 @@ impl PartialEq for Selection {
             ) => {
                 // Labels and stream measurements do not change the decoder or sink.
                 current_name == next_name
+                    && current.track(current_name) == next.track(next_name)
                     && current.broadcast == next.broadcast
                     && current.codec == next.codec
                     && current.description == next.description
@@ -65,24 +67,30 @@ impl PartialEq for Selection {
 }
 
 impl Selection {
-    pub(super) fn from_catalog(audio: hang::catalog::Audio) -> Self {
-        if audio.renditions.is_empty() {
-            return Self::NotPublished;
+    pub(super) fn from_catalog(audio: &hang::catalog::Audio) -> Self {
+        let mut selection = Self::NotPublished;
+        for (name, config) in &audio.renditions {
+            if !config.enabled {
+                continue;
+            }
+            if config.broadcast.is_none()
+                && matches!(
+                    config.codec,
+                    hang::catalog::AudioCodec::Opus | hang::catalog::AudioCodec::Pcm
+                )
+            {
+                return Self::Playable {
+                    name: name.clone(),
+                    config: Box::new(config.clone()),
+                };
+            }
+            selection = Self::Unsupported;
         }
-        audio
-            .renditions
-            .into_iter()
-            .find(|(_, config)| {
-                config.broadcast.is_none()
-                    && matches!(
-                        &config.codec,
-                        hang::catalog::AudioCodec::Opus | hang::catalog::AudioCodec::Pcm
-                    )
-            })
-            .map_or(Self::Unsupported, |(name, config)| Self::Playable {
-                name,
-                config: Box::new(config),
-            })
+        selection
+    }
+
+    pub(super) fn playable(&self) -> bool {
+        matches!(self, Self::Playable { .. })
     }
 }
 
@@ -119,7 +127,7 @@ fn volume_scalar(percent: u8) -> f32 {
 }
 
 fn timestamp_rounding(scale: u64) -> Duration {
-    let quantum = scale.min(moq_net::Timescale::default().as_u64());
+    let quantum = scale.min(moq_net::Timescale::MILLI.as_u64());
     Duration::from_micros(1_000_000u64.div_ceil(quantum) + 1_000_000u64.div_ceil(scale) + 1)
 }
 
@@ -160,10 +168,6 @@ impl Playback {
         })
         .await?;
         Ok(())
-    }
-
-    async fn read(&mut self) -> anyhow::Result<Option<moq_audio::Frame>> {
-        self.consumer.read().await.map_err(Into::into)
     }
 
     fn snapshot(&self, phase: ViewAudioPhase, codec: &str) -> ViewAudioSnapshot {
@@ -339,13 +343,39 @@ async fn run(
     let mut timeline = sync::AudioTimeline::default();
     let mut output_trust = sync::AudioOutputTrust::default();
     let mut previous_rounding = Duration::ZERO;
+    let mut ended_at = None;
+    let mut gap = false;
 
     loop {
         tokio::select! {
-            decoded = playback.read() => {
+            decoded = playback.consumer.read() => {
+                use moq_audio::decode::Read;
                 let frame = match decoded {
-                    Ok(Some(frame)) => frame,
+                    Ok(Some(Read::Frame(frame))) => frame,
+                    Ok(Some(Read::End { end, .. })) => {
+                        // The old encoder's drain can still follow the marker before this PTS.
+                        // Timestamp ordering breaks ties by scale. Compare media times
+                        // so a new packet at the same instant resumes immediately.
+                        let Ok(end) = Duration::try_from(end) else {
+                            let mut audio = playback.snapshot(ViewAudioPhase::Failed, &codec);
+                            audio.last_error = Some("Remote audio has no end time. Video is continuing.".to_owned());
+                            events.send(audio).await;
+                            return;
+                        };
+                        ended_at = Some(end);
+                        playback.sink.as_mut().expect("active sink").silence();
+                        clock.update(None);
+                        continue;
+                    }
+                    Ok(Some(Read::Gap { .. })) => {
+                        gap = true;
+                        clock.update(None);
+                        continue;
+                    }
+                    Ok(Some(_)) => continue,
                     Ok(None) => {
+                        clock.update(None);
+                        playback.sink.take().expect("active sink").finish().await;
                         tracing::debug!(
                             broadcast = ?events.path,
                             view_generation = events.generation,
@@ -373,7 +403,13 @@ async fn run(
                     }
                 };
 
-                let timestamp_us = frame.timestamp.as_micros();
+                let (Ok(pts), Some(scale)) = (Duration::try_from(frame.timestamp), frame.timestamp.scale()) else {
+                    let mut audio = playback.snapshot(ViewAudioPhase::Failed, &codec);
+                    audio.last_error = Some("Remote audio has no presentation time. Video is continuing.".to_owned());
+                    events.send(audio).await;
+                    return;
+                };
+                let timestamp_us = pts.as_micros();
                 let bytes = frame.data.len();
                 let duration_us = pcm_duration_us(
                     bytes,
@@ -411,14 +447,15 @@ async fn run(
                     );
                 }
 
-                let pts = Duration::from_micros(timestamp_us.min(u128::from(u64::MAX)) as u64);
                 let duration = Duration::from_micros(duration_us.min(u128::from(u64::MAX)) as u64);
                 // Match the decoder's transport-quantization allowance. Conversion
                 // to microseconds can round the sum of PTS and duration once more.
-                let rounding = timestamp_rounding(frame.timestamp.scale().as_u64());
+                let rounding = timestamp_rounding(scale.as_u64());
                 let boundary_rounding = rounding.max(previous_rounding);
                 previous_rounding = rounding;
-                if timeline.needs_drain(pts, boundary_rounding) {
+                // A declared pause keeps the sink and its volume listener. Only
+                // unannounced loss requires draining and replacing the output span.
+                if gap || (ended_at.is_none() && timeline.needs_drain(pts, boundary_rounding)) {
                     clock.update(None);
                     tracing::info!(view_generation = events.generation, frame_pts_us = %timestamp_us,
                         "draining previous audio span before resuming after a timestamp gap");
@@ -435,8 +472,14 @@ async fn run(
                     _volume_listener = VolumeListener::spawn(playback.sink().control(), volume.clone());
                     timeline = sync::AudioTimeline::default();
                     output_trust = sync::AudioOutputTrust::default();
+                    gap = false;
+                    ended_at = None;
                     tracing::info!(view_generation = events.generation, frame_pts_us = %timestamp_us,
                         "audio output span replaced on the existing engine");
+                } else if ended_at.is_some_and(|end| pts >= end) {
+                    playback.sink.as_mut().expect("active sink").resume();
+                    ended_at = None;
+                    timeline = sync::AudioTimeline::default();
                 }
                 if clock.observe_source(&mut timeline, pts, duration) {
                     tracing::warn!(
@@ -478,7 +521,7 @@ async fn run(
                     continue;
                 }
                 let now = Instant::now();
-                let anchor = if timeline.is_continuous() && output_trusted {
+                let anchor = if ended_at.is_none() && timeline.is_continuous() && output_trusted {
                     AudioAnchor::new(
                         sync::accepted_pcm_end(
                             pts,
@@ -555,7 +598,7 @@ fn log_interval(
 ) -> f32 {
     let report = stats.take_report();
     let buffered_us = playback.sink().buffered().as_micros();
-    let peak = playback.sink().peak();
+    let peak = playback.sink().control().peak();
     tracing::info!(
         broadcast = ?events.path,
         view_generation = events.generation,
@@ -826,7 +869,7 @@ mod tests {
 
         assert_eq!(config.output.format, moq_audio::Format::F32);
         assert!(matches!(config.start, moq_audio::decode::Start::Latest));
-        assert_eq!(config.max_delay, Duration::from_millis(80));
+        assert_eq!(config.delay.max, Some(Duration::from_millis(80)));
     }
 }
 
@@ -841,6 +884,45 @@ mod selection_tests {
             name: name.to_owned(),
             config: Box::new(config),
         }
+    }
+
+    #[test]
+    fn disabled_audio_is_unpublished_and_does_not_mask_a_playable_track() {
+        let mut audio = hang::catalog::Audio::default();
+        let mut disabled = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+        disabled.enabled = false;
+        audio.renditions.insert("a-muted".into(), disabled);
+        let silent = Selection::from_catalog(&audio);
+        assert!(silent == Selection::NotPublished);
+        assert_eq!(
+            super::super::video_max_age(silent.playable()),
+            Duration::ZERO
+        );
+
+        let pcm = AudioConfig::new(AudioCodec::Pcm, 48_000, 2);
+        audio.renditions.insert("b-live".into(), pcm.clone());
+        let live = Selection::from_catalog(&audio);
+        assert!(live == selected("b-live", pcm));
+        assert_eq!(
+            super::super::video_max_age(live.playable()),
+            Duration::from_millis(80)
+        );
+
+        audio.renditions.get_mut("b-live").unwrap().broadcast = Some("./other".try_into().unwrap());
+        assert!(Selection::from_catalog(&audio) == Selection::Unsupported);
+    }
+
+    #[test]
+    fn audio_restarts_only_when_the_resolved_track_changes_for_the_same_id() {
+        let mut config = AudioConfig::new(AudioCodec::Opus, 48_000, 2);
+        let implicit = selected("audio", config.clone());
+        config.track = Some("audio".to_owned());
+        assert!(implicit == selected("audio", config.clone()));
+        config.track = Some("audio/1".to_owned());
+        let replacement = selected("audio", config.clone());
+        assert!(implicit != replacement);
+        config.track = Some("audio/2".to_owned());
+        assert!(replacement != selected("audio", config));
     }
 
     #[test]
@@ -882,7 +964,7 @@ mod selection_tests {
         ] {
             let mut next = current.clone();
             match field {
-                "broadcast" => next.broadcast = Some("./replacement".into()),
+                "broadcast" => next.broadcast = Some("./replacement".try_into().unwrap()),
                 "codec" => next.codec = AudioCodec::Pcm,
                 "description" => next.description = Some(vec![1, 2, 3].into()),
                 "sample_rate" => next.sample_rate = 44_100,

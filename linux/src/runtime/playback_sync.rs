@@ -145,32 +145,6 @@ impl Drop for AudioLease {
     }
 }
 
-pub(super) fn timestamp(timestamp: moq_net::Timestamp) -> Duration {
-    timestamp_from_micros(timestamp.as_micros())
-}
-
-pub(super) fn timestamp_from_micros(micros: u128) -> Duration {
-    Duration::from_micros(micros.min(u128::from(u64::MAX)) as u64)
-}
-
-pub(super) fn pcm_frame_end(
-    frame_timestamp: moq_net::Timestamp,
-    bytes: usize,
-    sample_rate: u32,
-    channels: u32,
-) -> Duration {
-    let stride = u128::from(channels).saturating_mul(size_of::<f32>() as u128);
-    if stride == 0 || sample_rate == 0 {
-        return timestamp(frame_timestamp);
-    }
-    let samples = (bytes as u128) / stride;
-    let micros = samples
-        .saturating_mul(1_000_000)
-        .checked_div(u128::from(sample_rate))
-        .unwrap_or_default();
-    timestamp(frame_timestamp).saturating_add(timestamp_from_micros(micros))
-}
-
 fn audio_media_position(end: Duration, buffered: Duration) -> Duration {
     end.saturating_sub(buffered)
 }
@@ -334,9 +308,16 @@ mod tests {
         let wire = moq_net::Timestamp::from_micros(1_000_000).expect("valid wire timestamp");
         let ten_ms_stereo_f32 = 480 * 2 * size_of::<f32>();
 
-        assert_eq!(timestamp(wire), at(1_000_000));
+        let start = Duration::try_from(wire).unwrap();
+        assert_eq!(start, at(1_000_000));
         assert_eq!(
-            pcm_frame_end(wire, ten_ms_stereo_f32, 48_000, 2),
+            crate::runtime::playback_audio_continuity::FrameTiming::new(
+                start,
+                ten_ms_stereo_f32,
+                48_000,
+                2
+            )
+            .end(),
             at(1_010_000)
         );
     }
@@ -432,9 +413,21 @@ mod tests {
     }
 
     #[test]
-    fn wire_timestamp_conversion_saturates() {
+    fn scaled_media_time_preserves_precision_and_rejects_unscaled_keys() {
+        let pts = moq_net::Timestamp::from_scale(3_003, 90_000).unwrap();
         assert_eq!(
-            timestamp_from_micros(u128::MAX),
+            Duration::try_from(pts).unwrap(),
+            Duration::from_nanos(33_366_666)
+        );
+        assert!(Duration::try_from(moq_net::Timestamp::unscaled(3_003)).is_err());
+        assert_eq!(
+            crate::runtime::playback_audio_continuity::FrameTiming::new(
+                Duration::ZERO,
+                usize::MAX,
+                1,
+                1
+            )
+            .end(),
             Duration::from_micros(u64::MAX)
         );
     }

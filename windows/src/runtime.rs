@@ -549,9 +549,9 @@ impl PublicationOwner {
         self.task = Some(tokio::spawn(async move {
             tokio::pin!(run);
             let result = tokio::select! {
-                // Preserve a capture result that is already ready when StopSharing arrives.
+                // Forward an already queued stop before polling the capture for the first
+                // time. Joining it below still returns any capture or drain failure.
                 biased;
-                result = &mut run => result,
                 stop = &mut requested => {
                     if stop.is_err() {
                         return Ok(());
@@ -565,6 +565,7 @@ impl PublicationOwner {
                     }
                     return result;
                 }
+                result = &mut run => result,
             };
             session.finish(result.is_err());
             // The owner may be joining us instead of draining a full event queue.
@@ -754,7 +755,6 @@ struct LanServices {
     registry: PeerRegistry,
     sessions: SessionFoundation,
     remote: RemoteDirectory,
-    raw_peers: BTreeMap<String, mdns::Peer>,
 }
 
 impl LanServices {
@@ -1034,7 +1034,6 @@ async fn run(
                     mdns::Event::Found(peer) => {
                         let should_dial = services.discovery.should_dial(&peer.id);
                         let raw_id = peer.id.clone();
-                        let key = sanitize_identity(&raw_id);
                         let change = services.registry.found(&peer, should_dial);
                         tracing::debug!(
                             generation,
@@ -1049,23 +1048,14 @@ async fn run(
                             ignored_self = matches!(change, RegistryChange::IgnoredSelf),
                             "Nearby discovery delivered Found"
                         );
-                        services.raw_peers.insert(key.clone(), peer);
                         snapshot.apply_registry(change);
                         if should_dial {
-                            auto_connect(
-                                &key,
-                                &mut snapshot,
-                                &services.raw_peers,
-                                &mut services.sessions,
-                            )
-                            .await;
+                            auto_connect(&peer, &mut snapshot, &mut services.sessions).await;
                         } else if let Some(update) = services.sessions.disconnect(&raw_id).await {
                             apply_session_update(&mut snapshot, update);
                         }
                     }
                     mdns::Event::Lost(raw_id) => {
-                        let key = sanitize_identity(&raw_id);
-                        services.raw_peers.remove(&key);
                         snapshot.apply_registry(services.registry.lost(&raw_id));
                         tracing::debug!(
                             generation,
@@ -1141,7 +1131,8 @@ async fn run(
                     continue;
                 };
                 if !snapshot.route.is_relay()
-                    && update.view.availability == ScreenAvailability::Withdrawn
+                    && (update.view.availability == ScreenAvailability::Withdrawn
+                        || update.replaced)
                     && snapshot.view.path.as_ref() == Some(&update.path)
                     && matches!(
                         snapshot.view.phase,
@@ -1205,9 +1196,13 @@ async fn start_services(
         discovery_config = discovery_config.with_node(node);
     }
     if let Some(path) = &config.secret_file {
-        let secret = match mdns::Secret::load(path.to_string_lossy().as_ref()) {
+        let secret = match moq_tokio::secret::Secret::read(path) {
             Ok(secret) => secret,
-            Err(_) => return Err("The LAN discovery secret could not be loaded."),
+            Err(_) => {
+                return Err(
+                    "Use a readable LAN secret file with 64 hexadecimal digits and at most one trailing LF.",
+                );
+            }
         };
         discovery_config = discovery_config.with_secret(secret);
     }
@@ -1228,7 +1223,6 @@ async fn start_services(
         registry,
         sessions,
         remote,
-        raw_peers: BTreeMap::new(),
     })
 }
 
@@ -1387,10 +1381,10 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             system_audio,
         } => {
             snapshot.relay.publish_request += 1;
+            let path = prefix.broadcast_path();
             if snapshot.access().media_idle
-                && let Some(origin) = relay.publish_origin(&snapshot.relay, connection)
+                && let Some(origin) = relay.publish_origin(&mut snapshot.relay, connection, &path)
             {
-                let path = prefix.broadcast_path();
                 snapshot.route = MediaRoute::Publishing {
                     connection,
                     path: path.clone(),
@@ -1897,21 +1891,22 @@ fn start_view(
 }
 
 async fn auto_connect(
-    key: &str,
+    peer: &mdns::Peer,
     snapshot: &mut RuntimeSnapshot,
-    peers: &BTreeMap<String, mdns::Peer>,
     sessions: &mut SessionFoundation,
 ) {
-    let Some(generation) = snapshot.begin_auto_connect(key) else {
+    let key = sanitize_identity(&peer.id);
+    let record = crate::session::PeerRecord::from(peer);
+    if let Some(update) = sessions.retire_replaced(&peer.id, &record).await {
+        apply_session_update(snapshot, update);
+    }
+    let Some(generation) = snapshot.begin_auto_connect(&key) else {
         return;
     };
-    let Some(peer) = peers.get(key) else {
-        return;
-    };
-    match sessions.connect(peer).await {
+    match sessions.connect_record(&peer.id, &record).await {
         Ok(update) => apply_session_update(snapshot, update),
         Err(_) => snapshot.apply_transport(
-            key,
+            &key,
             TransportView {
                 generation,
                 direction: Some(TransportDirectionView::Outbound),
@@ -2195,6 +2190,7 @@ mod tests {
         snapshot.started_scan("[::]:4443".into(), "local".into());
         let path = "moqcast.screen/peer";
         snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: path.into(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2273,6 +2269,7 @@ mod tests {
             },
         );
         assert!(snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2297,6 +2294,7 @@ mod tests {
         );
         assert!(snapshot.peers.contains_key("peer"));
         assert!(snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2331,6 +2329,7 @@ mod tests {
         let mut snapshot = RuntimeSnapshot::default();
         snapshot.apply_registry(RegistryChange::Added(peer("peer", "moqt://one:4443")));
         assert!(snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2345,6 +2344,7 @@ mod tests {
         assert!(snapshot.peers.contains_key("peer"));
 
         assert!(snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2364,6 +2364,7 @@ mod tests {
         snapshot.set_inbound_session_count(1);
         snapshot.apply_registry(RegistryChange::Removed { id: "peer".into() });
         snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: "moqcast.screen/peer".into(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2381,6 +2382,7 @@ mod tests {
     fn announcement_before_discovery_is_projected_when_peer_arrives() {
         let mut snapshot = RuntimeSnapshot::default();
         assert!(snapshot.update_remote_screen(crate::remote::Update {
+            replaced: false,
             path: "moqcast.screen/peer".to_owned(),
             view: RemoteScreenView {
                 revision: 0,
@@ -2976,6 +2978,7 @@ mod tests {
         snapshot.apply_registry(RegistryChange::Added(peer("peer", "moqt://one:4443")));
 
         let update = |path: &str, peer_id: &str, availability| crate::remote::Update {
+            replaced: false,
             path: path.to_owned(),
             view: RemoteScreenView {
                 revision: 0,

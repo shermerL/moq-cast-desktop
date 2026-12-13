@@ -9,6 +9,7 @@
 //! back a different picture than the stream coded, so a picture in any other
 //! format is refused rather than converted.
 
+use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::ptr;
 
@@ -21,7 +22,8 @@ use vpx_sys::{
 	vpx_color_space, vpx_image_t, vpx_img_fmt,
 };
 
-use super::{Backend, Codec, Config};
+use super::{Backend, Codec, Config, Stream};
+use crate::color::Range;
 use crate::frame::{I420, Surface};
 use crate::{Color, Error, Frame, Size};
 
@@ -30,16 +32,26 @@ pub(crate) const NAME: &str = "vpx";
 pub(crate) struct Vpx {
 	ctx: vpx_codec_ctx_t,
 	codec: Codec,
-	/// A frame was refused, so the reference chain is broken until the next
-	/// keyframe. Delta frames in between are dropped rather than decoded against
-	/// references that are missing or wrong.
-	broken: bool,
-	/// Frames dropped since the chain broke, so a run of them logs once.
-	lost: u64,
+	chain: Chain,
+	ready: VecDeque<Frame>,
+}
+
+/// Whether the decoder holds the references the next delta frame needs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Chain {
+	Intact,
+	/// A frame was refused, so the chain is broken until a keyframe decodes.
+	/// Delta frames in between are dropped rather than decoded against
+	/// references that are missing or wrong. `lost` counts the frames dropped
+	/// since it broke, so a run of them logs once.
+	Broken {
+		lost: u64,
+	},
 }
 
 impl Vpx {
-	pub(crate) fn open(codec: Codec, config: &Config) -> Result<Box<dyn Backend>, Error> {
+	pub(crate) fn open(stream: &Stream, config: &Config) -> Result<Box<dyn Backend>, Error> {
+		let codec = stream.codec;
 		Ok(Box::new(Self::new(codec, config)?))
 	}
 
@@ -51,7 +63,7 @@ impl Vpx {
 				Codec::Vp8 => vpx_codec_vp8_dx(),
 				Codec::Vp9 => vpx_codec_vp9_dx(),
 				other => {
-					return Err(Error::Codec(anyhow::anyhow!("{NAME} cannot decode {}", other.label())));
+					return Err(Error::codec(anyhow::anyhow!("{NAME} cannot decode {}", other.label())));
 				}
 			}
 		};
@@ -68,7 +80,7 @@ impl Vpx {
 		// SAFETY: `ctx` is zeroed and outlives the call; libvpx copies `cfg`.
 		let err = unsafe { vpx_codec_dec_init_ver(&mut ctx, iface, &cfg, 0, VPX_DECODER_ABI_VERSION as i32) };
 		if err != vpx_codec_err_t::VPX_CODEC_OK {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"{NAME} {} decoder init: {}",
 				codec.label(),
 				describe(err, None)
@@ -79,8 +91,8 @@ impl Vpx {
 		Ok(Self {
 			ctx,
 			codec,
-			broken: false,
-			lost: 0,
+			chain: Chain::Intact,
+			ready: VecDeque::new(),
 		})
 	}
 
@@ -110,7 +122,7 @@ impl Vpx {
 			)
 		};
 		if err != vpx_codec_err_t::VPX_CODEC_OK {
-			return Err(Error::Codec(anyhow::anyhow!(
+			return Err(Error::codec(anyhow::anyhow!(
 				"{NAME} corruption check: {}",
 				self.error(err)
 			)));
@@ -121,9 +133,12 @@ impl Vpx {
 	/// Records a frame the decoder refused, or one dropped while waiting for a
 	/// keyframe, and logs the first of a run.
 	fn picture_lost(&mut self, reason: &str) {
-		self.broken = true;
-		self.lost += 1;
-		if self.lost == 1 {
+		let lost = match self.chain {
+			Chain::Intact => 1,
+			Chain::Broken { lost } => lost + 1,
+		};
+		self.chain = Chain::Broken { lost };
+		if lost == 1 {
 			tracing::warn!(
 				decoder = NAME,
 				codec = self.codec.label(),
@@ -156,21 +171,26 @@ fn describes_frame(err: vpx_codec_err_t) -> bool {
 	err == vpx_codec_err_t::VPX_CODEC_CORRUPT_FRAME
 }
 
-/// Preserve the signalled range; infer a matrix only when VP9 leaves it unspecified.
-fn color(codec: Codec, img: &vpx_image_t) -> Result<Option<Color>, Error> {
-	// VP8 defines BT.601 studio swing (RFC 6386 section 9.2).
-	if codec == Codec::Vp8 {
-		return Ok(Some(Color::Bt601Limited));
-	}
-	let limited = img.range != vpx_color_range::VPX_CR_FULL_RANGE;
-	let matrix = match img.cs {
-		vpx_color_space::VPX_CS_BT_601 | vpx_color_space::VPX_CS_SMPTE_170 => Color::Bt601Limited,
-		vpx_color_space::VPX_CS_BT_709 => Color::Bt709Limited,
-		vpx_color_space::VPX_CS_UNKNOWN if limited => return Ok(None),
-		vpx_color_space::VPX_CS_UNKNOWN => Color::infer(Size::new(img.d_w, img.d_h)),
-		cs => return Err(Error::UnsupportedCodec(format!("unsupported VP9 color space {cs:?}"))),
+/// The color space libvpx reports for a picture, when [`Color`] can name it.
+///
+/// An unspecified space takes the guess for the picture's own size: libvpx
+/// never scales, and a keyframe can change the size across 576 lines.
+fn color(codec: Codec, img: &vpx_image_t) -> Option<Color> {
+	let color = match (codec, img.cs) {
+		// VP8 defines one color space (RFC 6386 section 9.2): BT.601, studio
+		// swing. libvpx leaves `cs` unset for it.
+		(Codec::Vp8, _) => return Some(Color::BT601),
+		(_, vpx_color_space::VPX_CS_BT_601 | vpx_color_space::VPX_CS_SMPTE_170) => Color::BT601,
+		(_, vpx_color_space::VPX_CS_BT_709) => Color::BT709,
+		(_, vpx_color_space::VPX_CS_UNKNOWN) => Color::infer(Size::new(img.d_w, img.d_h)),
+		// VP9 signals the matrix but not the transfer, so BT.2020 could be SDR,
+		// PQ or HLG; only the container knows.
+		_ => return None,
 	};
-	Ok(Some(matrix.with_range(limited)))
+	Some(match img.range == vpx_color_range::VPX_CR_FULL_RANGE {
+		true => color.with_range(Range::Full),
+		false => color,
+	})
 }
 
 /// Copies one decoded picture out of libvpx's frame buffer.
@@ -186,12 +206,11 @@ fn picture(codec: Codec, img: &vpx_image_t, timestamp: Timestamp) -> Result<Fram
 
 	let size = Size::new(img.d_w, img.d_h);
 	if !size.width.is_multiple_of(2) || !size.height.is_multiple_of(2) {
-		return Err(Error::Codec(anyhow::anyhow!(
+		return Err(Error::codec(anyhow::anyhow!(
 			"decoded frame has odd dimensions {size}, expected 4:2:0"
 		)));
 	}
 
-	let color = color(codec, img)?;
 	let (w, h) = (size.width as usize, size.height as usize);
 	let mut data = vec![0u8; I420::len(size)?];
 	let (luma, chroma) = data.split_at_mut(w * h);
@@ -207,24 +226,19 @@ fn picture(codec: Codec, img: &vpx_image_t, timestamp: Timestamp) -> Result<Fram
 	}
 
 	let mut i420 = I420::new(size, data)?;
-	i420.color = color;
-	Ok(Frame::new(Surface::I420(i420), timestamp))
+	i420.color = color(codec, img);
+	Ok(Frame::new(timestamp, Surface::I420(i420)))
 }
 
 impl Backend for Vpx {
-	fn decode(&mut self, frame: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<Vec<Frame>, Error> {
-		if self.broken {
-			if !keyframe {
-				self.picture_lost("reference chain broken");
-				return Ok(Vec::new());
-			}
-			tracing::info!(decoder = NAME, lost = self.lost, "picture recovered");
-			self.broken = false;
-			self.lost = 0;
+	fn decode(&mut self, frame: Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
+		if matches!(self.chain, Chain::Broken { .. }) && !keyframe {
+			self.picture_lost("reference chain broken");
+			return Ok(());
 		}
 
 		let len = u32::try_from(frame.len()).map_err(|_| {
-			Error::Codec(anyhow::anyhow!(
+			Error::codec(anyhow::anyhow!(
 				"{} frame of {} bytes is too large",
 				self.codec.label(),
 				frame.len()
@@ -235,31 +249,40 @@ impl Backend for Vpx {
 		if err != vpx_codec_err_t::VPX_CODEC_OK {
 			let reason = self.error(err);
 			if !describes_frame(err) {
-				return Err(Error::Codec(anyhow::anyhow!("{NAME} decode: {reason}")));
+				return Err(Error::codec(anyhow::anyhow!("{NAME} decode: {reason}")));
 			}
 			self.picture_lost(&reason);
-			return Ok(Vec::new());
+			return Ok(());
 		}
 		if self.corrupted()? {
 			self.picture_lost("corrupt frame");
-			return Ok(Vec::new());
+			return Ok(());
+		}
+		// Only now the keyframe has decoded whole: one refused on the way back
+		// keeps counting into the same run.
+		if let Chain::Broken { lost } = self.chain {
+			tracing::info!(decoder = NAME, lost, "picture recovered");
+			self.chain = Chain::Intact;
 		}
 
 		// Without frame threading a call hands back at most the one picture it
 		// shows, so the input timestamp is that picture's. A frame that is not
 		// shown (a VP8 alt-ref coded on its own) hands back none.
-		let mut frames = Vec::new();
 		let mut iter: vpx_codec_iter_t = ptr::null();
 		// SAFETY: each image stays valid until the next decode call.
 		while let Some(img) = unsafe { vpx_codec_get_frame(&mut self.ctx, &mut iter).as_ref() } {
-			frames.push(picture(self.codec, img, timestamp)?);
+			self.ready.push_back(picture(self.codec, img, timestamp)?);
 		}
-		Ok(frames)
+		Ok(())
+	}
+
+	fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		Ok(self.ready.pop_front())
 	}
 
 	/// libvpx decodes without delay here, so nothing is ever held back.
-	fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-		Ok(Vec::new())
+	fn flush(&mut self) -> Result<(), Error> {
+		Ok(())
 	}
 
 	fn name(&self) -> &str {
@@ -298,7 +321,7 @@ mod tests {
 	use hang::catalog::{VP9, VideoCodec, VideoConfig};
 
 	use super::*;
-	use crate::decode::{Decoder, Kind};
+	use crate::decode::{Backend as Choice, Decoder};
 
 	/// A committed stream and the pictures it has to decode to.
 	struct Vector {
@@ -410,13 +433,13 @@ mod tests {
 		for (index, frame) in frames(vector.ivf).into_iter().enumerate() {
 			let key = keyframe(vector.codec, &frame);
 			let pictures = decoder
-				.decode(damage(index, frame), at(index), key)
+				.decode_all(damage(index, frame), at(index), key)
 				.unwrap_or_else(|e| panic!("{} frame {index} ended the stream: {e}", vector.name));
 			out.extend(pictures.into_iter().map(|picture| (index, picture)));
 		}
 		out.extend(
 			decoder
-				.flush()
+				.flush_all()
 				.unwrap()
 				.into_iter()
 				.map(|picture| (usize::MAX, picture)),
@@ -459,30 +482,16 @@ mod tests {
 	}
 
 	/// VP8 has exactly one color space; VP9 names its own, and these fixtures
-	/// leave it unspecified.
+	/// leave it unspecified, so it follows the picture's size.
 	#[test]
 	fn color_comes_from_the_bitstream() {
 		let color = |vector: &Vector| {
 			let (_, frame) = decode(&mut open(vector.codec), vector, |_, frame| frame).remove(0);
-			frame.surface.color()
+			(frame.size(), frame.surface.color())
 		};
-		assert_eq!(color(&VP8_64), Some(Color::Bt601Limited));
-		assert_eq!(color(&VP9_64), None);
-	}
-
-	#[test]
-	fn vp9_preserves_unspecified_full_range_and_refuses_bt2020() {
-		let decode_color = |signal| {
-			let mut key = frames(VP9_64.ivf)[0].to_vec();
-			assert_eq!(&key[..4], &[0x82, 0x49, 0x83, 0x42]);
-			// Profile 0: the sync code is followed by three color-space bits and one range bit.
-			key[4] = (key[4] & 0x0f) | signal;
-			open(Codec::Vp9).decode(Bytes::from(key), at(0), true)
-		};
-		let full = decode_color(0x10).unwrap();
-		assert_eq!(full.len(), 1);
-		assert_eq!(full[0].surface.color(), Some(Color::Bt601Full));
-		assert!(matches!(decode_color(0xa0), Err(Error::UnsupportedCodec(_))));
+		assert_eq!(color(&VP8_64).1, Some(Color::BT601));
+		let (size, vp9) = color(&VP9_64);
+		assert_eq!(vp9, Some(Color::infer(size)));
 	}
 
 	/// A keyframe at a new size switches the decoder over without reopening it.
@@ -558,7 +567,7 @@ mod tests {
 				// The two-bit frame marker (VP9 section 6.2).
 				_ => frame[0] = 0,
 			}
-			match open(vector.codec).decode(Bytes::from(frame), at(0), true) {
+			match open(vector.codec).decode_all(Bytes::from(frame), at(0), true) {
 				Err(Error::Codec(_)) => {}
 				Err(other) => panic!("{}: expected Codec, got {other:?}", vector.name),
 				Ok(frames) => panic!("{}: decoded {} pictures", vector.name, frames.len()),
@@ -581,7 +590,7 @@ mod tests {
 	#[test]
 	fn a_picture_that_is_not_i420_is_refused() {
 		let frame = frames(VP9_PROFILE1).remove(0);
-		match open(Codec::Vp9).decode(frame, at(0), true) {
+		match open(Codec::Vp9).decode_all(frame, at(0), true) {
 			Err(Error::UnsupportedCodec(reason)) => assert!(reason.contains("I444"), "{reason}"),
 			Err(other) => panic!("expected UnsupportedCodec, got {other:?}"),
 			Ok(frames) => panic!("expected UnsupportedCodec, decoded {} pictures", frames.len()),
@@ -602,7 +611,7 @@ mod tests {
 			}))
 		};
 		let config = crate::decode::Config {
-			kind: Kind::Named(NAME.to_owned()),
+			backend: Choice::Named(NAME.to_owned()),
 			..crate::decode::Config::new()
 		};
 
@@ -631,7 +640,7 @@ mod tests {
 			..VP9::default()
 		}));
 		let config = crate::decode::Config {
-			kind: Kind::Software,
+			backend: Choice::Software,
 			output: crate::Output::Cpu,
 			..crate::decode::Config::new()
 		};
@@ -643,7 +652,7 @@ mod tests {
 			let key = keyframe(Codec::Vp9, &frame);
 			decoded.extend(
 				decoder
-					.decode(&frame, at(index), key)
+					.decode_all(&frame, at(index), key)
 					.unwrap()
 					.into_iter()
 					.map(|f| (index, f)),

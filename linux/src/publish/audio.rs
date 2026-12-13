@@ -29,34 +29,33 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) async fn publish(
     broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
-    clock: moq_mux::Clock,
 ) -> anyhow::Result<()> {
-    let capture = Capture::open(clock).await?;
+    let capture = Capture::open(catalog.clock()).await?;
     tracing::info!(backend = capture.backend, "system-audio capture started");
     encode_capture(broadcast, catalog, &capture.queue).await
 }
 
 async fn encode_capture(
-    mut broadcast: moq_net::broadcast::Producer,
+    broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
     queue: &PcmQueue,
 ) -> anyhow::Result<()> {
     let input = moq_audio::encode::Input::new(SAMPLE_RATE, moq_audio::Layout::Stereo);
     let options = moq_audio::encode::Options::default();
-    let mut producer = moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)
+    let mut producer = moq_audio::encode::Producer::new(&broadcast, catalog, input, &options)
         .context("open Opus system-audio producer")?;
     let mut timeline = Timeline::default();
 
     loop {
         let chunk = queue.recv().await?;
         if timeline.discontinuous(&chunk) {
+            // The boundary resets the encoder and anchors the next PCM chunk afresh.
             producer.discontinuity()?;
-            producer.reset_epoch();
             tracing::debug!(stage = "audio", "system-audio capture gap reset the epoch");
         }
         let frame = moq_audio::Frame::new(
-            chunk.data.into(),
             moq_net::Timestamp::from_micros(chunk.timestamp_us)?,
+            chunk.data.into(),
         );
         producer.write(&frame)?;
     }
@@ -234,10 +233,10 @@ fn run_pipewire(
                 let Some(bytes) = bytes.get(offset..offset.saturating_add(size)) else {
                     return;
                 };
-                queue.push(
-                    u64::try_from(clock.now().as_micros()).unwrap_or(u64::MAX),
-                    bytes.to_vec(),
-                );
+                // The local mux clock stamps in microseconds, including its initial lead.
+                let stamp = clock.now();
+                debug_assert_eq!(stamp.scale(), Some(moq_net::Timescale::MICRO));
+                queue.push(stamp.value(), bytes.to_vec());
             }
         })
         .register()
@@ -426,6 +425,49 @@ mod tests {
             encode.await.unwrap_err().to_string(),
             "fixture running stream disconnected"
         );
+        assert!(catalog.snapshot().audio.renditions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_capture_gap_reanchors_opus_without_ending_the_subscription() {
+        use moq_audio::decode::{Consumer, Options, Read};
+
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
+        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+        let subscriber = broadcast.consume();
+        let queue = PcmQueue::new(QUEUE_CAPACITY);
+        let encode = encode_capture(broadcast, catalog.clone(), &queue);
+        let decode = async {
+            let (name, config) = catalog
+                .snapshot()
+                .audio
+                .renditions
+                .into_iter()
+                .next()
+                .unwrap();
+            let mut decoder = Consumer::new(&subscriber, &config, name, Options::new())
+                .await
+                .unwrap();
+            queue.push(1_000_000, vec![0; CHUNK_BYTES]);
+            let Some(Read::Frame(first)) = decoder.read().await.unwrap() else {
+                panic!("expected PCM before the capture gap");
+            };
+            assert!(first.timestamp.as_micros().unwrap() < 1_020_000);
+            queue.push(2_000_000, vec![0; CHUNK_BYTES]);
+            assert!(matches!(
+                decoder.read().await.unwrap(),
+                Some(Read::End { .. })
+            ));
+            let Some(Read::Frame(resumed)) = decoder.read().await.unwrap() else {
+                panic!("expected PCM after the encoder boundary");
+            };
+            assert!((2_000_000..2_020_000).contains(&resumed.timestamp.as_micros().unwrap()));
+        };
+        tokio::select! {
+            biased;
+            result = encode => panic!("audio source stopped early: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), decode) => result.unwrap(),
+        }
         assert!(catalog.snapshot().audio.renditions.is_empty());
     }
 

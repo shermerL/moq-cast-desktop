@@ -53,6 +53,37 @@ impl Release {
 	}
 }
 
+/// Keep ownership of a late grant, but never wait indefinitely for the
+/// portal after cancellation. The caller retires its private bus on timeout.
+pub(crate) async fn acquire_until_released<T, E: std::fmt::Display>(
+	acquire: impl Future<Output = Result<T, E>>,
+	mut released: oneshot::Receiver<()>,
+	created: oneshot::Sender<Result<Arc<T>, String>>,
+	grace: std::time::Duration,
+) -> Result<Option<Arc<T>>, String> {
+	tokio::pin!(acquire);
+	tokio::select! {
+		result = &mut acquire => match result {
+			Ok(session) => {
+				let session = Arc::new(session);
+				let _ = created.send(Ok(session.clone()));
+				let _ = released.await;
+				Ok(Some(session))
+			}
+			Err(error) => {
+				let _ = created.send(Err(error.to_string()));
+				Ok(None)
+			}
+		},
+		_ = &mut released => {
+			match tokio::time::timeout(grace, acquire).await {
+				Ok(result) => Ok(result.ok().map(Arc::new)),
+				Err(_) => Err(format!("portal creation still pending {grace:?} after cancellation")),
+			}
+		}
+	}
+}
+
 impl Handle {
 	pub(crate) fn fail(&self, error: String) {
 		self.0.lock().unwrap().error.get_or_insert(error);
@@ -109,6 +140,22 @@ mod tests {
 		release
 	}
 
+	#[tokio::test(start_paused = true)]
+	async fn missing_portal_response_does_not_block_shutdown() {
+		let owner = Owner::default();
+		let (release, released) = Release::new();
+		let (created, _receiver) = oneshot::channel();
+		owner.handle().run(async move {
+			let grant = std::future::pending::<Result<(), String>>();
+			acquire_until_released(grant, released, created, std::time::Duration::from_secs(5))
+				.await
+				.map(|_| ())
+		});
+		drop(release);
+		let finished = tokio::time::timeout(std::time::Duration::from_secs(6), owner.finish()).await;
+		assert!(finished.unwrap().unwrap_err().contains("portal creation still pending"));
+	}
+
 	#[tokio::test]
 	async fn cancellation_during_acquisition_still_closes_the_late_resource() {
 		let owner = Owner::default();
@@ -119,8 +166,10 @@ mod tests {
 		handle.run({
 			let closed = closed.clone();
 			async move {
-				granted.await.unwrap();
-				let _ = released.await;
+				let (created, _receiver) = oneshot::channel();
+				let late =
+					acquire_until_released(granted, released, created, std::time::Duration::from_secs(5)).await?;
+				assert!(late.is_some());
 				closed.store(true, std::sync::atomic::Ordering::SeqCst);
 				Ok(())
 			}

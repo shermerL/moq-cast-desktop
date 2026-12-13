@@ -35,7 +35,7 @@ async fn exercise() {
             .unwrap()
             .broadcast_path();
         let publication = Publication::prepare(
-            &publisher.publish_origin(),
+            &publisher.publish_origin(&path).unwrap(),
             &path,
             Options {
                 source: CaptureSource::Portal,
@@ -52,29 +52,30 @@ async fn exercise() {
             assert!(!reason.is_empty());
             let size = moq_video::Size::new(160, 96);
             let mut config =
-                moq_video::encode::Config::new(160, 96, moq_video::Rate::new(30, 1).unwrap());
-            config.kind = moq_video::encode::Kind::Software;
-            let rendition = config.probe().await.unwrap();
+                moq_video::encode::Config::new(160, 96, moq_video::FrameRate::new(30, 1).unwrap());
+            config.backend = moq_video::encode::Backend::Software;
             let mut producer = moq_video::encode::Producer::new(
-                publication.broadcast.clone(),
+                publication.route.broadcast(),
                 publication.catalog.clone(),
-                rendition,
+                moq_video::encode::Options::new(config),
             )
+            .await
             .unwrap();
-            let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
-            producer.demand().used().await.unwrap();
+            let mut demand = producer.demand();
+            while !demand.wanted_changed().await.unwrap() {}
             let pixels: Vec<u8> = rgba.repeat(size.pixels() as usize);
-            for _ in 0..8 {
-                let frame = moq_video::Frame::new(
-                    moq_video::Surface::rgba(&pixels, size).unwrap(),
-                    publication.clock.now(),
-                );
-                encoder.cut().unwrap();
-                producer.publish(&encoder.encode(&frame).unwrap()).unwrap();
+            let start = publication.catalog.clock().now();
+            for index in 0..8 {
+                let at = start
+                    .checked_add(moq_net::Timestamp::from_micros(index * 33_333).unwrap())
+                    .unwrap();
+                let frame =
+                    moq_video::Frame::new(at, moq_video::Surface::rgba(&pixels, size).unwrap());
+                producer.cut().await.unwrap();
+                producer.write(frame).await.unwrap();
             }
-            producer.publish(&encoder.finish().unwrap()).unwrap();
+            let _retained = producer.finish().await.unwrap();
             stopped.await.unwrap();
-            producer.finish().unwrap();
         };
         let received = async {
             while !state.entries.contains_key(&path) {
@@ -96,7 +97,7 @@ async fn exercise() {
             .await
             .unwrap();
             let (name, config) = loop {
-                let snapshot = catalog.next().await.unwrap().unwrap();
+                let snapshot = catalog.next().await.unwrap().unwrap().value;
                 assert!(snapshot.audio.renditions.is_empty());
                 if let Some(item) = snapshot.video.renditions.into_iter().next() {
                     break item;
@@ -106,7 +107,9 @@ async fn exercise() {
                 moq_video::decode::Consumer::new(&broadcast, &config, name, Default::default())
                     .await
                     .unwrap();
-            let frame = decoder.read().await.unwrap().unwrap();
+            let Some(moq_video::decode::Read::Frame(frame)) = decoder.read().await.unwrap() else {
+                panic!("expected the first H.264 picture");
+            };
             let data = frame.surface.to_rgba(&Default::default()).unwrap();
             assert_eq!((data.width(), data.height()), (160, 96));
             assert!(

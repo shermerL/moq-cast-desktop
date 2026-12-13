@@ -23,6 +23,7 @@ on:
       - "shared/task-cleanup.rs"
       - "shared/connection-bandwidth.rs"
       - "shared/nearby-targets.rs"
+      - "shared/nearby-directory.rs"
       - ".github/workflows/macos.yml"
   pull_request:
     paths:
@@ -45,6 +46,7 @@ on:
       - "shared/task-cleanup.rs"
       - "shared/connection-bandwidth.rs"
       - "shared/nearby-targets.rs"
+      - "shared/nearby-directory.rs"
       - ".github/workflows/macos.yml"
   workflow_dispatch:
 

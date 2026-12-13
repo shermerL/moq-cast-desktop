@@ -20,19 +20,23 @@ async fn active_media_and_catalog_end_before_the_broadcast_is_withdrawn() {
 
 async fn exercise_active_publication(retry_backoff: bool) {
     let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-    let _driver = tokio::spawn(moq_net::time::run(driver));
+    let _driver = tokio::spawn(moq_net::clock::run(driver));
     let mut announcements = origin.consume().announced();
-    let mut publication = publication(&origin);
+    let publication = publication(&origin);
     assert!(matches!(
         announcements.next().await,
-        Some(moq_net::announce::Event::Start(_))
+        Some(moq_net::announce::Event::Present(_))
     ));
-    let consumer = publication.broadcast.consume();
-    let video_track = publication.broadcast.create_track("0.avc3", None).unwrap();
+    let consumer = publication.route.broadcast().consume();
+    let video_track = publication
+        .route
+        .broadcast()
+        .create_track("0.avc3", None)
+        .unwrap();
     let mut options = moq_audio::encode::Options::default();
     options.track = Some("0.opus".to_owned());
     let mut audio = moq_audio::encode::Producer::new(
-        &mut publication.broadcast,
+        &mut publication.route.broadcast().clone(),
         publication.catalog.clone(),
         moq_audio::encode::Input::new(48_000, moq_audio::Layout::Stereo),
         &options,
@@ -46,14 +50,16 @@ async fn exercise_active_publication(retry_backoff: bool) {
             consumer.track(name).unwrap().subscribe(None).await.unwrap(),
         ));
     }
-    let mut video_group = video_track.append_group().unwrap();
-    video_group
-        .write_frame(moq_net::Timestamp::ZERO, b"video".as_ref())
+    let video_group = video_track
+        .append_group(moq_net::frame::Frame::new(
+            moq_net::Timestamp::unscaled(0),
+            b"video".as_ref(),
+        ))
         .unwrap();
     // One full packet and a partial tail for the real Opus producer to drain.
     let pcm = 0.25f32.to_le_bytes().repeat(2 * (960 + 120));
     audio
-        .write(&moq_audio::Frame::new(pcm.into(), moq_net::Timestamp::ZERO))
+        .write(&moq_audio::Frame::new(moq_net::Timestamp::ZERO, pcm.into()))
         .unwrap();
     let mut active = Vec::new();
     for (name, mut track) in readers {
@@ -69,11 +75,11 @@ async fn exercise_active_publication(retry_backoff: bool) {
     let (stop, requested) = oneshot::channel();
     let still_announced = consumer.clone();
     let driver = async move {
-        // Stand in for WGC: like the SDK driver, finish when the final control disappears.
+        // Stand in for WGC and finish the track on the local stop signal.
         released.await.unwrap_err();
         assert!(still_announced.track("catalog.json").is_ok());
         video_group.finish().unwrap();
-        video_track.finish().unwrap();
+        let _finished = video_track.finish().unwrap();
         Ok(())
     };
     let (entered, waiting) = oneshot::channel();
@@ -107,7 +113,7 @@ async fn exercise_active_publication(retry_backoff: bool) {
     drop(packet);
     assert!(matches!(
         announcements.next().await,
-        Some(moq_net::announce::Event::End(_))
+        Some(moq_net::announce::Event::Absent(_))
     ));
     assert!(consumer.track("catalog.json").is_err());
 
@@ -185,9 +191,9 @@ async fn ready_video_error_wins_over_queued_stop_without_finishing_audio_as_succ
 async fn stopping_before_the_sdk_driver_opens_ends_its_registered_track() {
     let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
     let publication = publication(&origin);
-    let consumer = publication.broadcast.consume();
-    let (control, driver) = moq_video::encode::Control::new(
-        publication.broadcast.clone(),
+    let consumer = publication.route.broadcast().consume();
+    let (observer, driver) = moq_video::encode::publish_capture(
+        publication.route.broadcast().clone(),
         publication.catalog.clone(),
         moq_video::encode::Capture::default(),
     )
@@ -200,19 +206,22 @@ async fn stopping_before_the_sdk_driver_opens_ends_its_registered_track() {
         .unwrap();
     let (stop, request) = oneshot::channel();
     let (resume, paused) = oneshot::channel();
+    let (stop_video, stopped) = oneshot::channel();
     stop.send(()).unwrap();
     publication
         .run_tracks(
             request,
             move || {
-                drop(control);
+                stop_video.send(()).unwrap();
                 resume.send(()).unwrap();
             },
             async move {
-                // Model a driver scheduled after stop. The real SDK sees its final control
-                // gone on its first poll, before it requests any capture device.
+                // A pre-stopped driver must finish its registered track without opening a source.
                 paused.await.unwrap();
-                driver.run().await.unwrap();
+                driver
+                    .run_until(async { stopped.await.unwrap() })
+                    .await
+                    .unwrap();
                 Ok(())
             },
             true,
@@ -223,6 +232,7 @@ async fn stopping_before_the_sdk_driver_opens_ends_its_registered_track() {
         )
         .await
         .unwrap();
+    assert!(observer.is_finished());
     assert!(video.recv_group().await.unwrap().is_none());
     assert!(consumer.is_closed());
 }
@@ -234,8 +244,12 @@ async fn a_full_relay_ready_queue_cannot_hold_open_a_stopping_publication() {
     let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
     let publication = publication(&origin);
     let catalog = publication.catalog.clone();
-    let track = publication.broadcast.create_track("0.avc3", None).unwrap();
-    let mut video = catalog
+    let track = publication
+        .route
+        .broadcast()
+        .create_track("0.avc3", None)
+        .unwrap();
+    let video = catalog
         .video(
             track,
             Wire(Kind::Video),
@@ -254,7 +268,7 @@ async fn a_full_relay_ready_queue_cannot_hold_open_a_stopping_publication() {
     let (control, released) = oneshot::channel::<()>();
     let driver = async move {
         released.await.unwrap_err();
-        video.finish().unwrap();
+        let _finished = video.finish().unwrap();
         Ok(())
     };
     let (stop, request) = oneshot::channel();
@@ -293,7 +307,8 @@ pub(crate) async fn synthetic_relay_publication(
     drop(origin);
     let catalog = publication.catalog.clone();
     let track = publication
-        .broadcast
+        .route
+        .broadcast()
         .create_track("0.avc3", catalog.track_info(60))
         .unwrap();
     let mut video = catalog
@@ -305,14 +320,11 @@ pub(crate) async fn synthetic_relay_publication(
             ),
         )
         .unwrap();
-    let frame = |bytes: &'static [u8], keyframe| Frame {
-        timestamp: moq_net::Timestamp::ZERO,
-        keyframe,
-        duration: None,
-        payload: bytes.into(),
+    let frame = |bytes: &'static [u8], keyframe| {
+        Frame::new(moq_net::Timestamp::ZERO, bytes).with_keyframe(keyframe)
     };
     video.write(frame(b"first", true)).unwrap();
-    let mut audio_broadcast = publication.broadcast.clone();
+    let mut audio_broadcast = publication.route.broadcast().clone();
     let (control, released) = oneshot::channel::<()>();
     publication
         .run_tracks(
@@ -324,7 +336,7 @@ pub(crate) async fn synthetic_relay_publication(
                 // independent of buffered video from before the user's command.
                 video.write(frame(b"draining", false)).unwrap();
                 release_video.await.unwrap();
-                video.finish().unwrap();
+                let _finished = video.finish().unwrap();
                 Ok(())
             },
             system_audio,
@@ -341,7 +353,7 @@ pub(crate) async fn synthetic_relay_publication(
                 .unwrap();
                 let pcm = 0.25f32.to_le_bytes().repeat(2 * (960 + 120));
                 audio
-                    .write(&moq_audio::Frame::new(pcm.into(), moq_net::Timestamp::ZERO))
+                    .write(&moq_audio::Frame::new(moq_net::Timestamp::ZERO, pcm.into()))
                     .unwrap();
                 crate::audio::finish_on_stop(audio, stop, async |_| std::future::pending().await)
                     .await

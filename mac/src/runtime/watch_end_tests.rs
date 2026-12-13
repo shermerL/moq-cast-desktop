@@ -50,11 +50,8 @@ impl Watch {
         .await;
     }
 
-    async fn start(
-        &mut self,
-        broadcast: &mut net::broadcast::Producer,
-    ) -> anyhow::Result<Generation> {
-        broadcast.announce(Default::default())?;
+    async fn start(&mut self, route: &net::origin::Route) -> anyhow::Result<Generation> {
+        route.announce()?;
         self.announcement(ScreenAvailability::Available).await;
         assert!(self.snapshot.can_watch("fixture", PATH));
         let generation = self.snapshot.begin_watch("fixture", PATH).unwrap();
@@ -109,33 +106,39 @@ async fn video_track(
     name: &str,
     width: u32,
 ) -> anyhow::Result<moq_video::encode::Producer> {
-    let config = video_config(width)?;
-    Ok(moq_video::encode::Producer::with_track(
-        broadcast.create_track(name, catalog.track_info(hang::catalog::PRIORITY.video))?,
-        catalog.clone(),
-        config.probe().await?,
-    )?)
+    let mut options = moq_video::encode::Options::new(video_config(width)?);
+    options.track = Some(name.to_owned());
+    Ok(moq_video::encode::Producer::new(broadcast, catalog.clone(), options).await?)
+}
+
+fn incomplete_h264() -> anyhow::Result<hang::catalog::VideoConfig> {
+    // CMAF requires avcC. Legacy without a description is valid Annex B in SDK 0.22.
+    let mut config =
+        hang::catalog::VideoConfig::new("avc1.42C01F".parse::<hang::catalog::VideoCodec>()?);
+    config.container = hang::catalog::Container::Cmaf {
+        init: Default::default(),
+    };
+    Ok(config)
 }
 
 fn video_config(width: u32) -> anyhow::Result<moq_video::encode::Config> {
-    let mut config = moq_video::encode::Config::new(width, 96, moq_video::Rate::new(30, 1)?);
-    config.kind = moq_video::encode::Kind::Software;
+    let mut config = moq_video::encode::Config::new(width, 96, moq_video::FrameRate::new(30, 1)?);
+    config.backend = moq_video::encode::Backend::Software;
     Ok(config)
 }
 
 async fn publish_frames(track: &mut moq_video::encode::Producer, width: u32) -> anyhow::Result<()> {
-    track.demand().used().await?;
+    let mut demand = track.demand();
+    while !demand.wanted_changed().await? {}
     let size = moq_video::Size::new(width, 96);
     let pixels = [36_u8, 120, 210, 255].repeat(size.pixels() as usize);
-    let mut encoder = moq_video::encode::Encoder::new(&video_config(width)?)?;
     for index in 0..6 {
         let frame = moq_video::Frame::new(
-            moq_video::Surface::rgba(&pixels, size)?,
             net::Timestamp::from_micros(index * 33_333)?,
+            moq_video::Surface::rgba(&pixels, size)?,
         );
-        track.publish(&encoder.encode(&frame)?)?;
+        track.write(frame).await?;
     }
-    track.publish(&encoder.finish()?)?;
     Ok(())
 }
 
@@ -144,10 +147,13 @@ async fn live_catalog_eof_and_withdrawal_keep_one_recovery_in_either_order() -> 
     tokio::time::timeout(Duration::from_secs(15), async {
         for withdraw_first in [false, true] {
             let mut watch = Watch::new();
-            let mut broadcast = watch.origin.create_broadcast(PATH)?;
+            let route = watch
+                .origin
+                .route(PATH, net::origin::RouteOptions::hidden())?;
+            let mut broadcast = route.broadcast().clone();
             let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
             let mut video = video_track(&broadcast, &catalog, "video", 160).await?;
-            let generation = watch.start(&mut broadcast).await?;
+            let generation = watch.start(&route).await?;
             publish_frames(&mut video, 160).await?;
             watch
                 .until(|e| matches!(e, PlaybackEvent::Started { .. }))
@@ -163,7 +169,7 @@ async fn live_catalog_eof_and_withdrawal_keep_one_recovery_in_either_order() -> 
                 watch.announcement(ScreenAvailability::Withdrawn).await;
                 assert!(watch.frames.borrow().is_none());
             }
-            video.finish()?;
+            let _video = video.finish().await?;
             catalog.finish()?;
             while observer.next().await?.is_some() {}
             if !withdraw_first {
@@ -187,8 +193,7 @@ async fn live_catalog_eof_and_withdrawal_keep_one_recovery_in_either_order() -> 
             assert!(!watch.snapshot.can_watch("fixture", PATH));
             assert_eq!(watch.snapshot.media.phase(), MediaPhase::Idle);
 
-            let next = watch.origin.create_broadcast(PATH)?;
-            next.announce(Default::default())?;
+            let _next = watch.origin.route(PATH, Default::default())?;
             watch.announcement(ScreenAvailability::Available).await;
             assert!(watch.snapshot.media_owner.is_none());
             assert!(watch.snapshot.can_watch("fixture", PATH));
@@ -214,32 +219,33 @@ async fn live_catalog_eof_and_withdrawal_keep_one_recovery_in_either_order() -> 
 async fn rejected_only_track_recovers_in_the_same_watch_generation() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut watch = Watch::new();
-        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let route = watch.origin.route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
         let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
         let mut video = video_track(&broadcast, &catalog, "screen", 160).await?;
         let valid = catalog.snapshot().video.renditions["screen"].clone();
-        let incomplete = hang::catalog::VideoConfig::new("hvc1.1.6.L30.B0".parse::<hang::catalog::VideoCodec>()?);
-        catalog.mutate(|c| { c.video.renditions.insert("screen".into(), incomplete); })?;
+        let incomplete = incomplete_h264()?;
+        catalog.mutate(|c| { c.video.renditions.insert("screen".into(), incomplete); }, None)?;
         let generation = watch.start_relay(&broadcast);
         // Audio state gives each update a deterministic acknowledgement on the real owner.
         watch.until(|e| matches!(e, PlaybackEvent::Audio { snapshot, .. } if snapshot.phase == playback::AudioPhase::NoAudio)).await;
         catalog.mutate(|c| {
             c.video.renditions.get_mut("screen").unwrap().bitrate = Some(1_000_000);
             c.audio.renditions.insert("pcm".into(), hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 2));
-        })?;
+        }, None)?;
         watch.until(|e| matches!(e, PlaybackEvent::Audio { snapshot, .. } if snapshot.phase == playback::AudioPhase::Failed)).await;
         assert!(watch.frames.borrow().is_none());
-        catalog.mutate(|c| { c.video.renditions.insert("screen".into(), valid); })?;
+        catalog.mutate(|c| { c.video.renditions.insert("screen".into(), valid); }, None)?;
         publish_frames(&mut video, 160).await?;
         watch.until(|e| matches!(e, PlaybackEvent::Started { .. })).await;
         let frame = watch.frames.borrow().clone().unwrap();
         assert_eq!(frame.identity.view_generation, generation.value());
         assert_eq!(frame.identity.decoder_generation, 2);
         assert_eq!((frame.display_width, frame.display_height), (160, 96));
-        video.finish()?;
+        let _video = video.finish().await?;
         watch.until(|e| matches!(e, PlaybackEvent::VideoCleared { .. })).await;
         // Changing the advertised dimensions must not bring a finished track back.
-        catalog.mutate(|c| { c.video.renditions.get_mut("screen").unwrap().coded_width = Some(192); })?;
+        catalog.mutate(|c| { c.video.renditions.get_mut("screen").unwrap().coded_width = Some(192); }, None)?;
         let mut other = video_track(&broadcast, &catalog, "z-other", 192).await?;
         publish_frames(&mut other, 192).await?;
         watch.until(|e| matches!(e, PlaybackEvent::VideoChanged { width: 192, .. })).await;
@@ -255,7 +261,10 @@ async fn relay_removing_incomplete_track_reports_remaining_unsupported_offer() -
 {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut watch = Watch::new();
-        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
         let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
         let mut playing = video_track(&broadcast, &catalog, "playing", 160).await?;
         watch.start_relay(&broadcast);
@@ -263,22 +272,26 @@ async fn relay_removing_incomplete_track_reports_remaining_unsupported_offer() -
         watch
             .until(|e| matches!(e, PlaybackEvent::Started { .. }))
             .await;
-        let pending = hang::catalog::VideoConfig::new(
-            "hvc1.1.6.L30.B0".parse::<hang::catalog::VideoCodec>()?,
-        );
+        let pending = incomplete_h264()?;
         // An unrecognized codec is a definitively unsupported offer on every CI host.
         let unsupported = hang::catalog::VideoConfig::new("fixture-codec".to_owned());
-        catalog.mutate(|c| {
-            c.video.renditions.remove("playing");
-            c.video.renditions.insert("pending".into(), pending);
-            c.video.renditions.insert("unsupported".into(), unsupported);
-        })?;
+        catalog.mutate(
+            |c| {
+                c.video.renditions.remove("playing");
+                c.video.renditions.insert("pending".into(), pending);
+                c.video.renditions.insert("unsupported".into(), unsupported);
+            },
+            None,
+        )?;
         watch
             .until(|e| matches!(e, PlaybackEvent::VideoCleared { .. }))
             .await;
-        catalog.mutate(|c| {
-            c.video.renditions.remove("pending");
-        })?;
+        catalog.mutate(
+            |c| {
+                c.video.renditions.remove("pending");
+            },
+            None,
+        )?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Ended { .. }))
             .await;
@@ -302,24 +315,30 @@ async fn relay_video_eof_selects_the_alternative_without_a_new_catalog_update() 
 {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut watch = Watch::new();
-        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
         let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
         let mut first = video_track(&broadcast, &catalog, "first", 160).await?;
         let mut other = video_track(&broadcast, &catalog, "other", 192).await?;
         let mut disabled = video_config(128)?.probe().await?;
         disabled.enabled = false;
-        catalog.mutate(|catalog| {
-            catalog
-                .video
-                .renditions
-                .insert("middle-disabled".into(), disabled);
-        })?;
+        catalog.mutate(
+            |catalog| {
+                catalog
+                    .video
+                    .renditions
+                    .insert("middle-disabled".into(), disabled);
+            },
+            None,
+        )?;
         let generation = watch.start_relay(&broadcast);
         publish_frames(&mut first, 160).await?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Started { .. }))
             .await;
-        first.finish()?;
+        let _first = first.finish().await?;
         let announced = catalog.snapshot();
         assert!(announced.video.renditions.contains_key("first"));
         assert!(announced.video.renditions.contains_key("other"));
@@ -331,7 +350,7 @@ async fn relay_video_eof_selects_the_alternative_without_a_new_catalog_update() 
         let replacement = watch.frames.borrow().as_ref().unwrap().identity;
         assert_eq!(replacement.view_generation, generation.value());
         assert!(replacement.decoder_generation > 1);
-        other.finish()?;
+        let _other = other.finish().await?;
         catalog.finish()?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Ended { .. }))
@@ -347,15 +366,76 @@ async fn relay_video_eof_selects_the_alternative_without_a_new_catalog_update() 
 }
 
 #[tokio::test]
+async fn relay_can_replace_an_empty_track_before_and_after_playback_starts() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut watch = Watch::new();
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
+        let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        let empty = video_track(&broadcast, &catalog, "empty", 128).await?;
+        let generation = watch.start_relay(&broadcast);
+        let mut demand = empty.demand();
+        while !demand.wanted_changed().await? {}
+
+        // Keep both empty producers alive. Only the catalog can unblock these joins.
+        let mut first = video_track(&broadcast, &catalog, "first", 160).await?;
+        catalog.mutate(
+            |c| {
+                c.video.renditions.remove("empty");
+            },
+            None,
+        )?;
+        publish_frames(&mut first, 160).await?;
+        watch
+            .until(|e| matches!(e, PlaybackEvent::Started { .. }))
+            .await;
+        let first_id = watch.frames.borrow().as_ref().unwrap().identity;
+
+        let pending = video_track(&broadcast, &catalog, "pending", 128).await?;
+        catalog.mutate(
+            |c| {
+                c.video.renditions.remove("first");
+            },
+            None,
+        )?;
+        let mut demand = pending.demand();
+        while !demand.wanted_changed().await? {}
+        let mut next = video_track(&broadcast, &catalog, "next", 192).await?;
+        catalog.mutate(
+            |c| {
+                c.video.renditions.remove("pending");
+            },
+            None,
+        )?;
+        publish_frames(&mut next, 192).await?;
+        watch
+            .until(|e| matches!(e, PlaybackEvent::VideoChanged { width: 192, .. }))
+            .await;
+        let replacement = watch.frames.borrow().as_ref().unwrap().identity;
+        assert_eq!(replacement.view_generation, generation.value());
+        assert!(replacement.decoder_generation > first_id.decoder_generation);
+        stop_watch(&mut watch.snapshot, &mut watch.player, &watch.frames).await;
+        watch.directory.stop().await.map_err(anyhow::Error::msg)?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn catalog_eof_before_playable_video_and_observed_presentation_error_stay_failed()
 -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         for start_video in [false, true] {
             let mut watch = Watch::new();
-            let mut broadcast = watch.origin.create_broadcast(PATH)?;
+            let route = watch
+                .origin
+                .route(PATH, net::origin::RouteOptions::hidden())?;
+            let mut broadcast = route.broadcast().clone();
             let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
             let mut video = video_track(&broadcast, &catalog, "video", 160).await?;
-            watch.start(&mut broadcast).await?;
+            watch.start(&route).await?;
             if start_video {
                 publish_frames(&mut video, 160).await?;
                 watch
@@ -371,9 +451,10 @@ async fn catalog_eof_before_playable_video_and_observed_presentation_error_stay_
                     .unwrap()
                     .send_replace(Some("injected render failure".into()));
             } else {
-                video.demand().used().await?;
+                let mut demand = video.demand();
+                while !demand.wanted_changed().await? {}
             }
-            video.finish()?;
+            let _video = video.finish().await?;
             catalog.finish()?;
             watch
                 .until(|e| matches!(e, PlaybackEvent::Ended { .. }))
@@ -403,10 +484,13 @@ async fn catalog_eof_before_playable_video_and_observed_presentation_error_stay_
 async fn withdrawal_preserves_a_presentation_error_already_sent_by_the_ui() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut watch = Watch::new();
-        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
         let mut video = video_track(&broadcast, &catalog, "video", 160).await?;
-        let generation = watch.start(&mut broadcast).await?;
+        let generation = watch.start(&route).await?;
         publish_frames(&mut video, 160).await?;
         watch
             .until(|event| matches!(event, PlaybackEvent::Started { .. }))
@@ -444,21 +528,18 @@ async fn withdrawal_preserves_a_track_error_already_found_by_the_playback_task()
 -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut watch = Watch::new();
-        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
-        let track =
-            broadcast.create_track("screen", catalog.track_info(hang::catalog::PRIORITY.video))?;
-        let mut video = moq_video::encode::Producer::with_track(
-            track.clone(),
-            catalog.clone(),
-            video_config(160)?.probe().await?,
-        )?;
-        watch.start(&mut broadcast).await?;
+        let mut video = video_track(&broadcast, &catalog, "screen", 160).await?;
+        watch.start(&route).await?;
         publish_frames(&mut video, 160).await?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Started { .. }))
             .await;
-        track.abort(net::Error::Dropped)?;
+        drop(video);
         let terminal = loop {
             let event = watch.inbox.recv().await.unwrap();
             if let PlaybackEvent::Ended { result, .. } = event {
@@ -484,18 +565,22 @@ async fn withdrawal_preserves_a_track_error_already_found_by_the_playback_task()
 }
 
 #[tokio::test]
-async fn sdk_video_abort_withdraws_rendition_and_preserves_its_read_error() -> anyhow::Result<()> {
+async fn unfinished_video_drop_withdraws_rendition_and_preserves_its_read_error()
+-> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut watch = Watch::new();
-        let mut broadcast = watch.origin.create_broadcast(PATH)?;
+        let route = watch
+            .origin
+            .route(PATH, net::origin::RouteOptions::hidden())?;
+        let mut broadcast = route.broadcast().clone();
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
         let mut video = video_track(&broadcast, &catalog, "video", 160).await?;
-        watch.start(&mut broadcast).await?;
+        watch.start(&route).await?;
         publish_frames(&mut video, 160).await?;
         watch
             .until(|e| matches!(e, PlaybackEvent::Started { .. }))
             .await;
-        video.abort(net::Error::Dropped);
+        drop(video);
         assert!(catalog.snapshot().video.renditions.is_empty());
         watch
             .until(|e| matches!(e, PlaybackEvent::Ended { .. }))

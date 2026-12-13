@@ -77,10 +77,10 @@ impl EncoderRequirement {
     }
 
     #[cfg(target_os = "windows")]
-    fn kind(self) -> moq_video::encode::Kind {
+    fn backend(self) -> moq_video::encode::Backend {
         match self {
-            Self::Auto => moq_video::encode::Kind::Auto,
-            Self::HardwareOnly => moq_video::encode::Kind::Hardware,
+            Self::Auto => moq_video::encode::Backend::Auto,
+            Self::HardwareOnly => moq_video::encode::Backend::Hardware,
         }
     }
 }
@@ -145,28 +145,17 @@ impl PublicationFailure {
 }
 
 #[cfg(any(target_os = "windows", test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PublicationErrorKind {
-    EncoderBusy,
-    NoEncoder,
-    SourceUnavailable,
-    Other,
-}
-
-#[cfg(any(target_os = "windows", test))]
 fn classify_publication_failure(
     policy: VideoEncodingPolicy,
-    error: PublicationErrorKind,
+    error: &moq_video::Error,
 ) -> PublicationFailure {
     match (policy, error) {
-        (VideoEncodingPolicy::NativeQhdHardware, PublicationErrorKind::NoEncoder) => {
+        (VideoEncodingPolicy::NativeQhdHardware, moq_video::Error::NoEncoder(_)) => {
             PublicationFailure::NativeQhdUnavailable
         }
-        (_, PublicationErrorKind::EncoderBusy) => PublicationFailure::EncoderBusy,
-        (_, PublicationErrorKind::NoEncoder) => PublicationFailure::EncoderUnavailable,
-        (_, PublicationErrorKind::SourceUnavailable) => {
-            PublicationFailure::CaptureSourceUnavailable
-        }
+        (_, moq_video::Error::EncoderBusy(_)) => PublicationFailure::EncoderBusy,
+        (_, moq_video::Error::NoEncoder(_)) => PublicationFailure::EncoderUnavailable,
+        (_, moq_video::Error::SourceUnavailable(_)) => PublicationFailure::CaptureSourceUnavailable,
         _ => PublicationFailure::Unexpected,
     }
 }
@@ -534,11 +523,9 @@ pub(crate) struct PublicationInfo {
 
 pub(crate) struct Publication {
     #[cfg(any(target_os = "windows", test))]
-    broadcast: moq_net::broadcast::Producer,
+    route: moq_net::origin::Route,
     #[cfg(any(target_os = "windows", test))]
     catalog: moq_mux::catalog::Producer,
-    #[cfg(target_os = "windows")]
-    clock: moq_mux::Clock,
 }
 
 pub(crate) struct ReadyPublication {
@@ -577,12 +564,23 @@ impl ReadyPublication {
     ) -> Result<(), PublicationFailure> {
         #[cfg(target_os = "windows")]
         {
+            // Before the first poll there is no capture error to preserve. Do not
+            // start WGC or WASAPI when the owner has already stopped this share.
+            let mut stop = stop;
+            match stop.try_recv() {
+                Ok(()) => return self.publication.finish(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Ok(()),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            }
             let mut capture = moq_video::capture::Config::default();
             capture.source = self.source;
-            capture.framerate = Some(moq_video::Rate::new(30, 1).expect("valid frame rate"));
+            capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
 
-            let mut encode = moq_video::encode::Options::default();
-            encode.codec = match format {
+            let mut options = moq_video::encode::Capture::default();
+            options.capture = capture;
+            // Probe the source for the catalog, then release WGC between viewers.
+            options.on_demand = true;
+            options.codec = match format {
                 crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
                 crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
                 #[cfg(feature = "software-codecs")]
@@ -592,7 +590,7 @@ impl ReadyPublication {
                 #[cfg(feature = "software-codecs")]
                 crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
             };
-            encode.kind = self.plan.encoder.kind();
+            options.backend = self.plan.encoder.backend();
 
             tracing::info!(
                 video_policy = self.plan.policy.name(),
@@ -604,9 +602,6 @@ impl ReadyPublication {
                 "screen publication requested"
             );
 
-            let mut options = moq_video::encode::Capture::default();
-            options.capture = capture;
-            options.encode = encode;
             let video_error = |error: moq_video::Error| {
                 tracing::warn!(
                     video_policy = self.plan.policy.name(),
@@ -616,33 +611,28 @@ impl ReadyPublication {
                     %error,
                     "screen publication failed"
                 );
-                let error = match error {
-                    moq_video::Error::EncoderBusy(_) => PublicationErrorKind::EncoderBusy,
-                    moq_video::Error::NoEncoder(_) => PublicationErrorKind::NoEncoder,
-                    moq_video::Error::SourceUnavailable(_) => {
-                        PublicationErrorKind::SourceUnavailable
-                    }
-                    _ => PublicationErrorKind::Other,
-                };
-                classify_publication_failure(self.plan.policy, error)
+                classify_publication_failure(self.plan.policy, &error)
             };
-            let (control, driver) = moq_video::encode::Control::new(
-                self.publication.broadcast.clone(),
+            let (_observer, driver) = moq_video::encode::publish_capture(
+                self.publication.route.broadcast().clone(),
                 self.publication.catalog.clone(),
                 options,
             )
             .map_err(&video_error)?;
-            let broadcast = self.publication.broadcast.clone();
+            let broadcast = self.publication.route.broadcast().clone();
             let catalog = self.publication.catalog.clone();
-            let clock = self.publication.clock;
             let ready_catalog = catalog.clone();
+            let (stop_video, stopped) = tokio::sync::oneshot::channel();
             let video = async {
-                local_video::run(driver.run(), &ready_catalog, ready)
+                let capture = driver.run_until(async {
+                    let _ = stopped.await;
+                });
+                local_video::run(capture, &ready_catalog, ready)
                     .await
                     .map_err(video_error)
             };
             let audio = async move |stop| {
-                crate::audio::publish(broadcast, catalog, clock, generation, audio_updates, stop)
+                crate::audio::publish(broadcast, catalog, generation, audio_updates, stop)
                     .await
                     .map_err(|error| {
                         tracing::warn!(stage = "audio-publish", %error, "could not finish Opus audio");
@@ -650,7 +640,15 @@ impl ReadyPublication {
                     })
             };
             self.publication
-                .run_tracks(stop, move || drop(control), video, system_audio, audio)
+                .run_tracks(
+                    stop,
+                    move || {
+                        let _ = stop_video.send(());
+                    },
+                    video,
+                    system_audio,
+                    audio,
+                )
                 .await
         }
 
@@ -664,8 +662,16 @@ impl ReadyPublication {
 
 impl Publication {
     #[cfg(any(target_os = "windows", test))]
+    fn finish(mut self) -> Result<(), PublicationFailure> {
+        self.catalog.finish().map_err(|error| {
+            tracing::warn!(%error, "could not finish screen catalog");
+            PublicationFailure::Unexpected
+        })
+    }
+
+    #[cfg(any(target_os = "windows", test))]
     async fn run_tracks(
-        mut self,
+        self,
         stop: tokio::sync::oneshot::Receiver<()>,
         stop_video: impl FnOnce(),
         video: impl Future<Output = Result<(), PublicationFailure>>,
@@ -695,12 +701,7 @@ impl Publication {
         let ((stopping, video), audio) = tokio::join!(video, audio);
         let tracks = video.and(audio);
         if stopping {
-            let catalog = self.catalog.finish().map_err(|error| {
-                tracing::warn!(%error, "could not finish screen catalog");
-                PublicationFailure::Unexpected
-            });
-            self.broadcast.close();
-            return tracks.and(catalog);
+            return tracks.and(self.finish());
         }
         tracks
     }
@@ -755,19 +756,14 @@ impl Publication {
     pub(crate) fn prepare(origin: &moq_net::origin::Producer, path: &str) -> anyhow::Result<Self> {
         #[cfg(any(target_os = "windows", test))]
         {
-            let mut broadcast = origin.create_broadcast(path)?;
-            let clock = moq_mux::Clock::new();
+            let route = origin.route(path, moq_net::origin::RouteOptions::hidden())?;
+            let mut broadcast = route.broadcast().clone();
             let catalog = moq_mux::catalog::Producer::new(
                 &mut broadcast,
-                moq_mux::catalog::Config::default().with_clock(clock),
+                moq_mux::catalog::Config::default().with_clock(moq_mux::Clock::new()),
             )?;
-            broadcast.announce(moq_net::origin::Route::default())?;
-            Ok(Self {
-                broadcast,
-                catalog,
-                #[cfg(target_os = "windows")]
-                clock,
-            })
+            route.announce()?;
+            Ok(Self { route, catalog })
         }
 
         #[cfg(not(any(target_os = "windows", test)))]
@@ -853,8 +849,9 @@ impl Publication {
 #[cfg(any(target_os = "windows", test))]
 impl Drop for Publication {
     fn drop(&mut self) {
-        // Task cancellation and startup failure can bypass the normal track drain.
-        self.broadcast.close();
+        // Withdraw after a normal drain, or immediately on cancellation or startup failure.
+        self.route.withdraw();
+        self.route.broadcast().close();
     }
 }
 
@@ -1233,6 +1230,31 @@ mod tests {
     }
 
     #[test]
+    fn auto_busy_failure_is_retryable_only_for_the_current_publication() {
+        use crate::video_format::EncoderFailure;
+        let mut media = MediaSnapshot::default();
+        let generation = media.begin("peer-a").unwrap();
+        let busy = moq_video::Error::EncoderBusy("begin streaming".to_owned());
+        let failure = classify_publication_failure(VideoEncodingPolicy::Compatible, &busy);
+        assert_eq!(failure, PublicationFailure::EncoderBusy);
+        assert!(media.ended(generation, Err(failure)));
+        assert_eq!(
+            media.failed_encoder,
+            Some((generation, EncoderFailure::Busy))
+        );
+        let retry = media.begin("peer-a").unwrap();
+        assert_ne!(retry, generation);
+        assert!(!media.ended(generation, Err(failure)));
+        assert!(media.failed_encoder.is_none());
+        // Only a typed busy error is classified as retryable.
+        let other = moq_video::Error::Codec("encoder busy".to_owned());
+        assert_eq!(
+            classify_publication_failure(VideoEncodingPolicy::Compatible, &other),
+            PublicationFailure::Unexpected
+        );
+    }
+
+    #[test]
     fn native_qhd_runtime_failure_is_explicit_and_does_not_claim_fallback() {
         let message = PublicationFailure::NativeQhdUnavailable.message();
         assert!(message.contains("hardware encoder"));
@@ -1240,28 +1262,28 @@ mod tests {
         assert_eq!(
             classify_publication_failure(
                 VideoEncodingPolicy::NativeQhdHardware,
-                PublicationErrorKind::NoEncoder,
+                &moq_video::Error::NoEncoder("fixture".into()),
             ),
             PublicationFailure::NativeQhdUnavailable
         );
         assert_eq!(
             classify_publication_failure(
                 VideoEncodingPolicy::NativeQhdHardware,
-                PublicationErrorKind::Other,
+                &moq_video::Error::Codec("fixture".into()),
             ),
             PublicationFailure::Unexpected
         );
         assert_eq!(
             classify_publication_failure(
                 VideoEncodingPolicy::Compatible,
-                PublicationErrorKind::NoEncoder,
+                &moq_video::Error::NoEncoder("fixture".into()),
             ),
             PublicationFailure::EncoderUnavailable
         );
         assert_eq!(
             classify_publication_failure(
                 VideoEncodingPolicy::Compatible,
-                PublicationErrorKind::SourceUnavailable,
+                &moq_video::Error::SourceUnavailable("fixture".into()),
             ),
             PublicationFailure::CaptureSourceUnavailable
         );
@@ -1269,13 +1291,13 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn native_qhd_maps_to_the_moq_video_hardware_kind() {
+    fn native_qhd_maps_to_the_moq_video_hardware_backend() {
         let plan = VideoEncodingPolicy::NativeQhdHardware
             .resolve(PublicationInfo {
                 width: QHD_WIDTH,
                 height: QHD_HEIGHT,
             })
             .expect("native QHD plan");
-        assert_eq!(plan.encoder.kind(), moq_video::encode::Kind::Hardware);
+        assert_eq!(plan.encoder.backend(), moq_video::encode::Backend::Hardware);
     }
 }
