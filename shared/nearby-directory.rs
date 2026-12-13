@@ -65,6 +65,11 @@ impl Directory {
                     RouteKind::End | RouteKind::Offline => false,
                     _ => continue,
                 };
+                tracing::debug!(
+                    active,
+                    restart = event.kind == RouteKind::Restart,
+                    "Nearby screen route received"
+                );
                 let broadcast = if active {
                     match consumer.request(path.as_str(), identity.clone()).await {
                         Ok(broadcast) => Some(broadcast),
