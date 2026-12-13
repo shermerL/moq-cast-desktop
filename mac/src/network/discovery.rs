@@ -28,7 +28,7 @@ impl PeerRecord {
         }
     }
 
-    fn same_advertisement(&self, other: &Self) -> bool {
+    pub(super) fn same_advertisement(&self, other: &Self) -> bool {
         self.fingerprint == other.fingerprint
             && self.has_node == other.has_node
             && self.credential == other.credential
