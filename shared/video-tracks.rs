@@ -347,10 +347,44 @@ mod tests {
         check_software_retry("avc3.42001e", "openh264");
     }
 
-    #[cfg(feature = "software-codecs")]
+    #[cfg(all(feature = "software-codecs", target_os = "linux"))]
     #[test]
-    fn a_native_first_output_failure_retries_the_same_track_once() {
+    fn av1_nvdec_startup_failure_retries_the_same_track_in_software_once() {
         check_software_retry("av01.0.04M.08", "libaom");
+    }
+
+    #[cfg(all(
+        feature = "software-codecs",
+        any(target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn av1_software_startup_failure_does_not_retry_the_same_decoder() {
+        use moq_video::decode;
+
+        let screen = VideoConfig::new("av01.0.04M.08".parse::<VideoCodec>().unwrap());
+        // This SDK has no AV1 candidate for VideoToolbox or Media Foundation.
+        assert!(!decode::is_integrated(
+            decode::Codec::Av1,
+            &decode::Backend::Hardware
+        ));
+        let decoder = decode::Decoder::new(&screen, &decode::Config::new()).unwrap();
+        assert_eq!(decoder.name(), "libaom");
+
+        let mut video = Video::default();
+        video.renditions.insert("screen".into(), screen.clone());
+        let mut excluded = Exclusions::new();
+        reject_startup(&mut excluded, "screen", &screen, Some(decoder.name()), true);
+        assert!(matches!(
+            excluded.get("screen"),
+            Some(Exclusion::DecoderRejected)
+        ));
+        assert!(candidate(&video, Some("screen"), &excluded).is_none());
+        let h264 = VideoConfig::new("avc3.42001e".parse::<VideoCodec>().unwrap());
+        video.renditions.insert("other".into(), h264);
+        assert_eq!(
+            candidate(&video, Some("screen"), &excluded).unwrap().0,
+            "other"
+        );
     }
 
     fn check_software_retry(codec: &str, software: &str) {
@@ -370,7 +404,7 @@ mod tests {
         reject_startup(&mut excluded, "screen", &screen, Some(native), true);
         assert!(matches!(
             excluded.get("screen"),
-            Some(Exclusion::RetryWithSoftware(_))
+            Some(Exclusion::RetryWithSoftware(source)) if *source == native
         ));
         assert_eq!(
             candidate(&video, Some("screen"), &excluded).unwrap().0,
@@ -379,7 +413,7 @@ mod tests {
         refresh(&mut excluded, &video, &video);
         assert!(matches!(
             excluded.get("screen"),
-            Some(Exclusion::RetryWithSoftware(_))
+            Some(Exclusion::RetryWithSoftware(source)) if *source == native
         ));
         reject_startup(&mut excluded, "screen", &screen, Some(software), true);
         assert_eq!(
