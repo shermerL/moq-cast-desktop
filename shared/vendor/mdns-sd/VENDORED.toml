@@ -1,9 +1,12 @@
 name = "mdns-sd"
-version = "0.21.4"
-registry_sha256 = "1067efe2aadc6967f84c95977dca910e98f3edfd6403efc8fa8508d289ce012d"
+version = "0.22.0"
+registry_sha256 = "9aaf7ecb589a3bb5e9642c3e5f79e1e54a8ea8c1c48bc9975c39d77fa640764c"
 repository = "https://github.com/keepsimple1/mdns-sd"
-upstream_commit = "38395fcaf469f59f842485e24a3e62c2752a4c1a"
+upstream_commit = "1de5aaf636d8d951d6a70ce195e961bfaa8622df"
 license = "Apache-2.0 OR MIT"
 
-# Desktop issue #69. Keep this override until the upstream responder answers
-# subtype PTR queries under the queried owner and the cold-browse tests pass.
+# Desktop #69. Backport the PTR response fix in keepsimple1/mdns-sd#577
+# (f9b0f0a02a79e14b8f13e94a8d997cf5326e32ae) for upstream #575.
+# Match 0.22.0's PTR-only responder. The later ANY and QCLASS changes
+# are not part of this backport. Keep the override until the selected
+# upstream version includes the fix and passes the subtype packet tests.

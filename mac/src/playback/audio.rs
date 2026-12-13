@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hang::catalog::Reference;
 use tokio::sync::{OnceCell, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -14,7 +15,6 @@ pub(super) const LIVE_EDGE_BUDGET: Duration = Duration::from_millis(80);
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Identity {
     track: String,
-    broadcast: Option<moq_net::path::RelativeOwned>,
     codec: hang::catalog::AudioCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -52,6 +52,7 @@ impl PartialEq for Selection {
 
 impl Selection {
     pub(super) fn from_catalog(mut audio: hang::catalog::Audio, preferred: Option<&str>) -> Self {
+        audio.renditions.retain(|_, config| config.enabled);
         if audio.renditions.is_empty() {
             return Self::NotPublished;
         }
@@ -71,8 +72,7 @@ impl Selection {
             });
         selected.map_or(Self::Unsupported, |(name, config)| {
             let identity = Identity {
-                track: name.clone(),
-                broadcast: config.broadcast.clone(),
+                track: config.track(&name).to_owned(),
                 codec: config.codec.clone(),
                 description: config.description.as_deref().map(<[u8]>::to_vec),
                 container: config.container.clone(),
@@ -103,7 +103,7 @@ fn decode_config() -> moq_audio::decode::Options {
     let mut options = moq_audio::decode::Options::new();
     options.start = moq_audio::decode::Start::Latest;
     options.output.format = moq_audio::Format::F32;
-    options.max_delay = LIVE_EDGE_BUDGET;
+    options.delay.max = Some(LIVE_EDGE_BUDGET);
     options
 }
 
@@ -173,6 +173,7 @@ struct OutputClock {
     generation: u64,
     lease: Option<AudioLease>,
     dropped: bool,
+    ended_at: Option<moq_net::Timestamp>,
 }
 
 impl OutputClock {
@@ -183,7 +184,25 @@ impl OutputClock {
             generation,
             lease,
             dropped: false,
+            ended_at: None,
         }
+    }
+
+    fn discontinuity(&mut self) {
+        self.lease.take();
+    }
+
+    fn end_span(&mut self, end: moq_net::Timestamp) {
+        self.discontinuity();
+        self.ended_at = Some(end);
+    }
+
+    fn resume_at(&mut self, start: moq_net::Timestamp) -> bool {
+        if self.ended_at.is_none_or(|end| start < end) {
+            return false;
+        }
+        self.ended_at = None;
+        true
     }
 
     fn observe_write(
@@ -193,17 +212,21 @@ impl OutputClock {
         dropped_sample_frames: usize,
     ) -> bool {
         if dropped_sample_frames > 0 {
-            self.lease.take();
+            self.discontinuity();
             self.dropped = true;
             return false;
         }
-        if accepted_sample_frames == 0 {
+        // The previous encoder may drain PCM after End. Keep playing it
+        // without letting it steer video across the declared silence.
+        if self.ended_at.is_some() || accepted_sample_frames == 0 {
             return false;
         }
-        if self.dropped {
-            if !buffered_before.is_zero() {
-                return false;
-            }
+        // Only lost sink writes require draining. After a wire gap the
+        // buffered duration can still include normal device latency.
+        if self.dropped && !buffered_before.is_zero() {
+            return false;
+        }
+        if self.lease.is_none() {
             // The playback owner awaits this task's stop before replacing its generation.
             self.lease = Some(self.media.audio(self.generation));
             self.dropped = false;
@@ -467,7 +490,21 @@ async fn run(
     let chunk = (sample_rate as usize * stride).max(stride);
     loop {
         let frame = match playback.consumer.read().await {
-            Ok(Some(frame)) => frame,
+            Ok(Some(moq_audio::decode::Read::Frame(frame))) => frame,
+            Ok(Some(event)) => {
+                // The track may resume after a gap or an encoder boundary.
+                tracing::debug!(?event, "remote audio timeline changed");
+                if let moq_audio::decode::Read::End { end, .. } = event {
+                    playback.sink.silence();
+                    clock.end_span(end);
+                } else {
+                    clock.discontinuity();
+                }
+                expected_end = None;
+                anchored = false;
+                discontinuity_reported = false;
+                continue;
+            }
             Ok(None) => {
                 events
                     .send(failed_snapshot(
@@ -507,6 +544,17 @@ async fn run(
             }
         };
 
+        let Ok(start) = Duration::try_from(frame.timestamp) else {
+            events
+                .send(failed_snapshot(
+                    &playback,
+                    &name,
+                    &codec,
+                    "Remote audio has no presentation time. Video is continuing.",
+                ))
+                .await;
+            return;
+        };
         if !decoded {
             decoded = true;
             tracing::info!(
@@ -514,15 +562,18 @@ async fn run(
                 track = %name,
                 audio_generation = events.generation,
                 pcm_bytes = frame.data.len(),
-                timestamp_us = frame.timestamp.as_micros() as u64,
+                timestamp_us = start.as_micros() as u64,
                 "first remote PCM frame decoded"
             );
             events
                 .send(playback.snapshot(AudioPhase::PcmDecoded, &name, &codec))
                 .await;
         }
-        let start = sync::timestamp(frame.timestamp);
-        let end = sync::pcm_frame_end(frame.timestamp, frame.data.len(), sample_rate, channels);
+        if clock.resume_at(frame.timestamp) {
+            playback.sink.resume();
+            expected_end = None;
+        }
+        let end = sync::pcm_frame_end(start, frame.data.len(), sample_rate, channels);
         if let Some(expected) = expected_end
             && !discontinuity_reported
         {
@@ -674,6 +725,80 @@ mod tests {
     }
 
     #[test]
+    fn only_the_new_encoder_can_restore_the_clock_after_an_end() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let now = Instant::now();
+        let buffered = Duration::from_millis(5);
+        let end = moq_net::Timestamp::from_micros(20_000).unwrap();
+        assert!(clock.anchor(Duration::from_millis(10), buffered, now));
+        clock.end_span(end);
+        assert!(media.audio_anchor().is_none());
+        assert!(!clock.resume_at(moq_net::Timestamp::from_micros(19_999).unwrap()));
+        assert!(!clock.observe_write(Duration::ZERO, 480, 0));
+        assert!(!clock.anchor(Duration::from_millis(20), buffered, now));
+        assert!(clock.resume_at(end));
+        assert!(!clock.resume_at(end));
+        assert!(clock.observe_write(buffered, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(30), buffered, now));
+        assert!(media.audio_anchor().is_some());
+    }
+
+    #[test]
+    fn gap_after_end_resumes_audio_master_with_device_latency() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let now = Instant::now();
+        let latency = Duration::from_millis(5);
+        let end = moq_net::Timestamp::from_micros(20_000).unwrap();
+        assert!(clock.anchor(Duration::from_millis(10), latency, now));
+        clock.end_span(end);
+        clock.discontinuity();
+        assert!(!clock.resume_at(moq_net::Timestamp::from_micros(19_999).unwrap()));
+        assert!(!clock.observe_write(latency, 48, 0));
+        assert!(media.audio_anchor().is_none());
+
+        assert!(clock.resume_at(moq_net::Timestamp::from_micros(80_000).unwrap()));
+        assert!(!clock.observe_write(latency, 0, 0));
+        assert!(media.audio_anchor().is_none());
+        assert!(clock.observe_write(latency, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(90), latency, now));
+        assert_eq!(
+            media.audio_anchor().unwrap().now_at(now),
+            Duration::from_millis(85)
+        );
+    }
+
+    #[test]
+    fn gap_invalidates_the_anchor_but_does_not_drop_pcm() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let now = Instant::now();
+        let latency = Duration::from_millis(5);
+        assert!(clock.anchor(Duration::from_millis(10), latency, now));
+        clock.discontinuity();
+        assert!(media.audio_anchor().is_none());
+        assert!(clock.observe_write(latency, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(90), latency, now));
+    }
+
+    #[test]
+    fn gap_after_end_cannot_clear_a_real_sink_drop() {
+        let media = Arc::new(MediaClock::default());
+        let mut clock = OutputClock::new(media.clone(), 1);
+        let latency = Duration::from_millis(5);
+        let end = moq_net::Timestamp::from_micros(20_000).unwrap();
+        clock.end_span(end);
+        assert!(!clock.observe_write(latency, 240, 240));
+        clock.discontinuity();
+        assert!(clock.resume_at(end));
+        assert!(!clock.observe_write(latency, 480, 0));
+        assert!(media.audio_anchor().is_none());
+        assert!(clock.observe_write(Duration::ZERO, 480, 0));
+        assert!(clock.anchor(Duration::from_millis(40), latency, Instant::now()));
+    }
+
+    #[test]
     fn sink_drop_revokes_audio_master_until_the_output_queue_drains() {
         let media = Arc::new(MediaClock::default());
         let mut clock = OutputClock::new(media.clone(), 1);
@@ -727,12 +852,32 @@ mod tests {
     }
 
     #[test]
+    fn rejects_opus_in_an_external_broadcast() {
+        let mut audio = hang::catalog::Audio::default();
+        let mut config =
+            hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+        config.broadcast = Some(moq_net::path::Relative::new("./audio").unwrap());
+        audio.renditions.insert("audio".into(), config);
+
+        assert_eq!(
+            Selection::from_catalog(audio.clone(), None),
+            Selection::Unsupported
+        );
+        assert_eq!(
+            Selection::from_catalog(audio, Some("audio")),
+            Selection::Unsupported
+        );
+    }
+
+    #[test]
     fn decode_policy_uses_f32_and_live_edge_freshness_budget() {
         let config = decode_config();
 
         assert_eq!(config.output.format, moq_audio::Format::F32);
         assert!(matches!(config.start, moq_audio::decode::Start::Latest));
-        assert_eq!(config.max_delay, Duration::from_millis(80));
+        assert_eq!(config.delay.max, Some(Duration::from_millis(80)));
+        assert_eq!(config.delay.min, None);
+        assert!(config.estimate);
     }
 
     #[test]

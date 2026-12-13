@@ -17,7 +17,7 @@ pub(super) fn remote_audio_decode_config() -> moq_audio::decode::Options {
     let mut options = moq_audio::decode::Options::new();
     options.output.format = moq_audio::Format::F32;
     options.start = moq_audio::decode::Start::Latest;
-    options.max_delay = REMOTE_AUDIO_LIVE_EDGE_BUDGET;
+    options.delay.max = Some(REMOTE_AUDIO_LIVE_EDGE_BUDGET);
     options
 }
 
@@ -39,6 +39,6 @@ mod tests {
 
         assert_eq!(config.output.format, moq_audio::Format::F32);
         assert!(matches!(config.start, moq_audio::decode::Start::Latest));
-        assert_eq!(config.max_delay, REMOTE_AUDIO_LIVE_EDGE_BUDGET);
+        assert_eq!(config.delay.max, Some(REMOTE_AUDIO_LIVE_EDGE_BUDGET));
     }
 }

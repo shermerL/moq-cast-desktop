@@ -169,6 +169,24 @@ async fn exercise_publication_owner() {
 }
 
 #[tokio::test]
+async fn queued_stop_reaches_the_publisher_before_its_first_poll() {
+    let (events, mut receiver) = mpsc::channel(1);
+    let mut owner = PublicationOwner::default();
+    owner.start(
+        Session::publish(1, Source::Window, false),
+        |mut stop| async move {
+            stop.try_recv()
+                .expect("capture would have opened before stop");
+            Ok(())
+        },
+        events,
+    );
+    // On the current-thread runtime there has been no yield to the publisher.
+    owner.stop(PublicationShutdown::StopSharing).await.unwrap();
+    assert!(receiver.recv().await.is_none());
+}
+
+#[tokio::test]
 async fn normal_stop_waits_for_the_running_publisher_to_finish() {
     let (events, _) = mpsc::channel(1);
     let (draining, started_drain) = oneshot::channel();

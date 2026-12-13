@@ -1,5 +1,5 @@
 //! Select enabled in-broadcast renditions. Keep a working track on catalog updates.
-use hang::catalog::{Video, VideoCodec, VideoConfig};
+use hang::catalog::{Reference, Video, VideoCodec, VideoConfig};
 use moq_mux::catalog::{Consumer, Stream};
 use moqcast_diagnostics::media::WatchSource;
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,11 +25,15 @@ impl WatchCatalog {
     pub(crate) async fn next(
         &mut self,
     ) -> moq_mux::Result<Option<moq_mux::catalog::hang::Catalog>> {
-        let mut update = self.stream.next().await?;
-        if let Some(catalog) = &mut update {
-            self.tracks.apply(&mut catalog.video);
-        }
-        Ok(update)
+        let Some(update) = self.stream.next().await? else {
+            return Ok(None);
+        };
+        // Select from the latest received snapshot. Its group key on older
+        // links is unscaled and cannot be used as a media presentation time.
+        tracing::trace!(catalog_at = ?update.at, "received watch catalog");
+        let mut catalog = update.value;
+        self.tracks.apply(&mut catalog.video);
+        Ok(Some(catalog))
     }
 }
 
@@ -73,23 +77,25 @@ pub(crate) type Exclusions = BTreeMap<String, Exclusion>;
 /// EOF belongs to the track. A decoder refusal belongs to its input configuration.
 pub(crate) fn refresh(excluded: &mut Exclusions, previous: &Video, next: &Video) {
     excluded.retain(|name, cause| {
-        let Some(new) = next.renditions.get(name) else {
+        let (Some(old), Some(new)) = (previous.renditions.get(name), next.renditions.get(name))
+        else {
             return false;
         };
+        // The catalog ID can survive a move to another underlying track.
+        if old.track(name) != new.track(name) || old.broadcast != new.broadcast {
+            return false;
+        }
         match cause {
             Exclusion::TrackEnded => true,
             Exclusion::DecoderRejected
             | Exclusion::AwaitingDescription
             | Exclusion::RetryWithSoftware(_) => {
                 new.enabled
-                    && previous.renditions.get(name).is_some_and(|old| {
-                        old.codec == new.codec
-                            && old.description == new.description
-                            && old.coded_width == new.coded_width
-                            && old.coded_height == new.coded_height
-                            && old.container == new.container
-                            && old.broadcast == new.broadcast
-                    })
+                    && old.codec == new.codec
+                    && old.description == new.description
+                    && old.coded_width == new.coded_width
+                    && old.coded_height == new.coded_height
+                    && old.container == new.container
             }
         }
     });
@@ -179,7 +185,8 @@ pub(crate) fn incompatible(video: &Video, excluded: &Exclusions) -> Option<Unsup
 pub(crate) fn decoder_rejected(error: &moq_video::Error) -> bool {
     matches!(
         error,
-        moq_video::Error::NoDecoder(_)
+        moq_video::Error::UnsupportedConfig(_)
+            | moq_video::Error::NoDecoder(_)
             | moq_video::Error::UnsupportedCodec(_)
             | moq_video::Error::Codec(_)
     )
@@ -254,7 +261,7 @@ pub(crate) async fn open<'a>(
         if let Some(Exclusion::RetryWithSoftware(decoder)) = excluded.get(name) {
             tracing::warn!(target: "moq_video::decode::backend", parent: &session.decoder_span(), decoder = *decoder, fallback_reason = "hardware_startup_failed",
                 codec = %config.codec, "retrying the same rendition with a software decoder");
-            selected.decoder.kind = moq_video::decode::Kind::Software;
+            selected.decoder.backend = moq_video::decode::Backend::Software;
         }
         match moq_video::decode::Consumer::new(broadcast, config, name.clone(), selected)
             .instrument(session.decoder_span())
@@ -270,7 +277,9 @@ pub(crate) async fn open<'a>(
                     excluded,
                     name,
                     config,
-                    matches!(error, moq_video::Error::Codec(_)),
+                    matches!(error, moq_video::Error::Codec(_))
+                        || (matches!(error, moq_video::Error::UnsupportedConfig(_))
+                            && matches!(config.container, hang::catalog::Container::Cmaf { .. })),
                 );
                 let detail = anyhow::anyhow!("Could not decode {}: {error}", config.codec);
                 if matches!(error, moq_video::Error::Codec(_)) {
@@ -333,13 +342,56 @@ mod tests {
         assert_eq!(video.renditions["screen"].codec, h264.codec);
     }
 
-    #[cfg(feature = "software-codecs")]
     #[test]
-    fn a_native_first_output_failure_retries_the_same_track_once() {
+    fn h264_startup_failure_retries_the_same_track_in_software_once() {
+        check_software_retry("avc3.42001e", "openh264");
+    }
+
+    #[cfg(all(feature = "software-codecs", target_os = "linux"))]
+    #[test]
+    fn av1_nvdec_startup_failure_retries_the_same_track_in_software_once() {
+        check_software_retry("av01.0.04M.08", "libaom");
+    }
+
+    #[cfg(all(
+        feature = "software-codecs",
+        any(target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn av1_software_startup_failure_does_not_retry_the_same_decoder() {
+        use moq_video::decode;
+
+        let screen = VideoConfig::new("av01.0.04M.08".parse::<VideoCodec>().unwrap());
+        // This SDK has no AV1 candidate for VideoToolbox or Media Foundation.
+        assert!(!decode::is_integrated(
+            decode::Codec::Av1,
+            &decode::Backend::Hardware
+        ));
+        let decoder = decode::Decoder::new(&screen, &decode::Config::new()).unwrap();
+        assert_eq!(decoder.name(), "libaom");
+
         let mut video = Video::default();
-        let av1 = VideoConfig::new("av01.0.04M.08".parse::<VideoCodec>().unwrap());
+        video.renditions.insert("screen".into(), screen.clone());
+        let mut excluded = Exclusions::new();
+        reject_startup(&mut excluded, "screen", &screen, Some(decoder.name()), true);
+        assert!(matches!(
+            excluded.get("screen"),
+            Some(Exclusion::DecoderRejected)
+        ));
+        assert!(candidate(&video, Some("screen"), &excluded).is_none());
         let h264 = VideoConfig::new("avc3.42001e".parse::<VideoCodec>().unwrap());
-        video.renditions.insert("screen".into(), av1.clone());
+        video.renditions.insert("other".into(), h264);
+        assert_eq!(
+            candidate(&video, Some("screen"), &excluded).unwrap().0,
+            "other"
+        );
+    }
+
+    fn check_software_retry(codec: &str, software: &str) {
+        let mut video = Video::default();
+        let screen = VideoConfig::new(codec.parse::<VideoCodec>().unwrap());
+        let h264 = VideoConfig::new("avc3.42001e".parse::<VideoCodec>().unwrap());
+        video.renditions.insert("screen".into(), screen.clone());
         video.renditions.insert("other".into(), h264);
         let native = if cfg!(target_os = "windows") {
             "mediafoundation"
@@ -349,10 +401,10 @@ mod tests {
             "nvdec"
         };
         let mut excluded = Exclusions::new();
-        reject_startup(&mut excluded, "screen", &av1, Some(native), true);
+        reject_startup(&mut excluded, "screen", &screen, Some(native), true);
         assert!(matches!(
             excluded.get("screen"),
-            Some(Exclusion::RetryWithSoftware(_))
+            Some(Exclusion::RetryWithSoftware(source)) if *source == native
         ));
         assert_eq!(
             candidate(&video, Some("screen"), &excluded).unwrap().0,
@@ -361,9 +413,9 @@ mod tests {
         refresh(&mut excluded, &video, &video);
         assert!(matches!(
             excluded.get("screen"),
-            Some(Exclusion::RetryWithSoftware(_))
+            Some(Exclusion::RetryWithSoftware(source)) if *source == native
         ));
-        reject_startup(&mut excluded, "screen", &av1, Some("libaom"), true);
+        reject_startup(&mut excluded, "screen", &screen, Some(software), true);
         assert_eq!(
             candidate(&video, Some("screen"), &excluded).unwrap().0,
             "other"
@@ -418,6 +470,23 @@ mod tests {
         assert_eq!(watch_error(data_error), "invalid bitstream");
         excluded.insert("B".to_owned(), Exclusion::TrackEnded);
         assert!(incompatible(&next, &excluded).is_none());
+    }
+
+    #[test]
+    fn eof_is_bound_to_the_effective_track_not_just_the_catalog_id() {
+        let mut video = Video::default();
+        let config = VideoConfig::new("avc3.42001e".parse::<VideoCodec>().unwrap());
+        video.renditions.insert("screen".into(), config);
+        let mut excluded = Exclusions::from([("screen".into(), Exclusion::TrackEnded)]);
+        let mut updated = video.clone();
+        updated.renditions.get_mut("screen").unwrap().track = Some("screen".into());
+        refresh(&mut excluded, &video, &updated);
+        assert!(candidate(&updated, None, &excluded).is_none());
+        updated.renditions.get_mut("screen").unwrap().track = Some("screen/1".into());
+        refresh(&mut excluded, &video, &updated);
+        let (id, config) = candidate(&updated, None, &excluded).unwrap();
+        assert_eq!(id, "screen");
+        assert_eq!(config.track(id), "screen/1");
     }
 
     #[test]

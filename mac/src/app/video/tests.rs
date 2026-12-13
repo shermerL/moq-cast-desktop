@@ -15,8 +15,11 @@ fn frame(width: u32, height: u32, generation: u64, decoder: u64, sequence: u64) 
     data.extend(vec![128; size.pixels() as usize / 2]);
     Frame::from_video(
         moq_video::Frame::new(
-            Surface::I420(I420::new(size, data).unwrap().with_color(Color::Bt601Full)),
             Timestamp::ZERO,
+            Surface::I420(I420::new(size, data).unwrap().with_color(Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT601
+            })),
         ),
         FrameIdentity {
             view_generation: generation,
@@ -194,14 +197,21 @@ async fn gpu_presentation_preserves_orientation_color_resize_and_restart() {
         }
     }
     for color in [
-        Color::Bt601Full,
-        Color::Bt601Limited,
-        Color::Bt709Full,
-        Color::Bt709Limited,
+        Color {
+            range: moq_video::color::Range::Full,
+            ..Color::BT601
+        },
+        Color::BT601,
+        Color {
+            range: moq_video::color::Range::Full,
+            ..Color::BT709
+        },
+        Color::BT709,
     ] {
         seq += 1;
         let f = Frame::from_video(
             moq_video::Frame::new(
+                Timestamp::ZERO,
                 Surface::I420(
                     I420::new(
                         Size::new(4, 2),
@@ -210,7 +220,6 @@ async fn gpu_presentation_preserves_orientation_color_resize_and_restart() {
                     .unwrap()
                     .with_color(color),
                 ),
-                Timestamp::ZERO,
             ),
             FrameIdentity {
                 view_generation: 1,
@@ -356,20 +365,30 @@ async fn readback(
 }
 
 fn native_frames(size: Size) -> Vec<Frame> {
-    use moq_video::{Rate, decode, encode};
-    let mut config = encode::Config::new(size.width, size.height, Rate::new(30, 1).unwrap());
-    config.kind = encode::Kind::Software;
+    use moq_video::{FrameRate, decode, encode};
+    let mut config = encode::Config::new(size.width, size.height, FrameRate::new(30, 1).unwrap());
+    config.backend = encode::Backend::Software;
     let mut encoder = encode::Encoder::new(&config).unwrap();
     let catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-        inline: true,
+        in_band: true,
         profile: 0x42,
         constraints: 0,
         level: 0x33,
     });
     let mut config = decode::Config::new();
-    config.kind = decode::Kind::Named("videotoolbox".into());
+    config.backend = decode::Backend::Named("videotoolbox".into());
     let mut decoder = decode::Decoder::new(&catalog, &config).unwrap();
     let mut out = Vec::new();
+    let mut decode_packets = |encoder: &mut encode::Encoder| {
+        while let Some(packet) = encoder.receive().unwrap() {
+            decoder
+                .decode(&packet.payload, packet.timestamp, packet.keyframe)
+                .unwrap();
+            while let Some(frame) = decoder.receive().unwrap() {
+                out.push(frame);
+            }
+        }
+    };
     for i in 0..8u64 {
         let color = [40 + i as u8 * 8, 120, 200 - i as u8 * 8, 255];
         let rgba: Vec<u8> = color
@@ -378,26 +397,19 @@ fn native_frames(size: Size) -> Vec<Frame> {
             .take(size.pixels() as usize * 4)
             .collect();
         let input = moq_video::Frame::new(
-            Surface::rgba(&rgba, size).unwrap(),
             Timestamp::from_micros(i * 33_333).unwrap(),
+            Surface::rgba(&rgba, size).unwrap(),
         );
         encoder.cut().unwrap();
-        for packet in encoder.encode(&input).unwrap() {
-            out.extend(
-                decoder
-                    .decode(&packet.payload, packet.timestamp, true)
-                    .unwrap(),
-            );
-        }
+        encoder.encode(&input).unwrap();
+        decode_packets(&mut encoder);
     }
-    for packet in encoder.finish().unwrap() {
-        out.extend(
-            decoder
-                .decode(&packet.payload, packet.timestamp, true)
-                .unwrap(),
-        );
+    encoder.flush().unwrap();
+    decode_packets(&mut encoder);
+    decoder.flush().unwrap();
+    while let Some(frame) = decoder.receive().unwrap() {
+        out.push(frame);
     }
-    out.extend(decoder.flush().unwrap());
     assert_eq!(out.len(), 8);
     out.into_iter()
         .enumerate()
@@ -430,7 +442,6 @@ async fn gpu_native_decode_survives_decoder_drop_and_frame_reuse() {
         let frames = native_frames(size);
         let output = target(&state, size.width, size.height);
         let mut reference_config = render::Config::new();
-        reference_config.zero_copy = false;
         reference_config.usage = wgpu::TextureUsages::COPY_SRC;
         let mut reference =
             render::Renderer::new(&state.device, &state.queue, reference_config).unwrap();
@@ -582,8 +593,8 @@ async fn gpu_presenter_handles_window_surface_formats_without_double_gamma() {
         let mut p = Presenter::new(state.clone());
         let size = Size::new(4, 4);
         let video = moq_video::Frame::new(
-            Surface::rgba(&[40, 120, 200, 255].repeat(16), size).unwrap(),
             Timestamp::ZERO,
+            Surface::rgba(&[40, 120, 200, 255].repeat(16), size).unwrap(),
         );
         let f = Frame::from_video(
             video,
@@ -619,8 +630,8 @@ async fn gpu_reused_output_preserves_queued_draws_without_cpu_waits() {
     {
         let mut f = frame(4, 4, 1, 1, i as u64 + 1);
         f.video = moq_video::Frame::new(
-            Surface::rgba(&rgba.repeat(16), Size::new(4, 4)).unwrap(),
             Timestamp::ZERO,
+            Surface::rgba(&rgba.repeat(16), Size::new(4, 4)).unwrap(),
         );
         presenter.update(Some(1), Some(&f)).unwrap();
         let output = target(&state, 4, 4);

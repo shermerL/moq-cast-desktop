@@ -16,6 +16,8 @@ pub(crate) struct Advertisement {
 
 #[derive(Debug, Error)]
 pub(crate) enum StartError {
+    #[error("listener did not bind a QUIC address")]
+    MissingAddress,
     #[error("listener did not provide a certificate fingerprint")]
     MissingFingerprint,
     #[error(transparent)]
@@ -50,7 +52,7 @@ pub(crate) fn bind(bind: SocketAddr) -> Result<BoundServer, StartError> {
     config.bind = Some(moq_tokio::listen::Bind::Addr(bind));
     config.tls.generate = vec!["moq-cast-macos".to_owned()];
     let server = config.init(moq_tokio::quic::Config::default())?;
-    let addr = server.local_addr()?;
+    let addr = server.local_addr().ok_or(StartError::MissingAddress)?;
     let fingerprint = server
         .certificates()
         .fingerprints()
@@ -69,7 +71,7 @@ pub(super) async fn accept(
     origins: SessionOrigins,
 ) -> Result<moq_net::Session, AcceptError> {
     if !authorized(request.path(), credential) {
-        request.reject(moq_tokio::server::Reject::Forbidden).await?;
+        request.reject(moq_net::SessionError::Unauthorized);
         return Err(AcceptError::Unauthorized);
     }
 
@@ -96,8 +98,11 @@ pub(super) async fn run_listener(
             biased;
             _ = &mut shutdown => break false,
             request = listener.accept() => match request {
-                Some(request) => request,
-                None => break true,
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(stage = "transport", %error, "Nearby listener stopped");
+                    break true;
+                }
             },
         };
         inbound_id = inbound_id.saturating_add(1);

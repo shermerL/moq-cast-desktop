@@ -23,8 +23,8 @@ moqcast-lan-state = { path = "../shared/lan-state" }
 anyhow = "1"
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wayland", "wgpu", "x11"] }
 gethostname = "1.1.0"
-moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }
-moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false, features = ["aws-lc-rs", "mdns", "noq"] }
+moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
+moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false }
 moqcast-diagnostics = { path = "../shared/diagnostics" }
 moqcast-playback-stats = { path = "../shared/playback-stats" }
 moqcast-ui = { path = "../shared/ui" }
@@ -36,9 +36,9 @@ tracing = "0.1"
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-hang = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }
-moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51", default-features = false, features = ["playback"] }
-moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "f8215bc47199b48512d805ae9fc710cc6586de51" }
+hang = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
+moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false, features = ["playback"] }
+moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
 moq-video = { path = "vendor/moq-video", default-features = false, features = ["capture", "nvidia", "openh264", "pipewire"] }
 pipewire = "0.10"
 
@@ -49,6 +49,7 @@ zip = { version = "8.6.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 futures-lite = "2"
+kio = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["runtime"] }
 zbus = { version = "5", default-features = false }
 
 [build-dependencies]

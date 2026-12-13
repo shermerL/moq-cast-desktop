@@ -124,30 +124,26 @@ impl Drop for AudioLease {
     }
 }
 
-pub(super) fn timestamp(timestamp: moq_net::Timestamp) -> Duration {
-    timestamp_from_micros(timestamp.as_micros())
-}
-
 fn timestamp_from_micros(micros: u128) -> Duration {
     Duration::from_micros(micros.min(u128::from(u64::MAX)) as u64)
 }
 
 pub(super) fn pcm_frame_end(
-    frame_timestamp: moq_net::Timestamp,
+    frame_timestamp: Duration,
     bytes: usize,
     sample_rate: u32,
     channels: u32,
 ) -> Duration {
     let stride = u128::from(channels).saturating_mul(size_of::<f32>() as u128);
     if stride == 0 || sample_rate == 0 {
-        return timestamp(frame_timestamp);
+        return frame_timestamp;
     }
     let samples = (bytes as u128) / stride;
     let micros = samples
         .saturating_mul(1_000_000)
         .checked_div(u128::from(sample_rate))
         .unwrap_or_default();
-    timestamp(frame_timestamp).saturating_add(timestamp_from_micros(micros))
+    frame_timestamp.saturating_add(timestamp_from_micros(micros))
 }
 
 struct Scheduled<T> {
@@ -338,7 +334,7 @@ mod tests {
     fn audio_position_is_wire_frame_end_less_buffered_output() {
         let wire = moq_net::Timestamp::from_micros(1_000_000).expect("wire timestamp");
         let ten_ms_stereo_f32 = 480 * 2 * size_of::<f32>();
-        let end = pcm_frame_end(wire, ten_ms_stereo_f32, 48_000, 2);
+        let end = pcm_frame_end(wire.try_into().unwrap(), ten_ms_stereo_f32, 48_000, 2);
         let wall = Instant::now();
         let media = Arc::new(MediaClock::default());
         let lease = media.audio(1);

@@ -26,7 +26,7 @@
 - 一个本地 publish Origin 与独立 remote receive Origin。健康 session 不因 mDNS Lost 被拆除。
 - Nearby、Screen Share、播放器和 Settings；播放器支持音量、静音与播放信息。
 - Relay 独立页面支持手动连接、公告列表和单路观看，支持 `moqt://` 与 `https://`。连接使用系统信任，或在证书校验项中填写明确的 SHA-256 pin；不关闭 TLS 校验。
-- 固定 moq-dev main revision `f8215bc47199b48512d805ae9fc710cc6586de51`，Cargo manifest、锁文件与构建来源一致。
+- 固定 moq-dev main revision `925010b252f860bf3687df4ee1f4cb73b60791eb`，Cargo manifest、锁文件与构建来源一致。
 - 结构化且不含内部身份的普通日志，以及仅供应用内部消费的 typed snapshot。
 - macOS 14.2 deployment target、bundle ID `dev.moq.moqcast.macos` 和 ad hoc 签名 Universal 2 `.app` 打包。
 
@@ -100,7 +100,7 @@ M0-M6 开发包使用 ad hoc 签名。测试者可以手动批准 Gatekeeper 提
 
 普通 LAN 设备的同一份广告地址作为一个连接目标，复用上游 QUIC 交错拨号；某个地址不响应时，后续候选不必等待它超时。地址保留 IPv6 scope，沿用证书指纹与凭据校验、原有连接预算和取消机制。只有握手赢家进入业务会话；显式 node URL 保持原有处理。单独的 mDNS Lost 仍不会拆除健康连接。
 
-三端消费者锁文件使用 `mdns-sd 0.21.4`，包括冲突改名后的 goodbye 修复。这不能代替跨重启身份管理，也不保证所有网络环境都能连接。
+三端锁定 `mdns-sd 0.22.0`，保留冲突改名后的 goodbye 修复。Desktop 还在本地回移了子类型 PTR 应答修复，见 [依赖来源与补丁范围](../shared/vendor/mdns-sd/VENDORED.toml)。这不能代替跨重启身份管理，也不保证所有网络环境都能连接。
 
 入站凭据内容通过公开的 `rind::constant_time::verify` 等时比较（长度公开）；严格路径解析、证书指纹校验和固定 SDK 基线不变。公开 nonce 仍不构成成员认证。
 
@@ -151,3 +151,5 @@ source "${TMPDIR:-/tmp}/moqcast-codecs/$codec_target/env.sh"
 ```
 
 目标文件和下载缓存可复用；运行成品无需另装软件视频库或命令行转码器。第三方通知保存在 `shared/software-codecs/licenses/`。
+
+AI 修订：gpt-6.3-astra（更新 SDK 与 mDNS 依赖来源）

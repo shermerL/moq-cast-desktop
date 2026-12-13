@@ -343,17 +343,25 @@ async fn watch_owner_recovery() {
     let connection = owner.state.relay.lifecycle.generation();
     let mut source = relay::Owner::start(config.clone()).unwrap();
     assert!(matches!(source.recv().await, relay::Event::Connected));
-    let mut first = source.publish_origin().create_broadcast("fixture").unwrap();
+    let first_route = source
+        .publish_origin("fixture")
+        .unwrap()
+        .route("fixture", moq_net::origin::RouteOptions::hidden())
+        .unwrap();
+    let mut first = first_route.broadcast().clone();
     // A valid catalog stays open while the announcement is withdrawn.
     let catalog = moq_mux::catalog::Producer::<()>::new(&mut first, Default::default()).unwrap();
-    let rendition = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-        inline: true,
-        profile: 0x42,
-        constraints: 0xc0,
-        level: 0x1f,
-    });
-    let video = moq_video::encode::Producer::new(first.clone(), catalog, rendition).unwrap();
-    first.announce(Default::default()).unwrap();
+    let mut config_video =
+        moq_video::encode::Config::new(160, 96, moq_video::FrameRate::new(10, 1).unwrap());
+    config_video.backend = moq_video::encode::Backend::Software;
+    let video = moq_video::encode::Producer::new(
+        &first,
+        catalog,
+        moq_video::encode::Options::new(config_video),
+    )
+    .await
+    .unwrap();
+    first_route.announce().unwrap();
     while !owner.state.relay.entries.contains_key("fixture") {
         let update = owner.relay.next(&mut owner.state.relay).await;
         owner.relay_event(update).await;
@@ -371,7 +379,8 @@ async fn watch_owner_recovery() {
     }
     // Wait for an established subscription. An unserved initial request can
     // legitimately fail when the announcement disappears.
-    video.demand().used().await.unwrap();
+    let mut demand = video.demand();
+    while !demand.wanted_changed().await.unwrap() {}
     let volume = owner.view.volume.as_ref().unwrap().clone();
     frames.send_replace(Some(Arc::new(PlaybackFrame {
         identity: crate::runtime::PlaybackFrameIdentity {
@@ -383,7 +392,7 @@ async fn watch_owner_recovery() {
         height: 1,
         rgba: vec![0, 0, 0, 255],
     })));
-    first.unannounce();
+    first_route.withdraw();
     while owner.state.relay.entries.contains_key("fixture") {
         let update = owner.relay.next(&mut owner.state.relay).await;
         owner.relay_event(update).await;
@@ -400,8 +409,12 @@ async fn watch_owner_recovery() {
     assert!(!owner.state.access().media_idle);
     let old = owner.state.route.clone();
     first.close();
-    let replacement = source.publish_origin().create_broadcast("fixture").unwrap();
-    replacement.announce(Default::default()).unwrap();
+    drop(first_route);
+    let replacement = source
+        .publish_origin("fixture")
+        .unwrap()
+        .route("fixture", Default::default())
+        .unwrap();
     while !owner.state.relay.entries.contains_key("fixture") {
         let update = owner.relay.next(&mut owner.state.relay).await;
         owner.relay_event(update).await;
@@ -463,7 +476,8 @@ async fn watch_owner_recovery() {
     assert!(still_live.borrow().is_none());
     owner.stop_view().await;
     assert_eq!(*still_live.borrow(), Some(WatchStop::User));
-    replacement.close();
-    let _ = source.close().await;
+    replacement.broadcast().close();
+    drop(replacement);
+    source.close().await.unwrap();
     server.abort();
 }

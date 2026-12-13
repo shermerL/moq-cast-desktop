@@ -1,6 +1,39 @@
 use super::*;
 
 #[tokio::test]
+async fn prepared_publication_keeps_its_route_until_cancelled() {
+    use moq_net::origin::RouteKind;
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        let origin = moq_tokio::origin::spawn();
+        let consumer = origin.consume();
+        let mut events = consumer.routes();
+        let path = "test/prepared";
+        let mut previous = None;
+        for _ in 0..2 {
+            let publication = crate::media::Publication::prepare(&origin, path).unwrap();
+            let opened = events.next().await.unwrap();
+            assert_eq!(opened.kind, RouteKind::Start);
+            assert_eq!(opened.announce.prefix.as_str(), path);
+            let identity = opened.announce.route.identity().clone();
+            assert_ne!(previous.as_ref(), Some(&identity));
+            let live = consumer.request(path, identity.clone()).await.unwrap();
+            assert_eq!(live.info().identity.as_ref(), Some(&identity));
+            assert!(!live.is_closed());
+            drop(publication);
+            let closed = events.next().await.unwrap();
+            assert_eq!(closed.kind, RouteKind::End);
+            assert_eq!(closed.announce.route.identity(), &identity);
+            // The route event and the requested broadcast's driver wake independently.
+            live.closed().await;
+            assert!(live.is_closed());
+            previous = Some(identity);
+        }
+    })
+    .await
+    .expect("bounded publication startup and cancellation");
+}
+
+#[tokio::test]
 async fn pending_watch_is_scoped_to_one_connection_and_one_media_generation() {
     tokio::time::timeout(std::time::Duration::from_secs(12), exercise())
         .await
@@ -13,10 +46,10 @@ async fn exercise() {
     let mut publisher = relay::Owner::start(config.clone()).unwrap();
     assert!(matches!(publisher.recv().await, relay::Event::Connected));
     let source = publisher
-        .publish_origin()
-        .create_broadcast("fixture")
+        .publish_origin("fixture")
+        .unwrap()
+        .route("fixture", Default::default())
         .unwrap();
-    source.announce(Default::default()).unwrap();
 
     let mut snapshot = RuntimeSnapshot::default();
     let mut link = relay::Link::default();
@@ -108,7 +141,8 @@ async fn exercise() {
         released.send(()).unwrap();
         Ok(())
     }));
-    source.close();
+    source.broadcast().close();
+    drop(source);
     while snapshot.relay.entries.contains_key("fixture") {
         let update = link.next(&mut snapshot.relay).await;
         handle_relay_update(
@@ -139,10 +173,10 @@ async fn exercise() {
     assert_eq!(snapshot.view.generation, active_generation);
     assert!(!snapshot.access().media_idle);
     let reopened = publisher
-        .publish_origin()
-        .create_broadcast("fixture")
+        .publish_origin("fixture")
+        .unwrap()
+        .route("fixture", Default::default())
         .unwrap();
-    reopened.announce(Default::default()).unwrap();
     while !snapshot.relay.entries.contains_key("fixture") {
         let update = link.next(&mut snapshot.relay).await;
         handle_relay_update(
@@ -233,7 +267,9 @@ async fn exercise() {
     send!(RuntimeCommand::StopSharing(new_share));
     assert_eq!(snapshot.media.phase, crate::media::MediaPhase::Idle);
     assert_eq!(snapshot.relay.lifecycle.phase(), relay::Phase::Disconnected);
-    reopened.close();
+    reopened.broadcast().close();
+    // A retained Route keeps the origin driver alive even after withdrawal.
+    drop(reopened);
     publisher.close().await.unwrap();
     server.abort();
 }

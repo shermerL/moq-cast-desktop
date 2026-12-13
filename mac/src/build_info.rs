@@ -76,7 +76,6 @@ mod tests {
                 "dep:moqcast-diagnostics",
                 "network",
                 "dep:hang",
-                "dep:uuid",
                 "dep:moq-audio",
                 "dep:moq-mux",
                 "dep:moqcast-playback-stats",
@@ -88,7 +87,13 @@ mod tests {
             manifest["features"]["network"]
                 .as_array()
                 .expect("network feature array"),
-            &["dep:moq-net", "dep:moq-tokio", "dep:rind", "dep:url"],
+            &[
+                "dep:moq-net",
+                "dep:moq-tokio",
+                "dep:rind",
+                "dep:url",
+                "dep:uuid",
+            ],
         );
     }
 
