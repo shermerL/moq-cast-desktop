@@ -327,13 +327,10 @@ where
     }
 
     fn on_event(&self, event: &Event<'_>, context: Context<'_, S>) {
-        // The locked capture driver reports the opened Sink name as a typed field
-        // after demand opens the encoder. Do not collect the device label or probe events.
+        // Only a successful publication identifies the encoder. Opening the
+        // initial probe can happen before a viewer has requested the stream.
         let metadata = event.metadata();
         let fields = metadata.fields();
-        let opened = metadata.target() == "moq_video::encode::producer"
-            && fields.field("device").is_some()
-            && fields.field("encoder").is_some();
         let published = metadata.target() == "moq_video::encode::producer"
             && fields.field("published_codec").is_some();
         let decoded = metadata.target() == "moq_video::decode::consumer"
@@ -353,12 +350,7 @@ where
             );
         let watch =
             decoded || decoder_fallback || (startup_fallback && fields.field("decoder").is_some());
-        if (opened
-            || published
-            || decoded
-            || decoder_fallback
-            || encoder_fallback
-            || startup_fallback)
+        if (published || decoded || decoder_fallback || encoder_fallback || startup_fallback)
             && let Some(scope) = context.event_scope(event)
             && let Some(id) = scope
                 .filter(|s| s.name() == if watch { "decoder_open" } else { "publication" })
@@ -368,8 +360,6 @@ where
                 let mut output = media::FirstOutput::default();
                 event.record(&mut output);
                 output.apply(id, watch);
-            } else if opened {
-                event.record(&mut media::MediaEncoder(id));
             } else if startup_fallback {
                 let mut fallback = media::Fallback::default();
                 event.record(&mut fallback);
