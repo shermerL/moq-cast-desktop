@@ -36,7 +36,7 @@ async fn exercise_active_publication(retry_backoff: bool) {
     let mut options = moq_audio::encode::Options::default();
     options.track = Some("0.opus".to_owned());
     let mut audio = moq_audio::encode::Producer::new(
-        &mut publication.route.broadcast().clone(),
+        publication.route.broadcast(),
         publication.catalog.clone(),
         moq_audio::encode::Input::new(48_000, moq_audio::Layout::Stereo),
         &options,
@@ -324,7 +324,7 @@ pub(crate) async fn synthetic_relay_publication(
         Frame::new(moq_net::Timestamp::ZERO, bytes).with_keyframe(keyframe)
     };
     video.write(frame(b"first", true)).unwrap();
-    let mut audio_broadcast = publication.route.broadcast().clone();
+    let audio_broadcast = publication.route.broadcast().clone();
     let (control, released) = oneshot::channel::<()>();
     publication
         .run_tracks(
@@ -345,7 +345,7 @@ pub(crate) async fn synthetic_relay_publication(
                 let mut options = moq_audio::encode::Options::default();
                 options.track = Some("0.opus".into());
                 let mut audio = moq_audio::encode::Producer::new(
-                    &mut audio_broadcast,
+                    &audio_broadcast,
                     catalog,
                     moq_audio::encode::Input::new(48_000, moq_audio::Layout::Stereo),
                     &options,

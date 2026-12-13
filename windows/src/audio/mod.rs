@@ -358,7 +358,7 @@ fn anchor_epoch(
 
 #[cfg(target_os = "windows")]
 pub(crate) async fn publish(
-    mut broadcast: moq_net::broadcast::Producer,
+    broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
     generation: u64,
     updates: tokio::sync::watch::Sender<Option<StatusUpdate>>,
@@ -370,8 +370,7 @@ pub(crate) async fn publish(
     // SDK 0.22 ties DTX to speech tuning. Loopback carries mixed system audio.
     options.config = moq_audio::encode::Config::from_input(moq_audio::encode::Codec::Opus, &input);
     let clock = catalog.clock();
-    let producer = match moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)
-    {
+    let producer = match moq_audio::encode::Producer::new(&broadcast, catalog, input, &options) {
         Ok(producer) => producer,
         Err(error) => {
             tracing::warn!(stage = "audio-encode", %error, "could not create Opus audio track");
@@ -652,7 +651,7 @@ mod tests {
         options.track = Some("0.opus".to_owned());
         let input = moq_audio::encode::Input::new(OUTPUT_SAMPLE_RATE, moq_audio::Layout::Stereo);
         let mut producer =
-            moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+            moq_audio::encode::Producer::new(&broadcast, catalog, input, &options).unwrap();
         let track = consumer
             .track("0.opus")
             .unwrap()
