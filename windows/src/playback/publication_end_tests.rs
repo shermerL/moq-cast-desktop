@@ -15,6 +15,8 @@ enum Sequence {
     RejectedReplacementConfig,
     NoPlayableFrame,
     UnplayedTrackEnds,
+    NearbySuccessor,
+    NearbyNoSuccessor,
     MediaFailure,
     RemovedReader,
     RetargetBeforeFirstFrame,
@@ -185,6 +187,7 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     let (_volume, volume) = watch::channel(50);
     let source = match sequence {
         Sequence::AdvertisedAlternative
+        | Sequence::UnplayedTrackEnds
         | Sequence::LaterAlternative
         | Sequence::DisabledOnlyBetweenTracks
         | Sequence::DisabledOnlyBeforeFirstFrame => WatchSource::Relay,
@@ -216,6 +219,8 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
         sequence,
         Sequence::NoPlayableFrame
             | Sequence::UnplayedTrackEnds
+            | Sequence::NearbySuccessor
+            | Sequence::NearbyNoSuccessor
             | Sequence::DisabledOnlyBeforeFirstFrame
             | Sequence::RetargetBeforeFirstFrame
             | Sequence::StopBeforeFirstFrame(_)
@@ -265,6 +270,25 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
         }
         Sequence::UnplayedTrackEnds => {
             let _finished = first.finish().await?;
+        }
+        Sequence::NearbySuccessor | Sequence::NearbyNoSuccessor => {
+            let finished = first.finish().await?;
+            waiting_for_video(&mut inbox).await;
+            assert!(received.borrow().is_none());
+            drop(finished);
+            if sequence == Sequence::NearbySuccessor {
+                let mut next = track("b.avc3", &catalog).await?;
+                tokio::select! {
+                    result = wait_for_demand(next.demand(), true) => result?,
+                    result = terminal(&mut inbox) => panic!("ended before successor: {result:?}"),
+                }
+                publish_frames(&mut next, 0).await?;
+                presented(&mut inbox, &received, 1).await;
+                let _finished = next.finish().await?;
+                catalog.finish()?;
+            } else {
+                catalog.finish()?;
+            }
         }
         Sequence::RemovedReader => {
             catalog.mutate(
@@ -399,7 +423,10 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     let result = terminal(&mut inbox).await;
     if matches!(
         sequence,
-        Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds | Sequence::MediaFailure
+        Sequence::NoPlayableFrame
+            | Sequence::UnplayedTrackEnds
+            | Sequence::NearbyNoSuccessor
+            | Sequence::MediaFailure
     ) {
         assert!(
             result.is_err(),
@@ -413,7 +440,10 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
         joined.is_err(),
         matches!(
             sequence,
-            Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds | Sequence::MediaFailure
+            Sequence::NoPlayableFrame
+                | Sequence::UnplayedTrackEnds
+                | Sequence::NearbyNoSuccessor
+                | Sequence::MediaFailure
         )
     );
     Ok(())
@@ -535,7 +565,17 @@ async fn encoder_end_can_resume_without_replacing_the_subscription() {
 }
 
 #[tokio::test]
-async fn an_exhausted_video_before_any_frame_is_a_startup_failure() {
+async fn nearby_can_replace_an_ended_track_before_the_first_frame() {
+    verify(Sequence::NearbySuccessor).await;
+}
+
+#[tokio::test]
+async fn nearby_fails_when_the_catalog_ends_without_a_first_frame() {
+    verify(Sequence::NearbyNoSuccessor).await;
+}
+
+#[tokio::test]
+async fn relay_exhausted_before_any_frame_is_a_startup_failure() {
     verify(Sequence::UnplayedTrackEnds).await;
 }
 

@@ -16,7 +16,10 @@ impl WatchCatalog {
         Self {
             stream,
             tracks: match source {
-                WatchSource::Nearby => VideoTracks::Nearby { track: None },
+                WatchSource::Nearby => VideoTracks::Nearby {
+                    track: None,
+                    parallel: false,
+                },
                 WatchSource::Relay => VideoTracks::Relay,
             },
         }
@@ -38,20 +41,36 @@ impl WatchCatalog {
 }
 
 enum VideoTracks {
-    Nearby { track: Option<String> },
+    Nearby {
+        track: Option<String>,
+        parallel: bool,
+    },
     Relay,
 }
 
 impl VideoTracks {
     fn apply(&mut self, video: &mut Video) {
-        let Self::Nearby { track } = self else { return };
-        if track.is_none() {
-            *track = enabled_in_broadcast(video)
-                .next()
-                .map(|(name, _)| name.clone());
+        let Self::Nearby { track, parallel } = self else {
+            return;
+        };
+        let (first, multiple) = {
+            let mut candidates = enabled_in_broadcast(video);
+            (candidates.next(), candidates.next().is_some())
+        };
+        if let Some((first, _)) = first {
+            let current_present = track
+                .as_ref()
+                .is_some_and(|id| video.renditions.contains_key(id));
+            // A decoder change can retire the sole ID. Never substitute a
+            // competing rendition that was offered alongside the original.
+            if track.is_none() || (!current_present && !*parallel && !multiple) {
+                *track = Some(first.clone());
+            }
+            if current_present || multiple {
+                *parallel = multiple;
+            }
         }
         if let Some(track) = track {
-            // Keep the single Nearby track for this watch, including same-name config updates.
             video.renditions.retain(|name, _| name == track);
         }
     }
@@ -311,7 +330,10 @@ mod tests {
 
     #[test]
     fn nearby_keeps_its_one_video_track_while_relay_can_use_an_alternative() {
-        let mut nearby = VideoTracks::Nearby { track: None };
+        let mut nearby = VideoTracks::Nearby {
+            track: None,
+            parallel: false,
+        };
         let mut relay = VideoTracks::Relay;
         let mut video = Video::default();
         nearby.apply(&mut video);
@@ -340,6 +362,38 @@ mod tests {
         video.renditions.insert("screen".into(), h264.clone());
         nearby.apply(&mut video);
         assert_eq!(video.renditions["screen"].codec, h264.codec);
+    }
+
+    #[test]
+    fn nearby_waits_through_empty_or_ambiguous_catalog_updates() {
+        let mut nearby = VideoTracks::Nearby {
+            track: None,
+            parallel: false,
+        };
+        let h264 = VideoConfig::new("avc1.42c01e".parse::<VideoCodec>().unwrap());
+        for (offered, expected) in [
+            (&["a"][..], Some("a")),
+            (&[], None),
+            (&["b"], Some("b")),
+            (&["c", "d"], None),
+            (&["d"], None),
+            (&["b"], Some("b")),
+            (&["e"], Some("e")),
+        ] {
+            let mut video = Video::default();
+            for id in offered {
+                video.renditions.insert((*id).into(), h264.clone());
+            }
+            nearby.apply(&mut video);
+            assert_eq!(
+                video
+                    .renditions
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+            );
+        }
     }
 
     #[test]
