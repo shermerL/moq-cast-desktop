@@ -5,6 +5,7 @@
 mod config;
 mod export;
 mod filter;
+mod kuic;
 pub mod media;
 mod output;
 mod quic_context;
@@ -269,6 +270,15 @@ where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     fn enabled(&self, metadata: &Metadata<'_>, _context: Context<'_, S>) -> bool {
+        // The handshake TRACE sites have just a message, never packet fields or spans.
+        if metadata.target() == "kuic::connection"
+            && *metadata.level() == tracing::Level::TRACE
+            && (!metadata.is_event()
+                || metadata.fields().len() != 1
+                || metadata.fields().field("message").is_none())
+        {
+            return false;
+        }
         self.filter.allows(metadata.level(), metadata.target())
     }
 
@@ -278,6 +288,14 @@ where
         id: &tracing::span::Id,
         context: Context<'_, S>,
     ) {
+        if attributes.metadata().target() == kuic::DRIVER
+            && attributes.metadata().name() == "drive"
+            && let Some(span) = context.span(id)
+        {
+            let mut drive = kuic::DriveId::default();
+            attributes.record(&mut drive);
+            span.extensions_mut().insert(drive);
+        }
         if attributes.metadata().target() == "moqcast_diagnostics::media"
             && let Some(span) = context.span(id)
         {
@@ -369,18 +387,25 @@ where
         if !self.filter.allows(metadata.level(), metadata.target()) {
             return;
         }
-        let span_context =
-            if self.filter.detailed() && filter::quic_detail_target(metadata.target()) {
+        let entry = if kuic::handles(metadata.target()) {
+            let Some(rendered) = kuic::render(event, metadata, context) else {
+                return;
+            };
+            make_entry(metadata, rendered)
+        } else {
+            let detailed = self.filter.detailed();
+            let span_context = if detailed && filter::quic_detail_target(metadata.target()) {
                 quic_context::render(event, context)
             } else {
                 String::new()
             };
-        let entry = format_event(
-            event,
-            self.redact_private_locations,
-            self.filter.detailed(),
-            &span_context,
-        );
+            format_event(
+                event,
+                self.redact_private_locations,
+                detailed,
+                &span_context,
+            )
+        };
         self.ring.push(entry.clone());
         if entry.level == LogLevel::Debug {
             self.writer.write_detail(entry.line.as_bytes());
@@ -442,6 +467,10 @@ fn format_event(
         rendered.finish()
     };
 
+    make_entry(metadata, rendered)
+}
+
+fn make_entry(metadata: &Metadata<'_>, rendered: String) -> Entry {
     let current = thread::current();
     let thread = bounded_text(
         &current
@@ -486,6 +515,7 @@ fn format_event(
 struct EventVisitor {
     message: Option<String>,
     fields: BTreeMap<String, String>,
+    transport: bool,
     redact_location_fields: bool,
     redact_private_locations: bool,
 }
@@ -495,6 +525,10 @@ impl EventVisitor {
         Self {
             message: None,
             fields: BTreeMap::new(),
+            transport: matches!(
+                target,
+                "moq_tokio::client" | "moq_tokio::connection" | "moq_tokio::server"
+            ),
             redact_location_fields: target_matches(target, "moq_tokio"),
             redact_private_locations,
         }
@@ -502,7 +536,15 @@ impl EventVisitor {
 
     fn record_value(&mut self, field: &Field, value: String) {
         let name = field.name();
-        let value = if self.redact_private_locations
+        let value = if self.transport && name == "err" {
+            if !self.redact_location_fields && kuic::safe_status(&value) {
+                value
+            } else {
+                "[REDACTED]".to_owned()
+            }
+        } else if self.transport && name == "peer" && !kuic::socket_url(&value) {
+            "[LOCATION OMITTED]".to_owned()
+        } else if self.redact_private_locations
             && matches!(name, "message" | "error" | "issue" | "reason")
         {
             sanitize_free_text(&value)
@@ -522,7 +564,8 @@ impl EventVisitor {
             || (self.redact_private_locations && private_key_field(&name))
         {
             Some("[REDACTED]")
-        } else if (self.redact_private_locations && location_field(&name))
+        } else if (self.transport && matches!(name.as_str(), "path" | "uri" | "url"))
+            || (self.redact_private_locations && location_field(&name))
             || (self.redact_location_fields && matches!(name.as_str(), "url" | "uri"))
         {
             Some("[LOCATION OMITTED]")
