@@ -2,6 +2,8 @@
 
 MoQCast 的通用 Linux 桌面端实现放在此目录。
 
+实时播放从最新缓存组开始。纯视频订阅的最大延迟预算为 33 ms，有可播放音轨时为 80 ms。播放中增减可用音轨会更新预算，本地静音不改变预算。纯视频播放按时间戳调度。新帧的时间戳领先本地视频时钟超过 16 ms 时，播放器会向前校准视频时钟。有可播放音轨时沿用音频时钟和原有的启动、中断恢复策略。
+
 ## 共享来源
 
 屏幕共享默认使用 H.264。开播前可以为本场选择 H.265，当前 Linux 构建的 H.265 编码和解码分别需要可用的 NVENC 和 NVDEC 后端。
@@ -85,3 +87,7 @@ cargo build --manifest-path linux/Cargo.toml --locked --release
 目标文件和下载缓存可复用；运行成品无需另装软件视频库或命令行转码器。第三方通知保存在 `shared/software-codecs/licenses/`。
 
 AI 修订：gpt-6.3-astra（更新 SDK 与 mDNS 依赖来源）
+
+AI 修订：gpt-6.3-astra（纯视频订阅预算与音轨切换）
+
+AI 修订：gpt-6.3-astra（Linux 纯视频播放调度）

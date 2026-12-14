@@ -32,7 +32,9 @@
 
 ScreenCaptureKit 系统选择器负责屏幕/窗口选择，VideoToolbox 与上游编码接口负责媒体处理；Opus 播放、诊断日志导出已接入。系统声音是否可用按所选来源明确提示。Developer ID 签名、公证尚未接入。
 
-升级后的采集使用上游 `encode::Capture`，音视频共享 catalog 时钟；实时播放从最新缓存组开始，保留音视频 80ms、纯视频 0ms 的 freshness budget。该预算不是端到端延迟保证；新基线仍需真机验证。
+升级后的采集使用上游 `encode::Capture`，音视频共享 catalog 时钟；实时播放从最新缓存组开始。纯视频订阅的最大延迟预算为 33 ms，有可播放音轨时为 80 ms。播放中增减可用音轨会更新预算，本地静音不改变预算。
+
+纯视频调度允许视频时间戳领先本地播放时钟最多 16 ms，超过时重新定位时钟。有可播放音轨时优先跟随音频时钟，在其建立前或中断期间保持 33 ms 的视频回退上限。这些数值不保证实际端到端延迟。
 
 ## 本地验证
 
@@ -153,3 +155,7 @@ source "${TMPDIR:-/tmp}/moqcast-codecs/$codec_target/env.sh"
 目标文件和下载缓存可复用；运行成品无需另装软件视频库或命令行转码器。第三方通知保存在 `shared/software-codecs/licenses/`。
 
 AI 修订：gpt-6.3-astra（更新 SDK 与 mDNS 依赖来源）
+
+AI 修订：gpt-6.3-astra（纯视频订阅预算与音轨切换）
+
+AI 修订：gpt-6.3-astra（Mac 纯视频调度与音频时钟回退）

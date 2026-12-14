@@ -10,6 +10,7 @@ use tokio::sync::Notify;
 pub(super) const AUDIO_PACING_CEILING: Duration = Duration::from_secs(1);
 pub(super) const MAX_VIDEO_FRAMES: usize = 30;
 
+const VIDEO_ONLY_CEILING: Duration = Duration::from_millis(16);
 const VIDEO_EARLY_TOLERANCE: Duration = Duration::from_millis(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,9 +181,25 @@ impl<T> VideoScheduler<T> {
         self.queue.len() < MAX_VIDEO_FRAMES
     }
 
-    pub(super) fn push(&mut self, timestamp: Duration, value: T) -> Result<(), T> {
+    pub(super) fn push(
+        &mut self,
+        timestamp: Duration,
+        value: T,
+        wall: Instant,
+        has_playable_audio: bool,
+    ) -> Result<(), T> {
         if !self.has_capacity() {
             return Err(value);
+        }
+        // Preserve audio startup and recovery even when the audio clock is not ready yet.
+        if !has_playable_audio
+            && let Some(clock) = self.fallback
+            && timestamp > clock.now_at(wall).saturating_add(VIDEO_ONLY_CEILING)
+        {
+            self.fallback = Some(Clock::new(
+                timestamp.saturating_sub(VIDEO_ONLY_CEILING),
+                wall,
+            ));
         }
         self.queue.push_back(Scheduled { timestamp, value });
         Ok(())
@@ -323,10 +340,45 @@ mod tests {
     }
 
     #[test]
+    fn video_only_limits_lead_without_delaying_on_time_frames() {
+        let wall = Instant::now();
+        let mut video = VideoScheduler::default();
+        video.push(at(0), 0, wall, false).unwrap();
+        assert_eq!(video.advance(None, wall).due, Some(0));
+
+        let received = wall + at(5_000);
+        video.push(at(100_000), 1, received, false).unwrap();
+        let waiting = video.advance(None, received);
+        assert_eq!(waiting.deadline, Some(received + at(16_000)));
+        assert_eq!(video.advance(None, received + at(16_000)).due, Some(1));
+
+        let later = wall + at(60_000);
+        video.push(at(133_333), 2, later, false).unwrap();
+        assert_eq!(video.advance(None, later).due, Some(2));
+    }
+
+    #[test]
+    fn playable_audio_preserves_pacing_while_waiting_for_its_clock() {
+        let wall = Instant::now();
+        let mut video = VideoScheduler::default();
+        video.push(at(0), 0, wall, true).unwrap();
+        assert_eq!(video.advance(None, wall).due, Some(0));
+        video.push(at(100_000), 1, wall, true).unwrap();
+        assert_eq!(video.advance(None, wall).deadline, Some(wall + at(100_000)));
+
+        let audio = Clock::new(at(100_000), wall);
+        assert_eq!(video.advance(Some(audio), wall).due, Some(1));
+        video.push(at(200_000), 2, wall, true).unwrap();
+        assert_eq!(video.advance(None, wall).due, Some(2));
+        video.push(at(300_000), 3, wall, true).unwrap();
+        assert_eq!(video.advance(None, wall).deadline, Some(wall + at(100_000)));
+    }
+
+    #[test]
     fn first_video_frame_builds_fallback_without_audio() {
         let wall = Instant::now();
         let mut video = VideoScheduler::default();
-        assert!(video.push(at(900_000), 1).is_ok());
+        assert!(video.push(at(900_000), 1, wall, false).is_ok());
 
         let advance = video.advance(None, wall);
 
@@ -338,8 +390,8 @@ mod tests {
     fn audio_source_switch_resets_and_rebuilds_fallback() {
         let wall = Instant::now();
         let mut video = VideoScheduler::default();
-        assert!(video.push(at(2_000_000), 1).is_ok());
-        assert!(video.push(at(3_000_000), 2).is_ok());
+        assert!(video.push(at(2_000_000), 1, wall, true).is_ok());
+        assert!(video.push(at(3_000_000), 2, wall, true).is_ok());
         video.advance(None, wall);
         assert!(video.fallback.is_some());
 
@@ -354,8 +406,8 @@ mod tests {
     fn audio_generation_change_rebuilds_video_fallback() {
         let wall = Instant::now();
         let mut video = VideoScheduler::default();
-        assert!(video.push(at(10_000), 1).is_ok());
-        assert!(video.push(at(20_000), 2).is_ok());
+        assert!(video.push(at(10_000), 1, wall, true).is_ok());
+        assert!(video.push(at(20_000), 2, wall, true).is_ok());
         video.advance(None, wall);
         let previous = video.fallback;
 
@@ -370,10 +422,10 @@ mod tests {
     fn only_latest_due_video_frame_is_returned_and_future_frame_remains() {
         let wall = Instant::now();
         let mut video = VideoScheduler::default();
-        assert!(video.push(at(10_000), 1).is_ok());
-        assert!(video.push(at(20_000), 2).is_ok());
-        assert!(video.push(at(30_000), 3).is_ok());
-        assert!(video.push(at(100_000), 4).is_ok());
+        assert!(video.push(at(10_000), 1, wall, true).is_ok());
+        assert!(video.push(at(20_000), 2, wall, true).is_ok());
+        assert!(video.push(at(30_000), 3, wall, true).is_ok());
+        assert!(video.push(at(100_000), 4, wall, true).is_ok());
 
         let advance = video.advance(Some(Clock::new(at(50_000), wall)), wall);
 
@@ -386,8 +438,8 @@ mod tests {
     fn decoder_replacement_clears_queue_and_fallback_clock() {
         let wall = Instant::now();
         let mut video = VideoScheduler::default();
-        assert!(video.push(at(10_000), 1).is_ok());
-        assert!(video.push(at(20_000), 2).is_ok());
+        assert!(video.push(at(10_000), 1, wall, false).is_ok());
+        assert!(video.push(at(20_000), 2, wall, false).is_ok());
         video.advance(None, wall);
 
         video.reset();
@@ -399,13 +451,14 @@ mod tests {
 
     #[test]
     fn video_queue_rejects_frames_beyond_its_capacity() {
+        let wall = Instant::now();
         let mut video = VideoScheduler::default();
         for value in 0..MAX_VIDEO_FRAMES {
-            assert!(video.push(at(value as u64), value).is_ok());
+            assert!(video.push(at(value as u64), value, wall, false).is_ok());
         }
 
         assert_eq!(
-            video.push(at(99_000), MAX_VIDEO_FRAMES),
+            video.push(at(99_000), MAX_VIDEO_FRAMES, wall, false),
             Err(MAX_VIDEO_FRAMES)
         );
         assert_eq!(video.queue.len(), MAX_VIDEO_FRAMES);

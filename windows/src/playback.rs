@@ -28,7 +28,7 @@ fn video_max_age(has_playable_audio: bool) -> std::time::Duration {
     if has_playable_audio {
         AV_LIVE_EDGE_BUDGET
     } else {
-        std::time::Duration::ZERO
+        crate::watch_session::VIDEO_ONLY_MAX_DELAY
     }
 }
 
@@ -366,7 +366,7 @@ impl Drop for VideoTask {
 #[derive(Debug)]
 enum VideoEvent<T> {
     Frame(T),
-    Gap,
+    Gap { upper_bound: std::time::Duration },
     EncoderEnd,
     Ended,
     DecoderRejected { error: String, recoverable: bool },
@@ -396,7 +396,7 @@ impl VideoReader for LiveVideo {
                 result = self.decoder.read() => return Ok(match result? {
                     Some(Read::Frame(frame)) => VideoEvent::Frame(frame),
                     Some(Read::End { .. }) => VideoEvent::EncoderEnd,
-                    Some(Read::Gap { .. }) => VideoEvent::Gap,
+                    Some(Read::Gap { duration, .. }) => VideoEvent::Gap { upper_bound: duration },
                     Some(_) => anyhow::bail!("unknown remote video decoder event"),
                     None => VideoEvent::Ended,
                 }),
@@ -870,7 +870,18 @@ pub(crate) async fn run(
                         };
                         match update {
                             VideoEvent::Frame(frame) => Some(frame),
-                            VideoEvent::Gap | VideoEvent::EncoderEnd => {
+                            VideoEvent::Gap { upper_bound } => {
+                                tracing::info!(
+                                    view_generation = generation,
+                                    decoder_generation,
+                                    previous_pts_us = ?last_timestamp_us,
+                                    gap_upper_bound_us = %upper_bound.as_micros(),
+                                    "remote video delivery gap"
+                                );
+                                last_timestamp_us = None;
+                                continue;
+                            }
+                            VideoEvent::EncoderEnd => {
                                 // Drained pictures stay queued. Only subscription EOF retires the track.
                                 last_timestamp_us = None;
                                 continue;
@@ -1225,9 +1236,9 @@ mod tests {
     }
 
     #[test]
-    fn audio_video_share_80ms_and_video_only_skips_stale_groups() {
+    fn audio_video_share_80ms_and_video_only_allows_33ms() {
         assert_eq!(video_max_age(true), std::time::Duration::from_millis(80));
-        assert_eq!(video_max_age(false), std::time::Duration::ZERO);
+        assert_eq!(video_max_age(false), std::time::Duration::from_millis(33));
     }
 
     #[tokio::test]
