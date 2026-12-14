@@ -207,11 +207,15 @@ impl FormatDraft {
 }
 
 pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, developer: bool) {
-    let Some(record) = media::publication() else {
+    if media::publication().is_none() {
         return;
-    };
+    }
     let text = |zh, en| if chinese { zh } else { en };
     let render = |ui: &mut egui::Ui| {
+        let ctx = ui.ctx().clone();
+        let Some(record) = media::publication_on_change(move || ctx.request_repaint()) else {
+            return;
+        };
         let p = moqcast_ui::v2::Palette::for_ui(ui);
         let unavailable = text("未提供", "Unavailable");
         let source = if record.source() == "window" {
