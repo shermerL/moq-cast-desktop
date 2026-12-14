@@ -1,6 +1,7 @@
 //! Read the output of the same Metal renderer used by the macOS player.
 use anyhow::{Result, ensure};
-use moq_video::render::{self, wgpu};
+use eframe::egui_wgpu::wgpu;
+use moq_video::render;
 
 pub(super) struct Readback {
     device: wgpu::Device,

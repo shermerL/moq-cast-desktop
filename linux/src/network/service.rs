@@ -22,11 +22,13 @@ pub(crate) enum EventKind {
     InitialScanFinished,
     DiscoveryStopped,
     ListenerStopped,
-    Inbound(moq_tokio::server::Request),
+    Inbound(Box<moq_tokio::server::Request>),
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum StartError {
+    #[error("listener did not bind a QUIC address")]
+    MissingAddress,
     #[error("listener did not provide a certificate fingerprint")]
     MissingFingerprint,
     #[error(transparent)]
@@ -48,7 +50,10 @@ pub(crate) struct Services {
 impl Services {
     pub(crate) async fn start() -> Result<Self, StartError> {
         let server = server::build()?;
-        let port = server.local_addr()?.port();
+        let port = server
+            .local_addr()
+            .ok_or(StartError::MissingAddress)?
+            .port();
         let fingerprint = server
             .certificates()
             .fingerprints()
@@ -169,14 +174,17 @@ async fn run_listener(
             biased;
             _ = &mut stopped => break false,
             request = listener.accept() => match request {
-                Some(request) => request,
-                None => break true,
+                Ok(request) => request,
+                Err(error) => {
+                    tracing::warn!(stage = "transport", %error, "Nearby listener stopped");
+                    break true;
+                }
             },
         };
         tokio::select! {
             biased;
             _ = &mut stopped => break false,
-            result = events.send(Event { generation, kind: EventKind::Inbound(request) }) => {
+            result = events.send(Event { generation, kind: EventKind::Inbound(Box::new(request)) }) => {
                 if result.is_err() { break false; }
             }
         }
@@ -198,7 +206,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_collects_worker_failures_and_releases_socket() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let mut config = moq_tokio::listen::Config::default();
         config.bind = Some(moq_tokio::listen::Bind::Addr(
             "127.0.0.1:0".parse().unwrap(),
@@ -239,7 +247,7 @@ mod tests {
 
     #[tokio::test]
     async fn nearby_audit_shutdown_releases_listener_socket() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let mut config = moq_tokio::listen::Config::default();
         config.bind = Some(moq_tokio::listen::Bind::Addr(
             "127.0.0.1:0".parse().unwrap(),

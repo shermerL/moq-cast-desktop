@@ -7,29 +7,33 @@ async fn publish_lan_watch_test_card() -> anyhow::Result<()> {
     let mut services = super::Services::start().await?;
     let path = crate::contract::screen_path(services.local_peer_id());
     let origin = services.publish_origin();
-    let mut broadcast = origin.create_broadcast(&path)?;
+    let route = origin.route(path.as_str(), moq_net::origin::RouteOptions::hidden())?;
+    let mut broadcast = route.broadcast().clone();
     let clock = moq_mux::Clock::new();
     let catalog = moq_mux::catalog::Producer::<()>::new(
         &mut broadcast,
-        moq_mux::catalog::Config::default().with_clock(clock),
+        moq_mux::catalog::Config::default().with_clock(clock.clone()),
     )?;
     let mut audio = if std::env::var_os("MOQCAST_WATCH_FIXTURE_VIDEO_ONLY").is_some() {
         None
     } else {
         Some(moq_audio::encode::Producer::new(
-            &mut broadcast,
+            &broadcast,
             catalog.clone(),
             Default::default(),
             &Default::default(),
         )?)
     };
     let size = moq_video::Size::new(960, 540);
-    let mut config = moq_video::encode::Config::new(960, 540, moq_video::Rate::new(30, 1)?);
-    config.kind = moq_video::encode::Kind::Software;
-    let rendition = config.probe().await?;
-    let mut encoder = moq_video::encode::Encoder::new(&config)?;
-    let mut video = moq_video::encode::Producer::new(broadcast.clone(), catalog, rendition)?;
-    broadcast.announce(Default::default())?;
+    let mut config = moq_video::encode::Config::new(960, 540, moq_video::FrameRate::new(30, 1)?);
+    config.backend = moq_video::encode::Backend::Software;
+    let mut video = moq_video::encode::Producer::new(
+        &broadcast,
+        catalog,
+        moq_video::encode::Options::new(config),
+    )
+    .await?;
+    route.announce()?;
     let mut pixels = vec![0; size.pixels() as usize * 4];
     let bars = [
         [172, 183, 186],
@@ -52,7 +56,7 @@ async fn publish_lan_watch_test_card() -> anyhow::Result<()> {
         };
         pixel.copy_from_slice(&[r, g, b, 255]);
     }
-    let mut silence = moq_audio::Frame::new(vec![0u8; 1600 * 2 * 4].into(), clock.now());
+    let mut silence = moq_audio::Frame::new(clock.now(), vec![0u8; 1600 * 2 * 4].into());
     let mut ticks = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut index = 0u64;
@@ -76,7 +80,7 @@ async fn publish_lan_watch_test_card() -> anyhow::Result<()> {
             _ = ticks.tick() => {
                 if index.is_multiple_of(30) {
                     if stop_file.as_ref().is_some_and(|path| std::path::Path::new(path).exists()) { break; }
-                    encoder.cut()?;
+                    video.cut().await?;
                 }
                 let stripe = (index % 960) as usize;
                 for row in pixels.chunks_exact_mut(960 * 4).skip(390).take(16) {
@@ -88,20 +92,17 @@ async fn publish_lan_watch_test_card() -> anyhow::Result<()> {
                     silence.timestamp = now;
                     audio.write(&silence)?;
                 }
-                let frame = moq_video::Frame::new(moq_video::Surface::rgba(&pixels, size)?, now);
-                video.publish(&encoder.encode(&frame)?)?;
+                let frame = moq_video::Frame::new(now, moq_video::Surface::rgba(&pixels, size)?);
+                video.write(frame).await?;
                 index += 1;
             }
         }
     }
-    video.publish(&encoder.finish()?)?;
-    video.finish()?;
-    if let Some(audio) = &mut audio {
-        audio.finish()?;
-    }
-    broadcast.unannounce();
+    let video = video.finish().await?;
+    let audio = audio.map(moq_audio::encode::Producer::finish).transpose()?;
+    route.withdraw();
     broadcast.close();
     // The origin driver exits only after the last publisher handle drops.
-    drop((video, audio, broadcast, origin));
+    drop((video, audio, broadcast, route, origin));
     services.shutdown().await.map_err(anyhow::Error::msg)
 }

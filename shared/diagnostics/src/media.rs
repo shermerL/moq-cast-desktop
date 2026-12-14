@@ -77,6 +77,14 @@ pub struct Record {
 }
 
 impl Record {
+    fn observe_backend(&mut self, backend: Option<&'static str>) {
+        self.backend = backend;
+        self.output_execution = None;
+        self.observed_backend = true;
+        self.opens = self.opens.saturating_add(1);
+        self.observed = now();
+    }
+
     /// A known implementation class. A platform wrapper alone cannot establish execution.
     pub fn execution(&self) -> Option<&'static str> {
         if let Some(execution) = self.output_execution {
@@ -134,8 +142,16 @@ struct History {
     serial: u64,
     current: Option<Record>,
     ended: Option<Record>,
+    publication_wake: Option<Box<dyn FnOnce() + Send>>,
 }
 impl History {
+    fn publication(&self) -> Option<Record> {
+        self.current
+            .as_ref()
+            .filter(|r| !r.source.is_watch())
+            .cloned()
+    }
+
     fn start(&mut self, generation: u64, source: SessionSource, policy: &'static str) -> u64 {
         if let Some(old) = self.current.as_ref() {
             self.end(old.id, "replaced");
@@ -168,15 +184,7 @@ impl History {
             record.status = status;
             record.observed = now();
             self.ended = Some(record);
-        }
-    }
-    fn observe(&mut self, id: u64, backend: &str) {
-        if let Some(record) = self.current.as_mut().filter(|r| r.id == id) {
-            record.backend = known_backend(backend);
-            record.output_execution = None;
-            record.observed_backend = true;
-            record.opens = record.opens.saturating_add(1);
-            record.observed = now();
+            self.publication_wake = None;
         }
     }
 }
@@ -254,7 +262,15 @@ impl Session {
     }
     /// Record the instance actually opened, independently of the presentation surface.
     pub fn decoder(&self, name: &str) {
-        HISTORY.lock().unwrap().observe(self.id, name);
+        if let Some(record) = HISTORY
+            .lock()
+            .unwrap()
+            .current
+            .as_mut()
+            .filter(|r| r.id == self.id)
+        {
+            record.observe_backend(known_backend(name));
+        }
     }
     /// The owner confirmed that this media operation was stopped.
     pub fn stopped(&self) {
@@ -291,14 +307,20 @@ pub fn watch_record(generation: u64) -> Option<Record> {
 }
 /// Read the current local publication.
 pub fn publication() -> Option<Record> {
-    HISTORY
-        .lock()
-        .unwrap()
-        .current
-        .as_ref()
-        .filter(|r| !r.source.is_watch())
-        .cloned()
+    HISTORY.lock().unwrap().publication()
 }
+
+/// Read the current publication and arm the sharing panel for the next change.
+/// Repeated reads share one pending notification until the output changes or the session ends.
+pub fn publication_on_change(wake: impl FnOnce() + Send + 'static) -> Option<Record> {
+    let mut history = HISTORY.lock().unwrap();
+    let record = history.publication()?;
+    if history.publication_wake.is_none() {
+        history.publication_wake = Some(Box::new(wake));
+    }
+    Some(record)
+}
+
 pub(crate) fn snapshot() -> Value {
     let (current, ended, exported) = {
         let history = HISTORY.lock().unwrap();
@@ -333,14 +355,6 @@ impl Visit for MediaId {
     }
     fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
 }
-impl Visit for MediaEncoder {
-    fn record_str(&mut self, f: &Field, v: &str) {
-        if f.name() == "encoder" {
-            HISTORY.lock().unwrap().observe(self.0, v);
-        }
-    }
-    fn record_debug(&mut self, _: &Field, _: &dyn std::fmt::Debug) {}
-}
 #[derive(Default)]
 pub(crate) struct FirstOutput {
     backend: Option<&'static str>,
@@ -356,9 +370,14 @@ impl Visit for FirstOutput {
         } else if field.name() == "execution" {
             self.execution = ["software", "hardware"].into_iter().find(|v| *v == value);
         } else if field.name() == "published_codec" {
-            self.codec = ["H.264", "H.265", "AV1", "VP8", "VP9"]
-                .into_iter()
-                .find(|f| *f == value);
+            self.codec = match value {
+                "h264" => Some("H.264"),
+                "h265" => Some("H.265"),
+                "av1" => Some("AV1"),
+                "vp8" => Some("VP8"),
+                "vp9" => Some("VP9"),
+                _ => None,
+            };
         }
     }
     fn record_u64(&mut self, field: &Field, value: u64) {
@@ -372,24 +391,45 @@ impl Visit for FirstOutput {
 }
 impl FirstOutput {
     pub fn apply(self, id: u64, watch: bool) {
-        if let Some(r) = HISTORY
-            .lock()
-            .unwrap()
+        let mut history = HISTORY.lock().unwrap();
+        let Some(r) = history
             .current
             .as_mut()
             .filter(|r| r.id == id && r.source.is_watch() == watch)
-        {
-            if !watch {
-                r.published_codec = self.codec;
-                r.published_size = self.width.zip(self.height);
-            }
+        else {
+            return;
+        };
+        if watch {
             if self.backend.is_some() && self.backend == r.backend {
                 r.output_execution = self.execution;
             }
+            return;
+        }
+
+        let displayed = |r: &Record| {
+            (
+                r.published_codec,
+                r.published_size,
+                r.backend,
+                r.execution(),
+                r.awaiting_backend(),
+            )
+        };
+        let previous = displayed(r);
+        r.observe_backend(self.backend);
+        r.published_codec = self.codec;
+        r.published_size = self.width.zip(self.height);
+        if self.backend.is_some() {
+            r.output_execution = self.execution;
+        }
+        if previous != displayed(r)
+            && let Some(wake) = history.publication_wake.take()
+        {
+            drop(history);
+            wake();
         }
     }
 }
-pub(crate) struct MediaEncoder(pub u64);
 
 #[derive(Default)]
 pub(crate) struct Fallback(pub Option<&'static str>);
@@ -426,6 +466,49 @@ mod tests {
 
     // Media history is process-wide in the application and in this unit-test binary.
     static SESSION_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn publication_wakes_once_per_visible_change_and_never_for_a_replaced_session() {
+        let _lock = SESSION_TEST.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observe = || {
+            let tx = tx.clone();
+            publication_on_change(move || tx.send(publication().unwrap().published_size).unwrap())
+        };
+        let output = |width| FirstOutput {
+            backend: Some("openh264"),
+            codec: Some("H.264"),
+            width: Some(width),
+            height: Some(96),
+            ..Default::default()
+        };
+
+        let first = Session::publish(1, Source::Window, false);
+        assert!(observe().unwrap().awaiting_backend());
+        output(160).apply(first.id, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((160, 96)));
+        assert_eq!(observe().unwrap().published_size, Some((160, 96)));
+        output(160).apply(first.id, false);
+        assert!(rx.try_recv().is_err());
+        output(320).apply(first.id, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((320, 96)));
+        assert_eq!(publication().unwrap().opens, 3);
+
+        observe().unwrap();
+        let next = Session::publish(1, Source::Display, false);
+        output(480).apply(next.id, false);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(observe().unwrap().published_size, Some((480, 96)));
+        first.stopped();
+        output(160).apply(first.id, false);
+        output(160).apply(next.id, true);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(publication().unwrap().published_size, Some((480, 96)));
+        output(640).apply(next.id, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((640, 96)));
+        next.stopped();
+        assert!(observe().is_none());
+    }
 
     #[test]
     fn delayed_zip_write_keeps_the_session_at_destination_confirmation() {
@@ -501,7 +584,15 @@ mod tests {
         let old = Session::publish(10, Source::Window, false);
         assert!(publication().unwrap().awaiting_backend());
         tracing::dispatcher::with_default(&subscriber, || {
-            let event = || tracing::info!(target:"moq_video::encode::producer", encoder="openh264", device="secret-window-title", "capture");
+            old.capture_span().in_scope(|| {
+                tracing::info!(target:"moq_video::encode::producer", encoder="openh264", device="secret-window-title", "probe");
+            });
+            assert!(publication().unwrap().awaiting_backend());
+            let event = || {
+                tracing::info!(target:"moq_video::encode::producer",
+                encoder="openh264", published_codec="h264", execution="software",
+                coded_width=640u32, coded_height=360u32, "published first video output")
+            };
             event();
             assert!(publication().unwrap().awaiting_backend());
             old.capture_span().in_scope(event);
@@ -553,6 +644,9 @@ mod tests {
         assert_eq!(a["current"]["source"], "window");
         assert_eq!(a["current"]["status"], "running");
         assert_eq!(a["current"]["backend"], "openh264");
+        assert_eq!(a["current"]["published_codec"], "H.264");
+        assert_eq!(a["current"]["published_dimensions"], json!([640, 360]));
+        assert_eq!(a["current"]["backend_opens"], 1);
         let pair = read("pair.zip");
         assert_ne!(
             pair["current"]["session_id"],

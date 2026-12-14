@@ -28,7 +28,7 @@ fn video_max_age(has_playable_audio: bool) -> std::time::Duration {
     if has_playable_audio {
         AV_LIVE_EDGE_BUDGET
     } else {
-        std::time::Duration::ZERO
+        crate::watch_session::VIDEO_ONLY_MAX_DELAY
     }
 }
 
@@ -256,7 +256,7 @@ struct VideoTask {
 trait VideoReader: Send + 'static {
     type Frame: Send + 'static;
 
-    fn read(&mut self) -> impl Future<Output = anyhow::Result<Option<Self::Frame>>> + Send;
+    fn read(&mut self) -> impl Future<Output = anyhow::Result<VideoEvent<Self::Frame>>> + Send;
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -277,12 +277,17 @@ impl VideoTask {
             let mut decoded_any = false;
             loop {
                 let event = match reader.read().await {
-                    Ok(Some(frame)) => {
-                        decoded_any = true;
-                        counter.decoded();
-                        VideoEvent::Frame(frame)
+                    Ok(event) => {
+                        match &event {
+                            VideoEvent::Frame(_) => {
+                                decoded_any = true;
+                                counter.decoded();
+                            }
+                            VideoEvent::EncoderEnd => decoded_any = false,
+                            _ => {}
+                        }
+                        event
                     }
-                    Ok(None) => VideoEvent::Ended,
                     Err(error) => {
                         #[cfg(target_os = "windows")]
                         let rejection = if decoded_any {
@@ -290,10 +295,7 @@ impl VideoTask {
                         } else {
                             match error.downcast_ref::<moq_video::Error>() {
                                 Some(moq_video::Error::Codec(_)) => Some(true),
-                                Some(
-                                    moq_video::Error::NoDecoder(_)
-                                    | moq_video::Error::UnsupportedCodec(_),
-                                ) => Some(false),
+                                Some(error) if video_tracks::decoder_rejected(error) => Some(false),
                                 _ => None,
                             }
                         };
@@ -310,7 +312,10 @@ impl VideoTask {
                         }
                     }
                 };
-                let terminal = !matches!(&event, VideoEvent::Frame(_));
+                let terminal = matches!(
+                    &event,
+                    VideoEvent::Ended | VideoEvent::DecoderRejected { .. } | VideoEvent::Failed(_)
+                );
                 if updates
                     .send(VideoUpdate { generation, event })
                     .await
@@ -361,17 +366,42 @@ impl Drop for VideoTask {
 #[derive(Debug)]
 enum VideoEvent<T> {
     Frame(T),
+    Gap { upper_bound: std::time::Duration },
+    EncoderEnd,
     Ended,
     DecoderRejected { error: String, recoverable: bool },
     Failed(String),
 }
 
 #[cfg(target_os = "windows")]
-impl VideoReader for moq_video::decode::Consumer {
+struct LiveVideo {
+    decoder: moq_video::decode::Consumer,
+    max_age: watch::Receiver<std::time::Duration>,
+}
+
+#[cfg(target_os = "windows")]
+impl VideoReader for LiveVideo {
     type Frame = moq_video::Frame;
 
-    async fn read(&mut self) -> anyhow::Result<Option<Self::Frame>> {
-        Ok(moq_video::decode::Consumer::read(self).await?)
+    async fn read(&mut self) -> anyhow::Result<VideoEvent<Self::Frame>> {
+        use moq_video::decode::Read;
+        loop {
+            // Consumer::read keeps in-flight decoder work when a retune wins.
+            tokio::select! {
+                biased;
+                changed = self.max_age.changed() => {
+                    changed?;
+                    self.decoder.set_max_delay(*self.max_age.borrow_and_update());
+                }
+                result = self.decoder.read() => return Ok(match result? {
+                    Some(Read::Frame(frame)) => VideoEvent::Frame(frame),
+                    Some(Read::End { .. }) => VideoEvent::EncoderEnd,
+                    Some(Read::Gap { duration, .. }) => VideoEvent::Gap { upper_bound: duration },
+                    Some(_) => anyhow::bail!("unknown remote video decoder event"),
+                    None => VideoEvent::Ended,
+                }),
+            }
+        }
     }
 }
 
@@ -496,6 +526,20 @@ fn video_config_requires_restart(
         || current.container != next.container
 }
 
+// An open may already be waiting on a fallback, not the preferred rendition.
+// A newer catalog must invalidate that pending subscription if its input moved.
+#[cfg(target_os = "windows")]
+fn pending_inputs_changed(previous: &hang::catalog::Video, next: &hang::catalog::Video) -> bool {
+    use hang::catalog::Reference;
+    previous.renditions.len() != next.renditions.len()
+        || previous.renditions.iter().any(|(name, current)| {
+            next.renditions.get(name).is_none_or(|updated| {
+                current.track(name) != updated.track(name)
+                    || video_config_requires_restart(current, updated)
+            })
+        })
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Clone, PartialEq)]
 struct Selection {
@@ -504,7 +548,6 @@ struct Selection {
     display: Option<(u32, u32)>,
     quarter_turns: u8,
     flip: bool,
-    audio: audio::Selection,
 }
 
 #[cfg(target_os = "windows")]
@@ -531,7 +574,6 @@ impl Selection {
             }
             return Ok(None);
         };
-        let audio = audio::Selection::from_catalog(catalog.audio.clone());
         let rotation = catalog.video.rotation.unwrap_or(0.0);
         anyhow::ensure!(rotation.is_finite(), "remote screen rotation is invalid");
         let quarter_turns = ((rotation.rem_euclid(360.0) / 90.0).round() as u8) % 4;
@@ -544,31 +586,17 @@ impl Selection {
             display,
             quarter_turns,
             flip: catalog.video.flip.unwrap_or(false),
-            audio,
         }))
     }
 
-    async fn decoder(
-        &mut self,
-        session: &moqcast_diagnostics::media::Session,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
-        max_age: std::time::Duration,
-        video: &hang::catalog::Video,
-        excluded: &mut video_tracks::Exclusions,
-    ) -> anyhow::Result<Option<moq_video::decode::Consumer>> {
-        let mut options = moq_video::decode::Options::new();
-        options.start = moq_video::decode::Start::Latest;
-        options.max_delay = max_age;
-        let Some((name, decoder)) =
-            video_tracks::open(video, &self.name, excluded, broadcast, session, options).await?
-        else {
-            return Ok(None);
-        };
-        if name != self.name {
-            self.name = name.into();
-            self.config = video.renditions[name].clone();
-        }
-        Ok(Some(decoder))
+    fn needs_decoder(&self, next: &Self) -> bool {
+        use hang::catalog::Reference;
+        next.name != self.name
+            || next.config.track(&next.name) != self.config.track(&self.name)
+            || video_config_requires_restart(&self.config, &next.config)
+            || next.display != self.display
+            || next.quarter_turns != self.quarter_turns
+            || next.flip != self.flip
     }
 }
 
@@ -609,7 +637,7 @@ async fn send_unless_cancelled<T: Send>(
 pub(crate) async fn run(
     watch: crate::watch_session::WatchSession,
     path: String,
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     events: mpsc::Sender<ViewEvent>,
     frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     mut cancel: watch::Receiver<Option<WatchStop>>,
@@ -634,67 +662,59 @@ pub(crate) async fn run(
                 .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended before the first playable video frame"))?,
         };
         let mut excluded_tracks = video_tracks::Exclusions::new();
-        let (mut selection, decoder, initial_audio, video_max_age) = loop {
-            if let Some(mut selected) = Selection::from_catalog(&current_catalog, &excluded_tracks, false, None)? {
-                let initial_audio = matches!(selected.audio, audio::Selection::Playable { .. });
-                let max_age = video_max_age(initial_audio);
-                let decoder = tokio::select! {
-                    biased;
-                    reason = wait_for_cancel(&mut cancel) => return Ok(Some(reason?)),
-                    decoder = selected.decoder(session, &broadcast, max_age, &current_catalog.video, &mut excluded_tracks) => decoder?,
-                };
-                if let Some(decoder) = decoder {
-                    break (selected, decoder, initial_audio, max_age);
-                }
-                if let Some(reason) = send_unless_cancelled(&mut cancel, &events, ViewEvent::WaitingForVideo { generation }).await? {
-                    return Ok(Some(reason));
-                }
+        let mut selection = loop {
+            if let Some(selected) = Selection::from_catalog(&current_catalog, &excluded_tracks, false, None)? {
+                break selected;
             }
-            let update = tokio::select! {
+            current_catalog = tokio::select! {
                 biased;
                 reason = wait_for_cancel(&mut cancel) => return Ok(Some(reason?)),
                 update = catalog.next() => update?.ok_or_else(|| anyhow::anyhow!("remote screen catalog ended before the first playable video frame"))?,
             };
-            video_tracks::refresh(&mut excluded_tracks, &current_catalog.video, &update.video);
-            current_catalog = update;
         };
-        let mut decoder_name = decoder.name().to_owned();
+        let mut audio_selection = audio::Selection::from_catalog(&current_catalog.audio);
+        let (max_age, _) = watch::channel(video_max_age(audio_selection.playable()));
+        // A Latest join can wait indefinitely for a first group. Keep the opening
+        // future in the owner so catalog changes, withdrawal and stop still win.
+        let open_decoder = |selection: &Selection, video: &hang::catalog::Video, excluded: &video_tracks::Exclusions| {
+            let broadcast = &broadcast;
+            let preferred = selection.name.clone();
+            let video = video.clone();
+            let mut excluded = excluded.clone();
+            let mut options = moq_video::decode::Options::new();
+            options.start = moq_video::decode::Start::Latest;
+            options.delay.max = Some(*max_age.borrow());
+            Box::pin(async move {
+                let opened = video_tracks::open(&video, &preferred, &mut excluded, broadcast, session, options).await?;
+                let opened = opened.map(|(name, decoder)| (name.to_owned(), video.renditions[name].clone(), decoder));
+                Ok::<_, anyhow::Error>((excluded, opened))
+            })
+        };
+        let mut opening = Some(open_decoder(&selection, &current_catalog.video, &excluded_tracks));
+        let mut decoder_name = String::new();
         let (video_updates_tx, mut video_updates_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
         let audio_events = audio::Events::new(generation, &path, &events);
         let mut audio_task = audio::Task::spawn(
             &broadcast,
-            &selection.audio,
+            &audio_selection,
             audio_events.clone(),
             volume.clone(),
         );
         let mut scheduler = sync::VideoScheduler::<PendingFrame>::default();
-        let mut audio_sync_allowed = initial_audio;
+        let mut audio_sync_allowed = audio_selection.playable();
         let mut clock_source = None;
         let mut last_delta_us = None;
         let mut reports = tokio::time::interval(std::time::Duration::from_secs(1));
         reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         reports.tick().await;
         let mut decoder_generation = 1_u64;
-        let mut video_task = Some(VideoTask::spawn(
-            decoder_generation,
-            watch.stats.decoder(decoder_generation),
-            decoder,
-            &video_updates_tx,
-        ));
+        let mut video_task: Option<VideoTask> = None;
         let mut sequence = 0_u64;
         let mut decoder_ready = false;
         let mut presented_video = false;
         let mut accepting_video_frames = true;
         let mut last_timestamp_us = None;
         let mut view_high_water_timestamp_us = None;
-        tracing::info!(
-            view_generation = generation,
-            decoder_generation,
-            decoder = %decoder_name,
-            track = %selection.name,
-            "remote video decoder opened"
-        );
-
         let mut loop_result: anyhow::Result<Option<WatchStop>> = async {
             loop {
                 let anchor = if audio_sync_allowed {
@@ -751,6 +771,7 @@ pub(crate) async fn run(
                         }
                     }
                 }
+                let mut pending_changed = false;
                 let decoded = tokio::select! {
                     biased;
                     reason = wait_for_cancel(&mut cancel) => break Ok(Some(reason?)),
@@ -791,8 +812,53 @@ pub(crate) async fn run(
                         };
                         // Bound exhausted identities to this catalog and never retry a finished track
                         // just because an unrelated property changed.
+                        pending_changed = opening.is_some() && pending_inputs_changed(&current_catalog.video, &update.video);
                         video_tracks::refresh(&mut excluded_tracks, &current_catalog.video, &update.video);
+                        let next_audio = audio::Selection::from_catalog(&update.audio);
+                        if next_audio != audio_selection {
+                            scheduler.reset();
+                            audio_task.stop().await;
+                            audio_sync_allowed = next_audio.playable();
+                            if next_audio.playable() != audio_selection.playable() {
+                                max_age.send_replace(video_max_age(next_audio.playable()));
+                            }
+                            audio_task = audio::Task::spawn(
+                                &broadcast, &next_audio, audio_events.clone(), volume.clone(),
+                            );
+                            audio_selection = next_audio;
+                        }
                         current_catalog = update;
+                        None
+                    }
+                    // A withdrawn reader still owns its terminal result, even before the
+                    // first group. Suspension here would hide a pre-frame EOF forever.
+                    opened = async { opening.as_mut().expect("pending decoder").await }, if opening.is_some() => {
+                        opening = None;
+                        let (excluded, opened) = opened?;
+                        excluded_tracks = excluded;
+                        if let Some((name, config, mut decoder)) = opened {
+                            if name != selection.name {
+                                selection.config = config;
+                                selection.name = name;
+                            }
+                            decoder_name = decoder.name().to_owned();
+                            // Audio can appear or disappear while the first group is pending.
+                            decoder.set_max_delay(*max_age.borrow());
+                            tracing::info!(
+                                view_generation = generation,
+                                decoder_generation,
+                                decoder = %decoder_name,
+                                track = %selection.name,
+                                "remote video decoder opened"
+                            );
+                            video_task = Some(VideoTask::spawn(
+                                decoder_generation,
+                                watch.stats.decoder(decoder_generation),
+                                LiveVideo { decoder, max_age: max_age.subscribe() },
+                                &video_updates_tx,
+                            ));
+                            continue;
+                        }
                         None
                     }
                     update = video_updates_rx.recv(), if video_task.is_some() => {
@@ -804,6 +870,22 @@ pub(crate) async fn run(
                         };
                         match update {
                             VideoEvent::Frame(frame) => Some(frame),
+                            VideoEvent::Gap { upper_bound } => {
+                                tracing::info!(
+                                    view_generation = generation,
+                                    decoder_generation,
+                                    previous_pts_us = ?last_timestamp_us,
+                                    gap_upper_bound_us = %upper_bound.as_micros(),
+                                    "remote video delivery gap"
+                                );
+                                last_timestamp_us = None;
+                                continue;
+                            }
+                            VideoEvent::EncoderEnd => {
+                                // Drained pictures stay queued. Only subscription EOF retires the track.
+                                last_timestamp_us = None;
+                                continue;
+                            }
                             VideoEvent::Ended => {
                                 tracing::info!(view_generation = generation, decoder_generation, "remote video track reached EOF");
                                 excluded_tracks.insert(selection.name.clone(), video_tracks::Exclusion::TrackEnded);
@@ -831,7 +913,8 @@ pub(crate) async fn run(
                         continue;
                     }
                     sequence = sequence.saturating_add(1);
-                    let timestamp_us = decoded.timestamp.as_micros();
+                    let pts = std::time::Duration::try_from(decoded.timestamp)?;
+                    let timestamp_us = pts.as_micros();
                     if let Some(previous_timestamp_us) = last_timestamp_us
                         && timestamp_us < previous_timestamp_us
                     {
@@ -844,7 +927,7 @@ pub(crate) async fn run(
                             previous_pts_us = %previous_timestamp_us,
                             frame_pts_us = %timestamp_us,
                             decoder = %decoder_name,
-                            "decoded video PTS regressed; mux discontinuity is not exposed by moq-video"
+                            "decoded video PTS regressed without a decoder boundary"
                         );
                     }
                     let behind_high_water_us = view_high_water_timestamp_us
@@ -885,7 +968,7 @@ pub(crate) async fn run(
                         sequence,
                     };
                     scheduler.push(
-                        std::time::Duration::from_micros(timestamp_us.min(u128::from(u64::MAX)) as u64),
+                        pts,
                         PendingFrame {
                             decoded,
                             identity,
@@ -897,7 +980,7 @@ pub(crate) async fn run(
                     );
                     continue;
                 }
-                let Some(mut next) = Selection::from_catalog(&current_catalog, &excluded_tracks, presented_video, Some(&selection.name))? else {
+                let Some(next) = Selection::from_catalog(&current_catalog, &excluded_tracks, presented_video, Some(&selection.name))? else {
                     if accepting_video_frames {
                         accepting_video_frames = false;
                         scheduler.reset();
@@ -911,22 +994,23 @@ pub(crate) async fn run(
                     // immediately, but retain the reader for its typed terminal result.
                     if excluded_tracks.contains_key(&selection.name) && let Some(mut task) = video_task.take() {
                         task.stop().await?;
-                        anyhow::ensure!(presented_video || video_tracks::can_recover(&excluded_tracks), "remote screen video track ended before the first playable frame");
+                        // Nearby's old track can finish before its replacement catalog arrives.
+                        // A closed catalog without a first frame is still a startup failure.
+                        if matches!(watch.source, moqcast_diagnostics::media::WatchSource::Relay) {
+                            anyhow::ensure!(presented_video || video_tracks::can_recover(&excluded_tracks), "remote screen video track ended before the first playable frame");
+                        }
                     }
                     continue;
                 };
-                if accepting_video_frames && video_task.is_some() && next == selection {
+                let active = video_task.is_some() || opening.is_some();
+                let video_changed = !active || !accepting_video_frames || pending_changed || selection.needs_decoder(&next);
+                if !video_changed {
+                    selection = next;
                     continue;
                 }
-                let video_changed = video_task.is_none() || !accepting_video_frames || next.name != selection.name
-                    || video_config_requires_restart(&selection.config, &next.config)
-                    || next.display != selection.display
-                    || next.quarter_turns != selection.quarter_turns
-                    || next.flip != selection.flip;
                 tracing::info!(
                     view_generation = generation,
                     decoder_generation,
-                    video_changed,
                     old_track = %selection.name,
                     new_track = %next.name,
                     old_display = ?selection.display,
@@ -937,17 +1021,6 @@ pub(crate) async fn run(
                     new_flip = next.flip,
                     "remote screen catalog changed"
                 );
-                if next.audio != selection.audio {
-                    scheduler.reset();
-                    audio_task.stop().await;
-                    audio_task = audio::Task::spawn(
-                        &broadcast, &next.audio, audio_events.clone(), volume.clone(),
-                    );
-                }
-                if !video_changed {
-                    selection = next;
-                    continue;
-                }
                 watch.stats.clear_decoder();
                 if accepting_video_frames && decoder_ready {
                     frames.send_replace(None);
@@ -960,41 +1033,22 @@ pub(crate) async fn run(
                     // reader's diagnostic scoped to its own generation.
                     tracing::warn!(view_generation = generation, decoder_generation, %error, "replaced video decoder failed");
                 }
+                if active || decoder_ready {
+                    decoder_generation = decoder_generation.saturating_add(1);
+                }
                 video_task = None;
-                let next_decoder = tokio::select! {
-                    biased;
-                    reason = wait_for_cancel(&mut cancel) => break Ok(Some(reason?)),
-                    decoder = next.decoder(session, &broadcast, video_max_age, &current_catalog.video, &mut excluded_tracks) => decoder?,
-                };
                 selection = next;
                 scheduler.reset();
-                let Some(next_decoder) = next_decoder else {
-                    accepting_video_frames = false;
-                    continue;
-                };
                 accepting_video_frames = true;
-                decoder_name = next_decoder.name().to_owned();
-                audio_sync_allowed = initial_audio;
-                decoder_generation = decoder_generation.saturating_add(1);
+                audio_sync_allowed = audio_selection.playable();
                 sequence = 0;
                 decoder_ready = false;
                 last_timestamp_us = None;
-                tracing::info!(
-                    view_generation = generation,
-                    decoder_generation,
-                    decoder = %decoder_name,
-                    track = %selection.name,
-                    "remote video decoder rebuilt after catalog change"
-                );
-                video_task = Some(VideoTask::spawn(
-                    decoder_generation,
-                    watch.stats.decoder(decoder_generation),
-                    next_decoder,
-                    &video_updates_tx,
-                ));
+                opening = Some(open_decoder(&selection, &current_catalog.video, &excluded_tracks));
             }
         }
         .await;
+        drop(opening);
         watch.stats.clear_decoder();
         if let Some(mut task) = video_task.take() {
             let reader_result = task.stop().await;
@@ -1034,7 +1088,7 @@ pub(crate) async fn run(
 pub(crate) async fn run(
     watch: crate::watch_session::WatchSession,
     _path: String,
-    _broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    _broadcast: moq_net::broadcast::Consumer,
     events: mpsc::Sender<ViewEvent>,
     _frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     _cancel: watch::Receiver<Option<WatchStop>>,
@@ -1063,7 +1117,7 @@ impl PlaybackFrame {
     ) -> anyhow::Result<Self> {
         let width = frame.surface.width() as usize;
         let height = frame.surface.height() as usize;
-        let timestamp_us = frame.timestamp.as_micros();
+        let timestamp_us = frame.timestamp.as_micros()?;
         anyhow::ensure!(
             width > 0 && height > 0 && width.is_multiple_of(2) && height.is_multiple_of(2),
             "remote I420 frame dimensions must be non-zero and even"
@@ -1158,9 +1212,9 @@ mod tests {
     impl VideoReader for ControlledReader {
         type Frame = u8;
 
-        async fn read(&mut self) -> anyhow::Result<Option<Self::Frame>> {
+        async fn read(&mut self) -> anyhow::Result<VideoEvent<Self::Frame>> {
             if self.next > self.last {
-                return Ok(None);
+                return Ok(VideoEvent::Ended);
             }
             let event = self.next;
             self.next = self.next.saturating_add(1);
@@ -1177,14 +1231,14 @@ mod tests {
                 .await
                 .ok_or_else(|| anyhow::anyhow!("read release closed"))?;
             read.completed = true;
-            Ok(Some(event))
+            Ok(VideoEvent::Frame(event))
         }
     }
 
     #[test]
-    fn audio_video_share_80ms_and_video_only_skips_stale_groups() {
+    fn audio_video_share_80ms_and_video_only_allows_33ms() {
         assert_eq!(video_max_age(true), std::time::Duration::from_millis(80));
-        assert_eq!(video_max_age(false), std::time::Duration::ZERO);
+        assert_eq!(video_max_age(false), std::time::Duration::from_millis(33));
     }
 
     #[tokio::test]
@@ -1371,9 +1425,9 @@ mod tests {
         }
         impl VideoReader for FailingReader {
             type Frame = u8;
-            async fn read(&mut self) -> anyhow::Result<Option<u8>> {
+            async fn read(&mut self) -> anyhow::Result<VideoEvent<u8>> {
                 if std::mem::take(&mut self.first) {
-                    return Ok(Some(7));
+                    return Ok(VideoEvent::Frame(7));
                 }
                 self.observed.take().unwrap().send(()).unwrap();
                 Err(anyhow::anyhow!("controlled decode failure"))
@@ -1407,7 +1461,7 @@ mod tests {
         impl VideoReader for RejectingReader {
             type Frame = u8;
 
-            async fn read(&mut self) -> anyhow::Result<Option<u8>> {
+            async fn read(&mut self) -> anyhow::Result<VideoEvent<u8>> {
                 Err(self.0.take().unwrap().into())
             }
         }
@@ -1415,11 +1469,12 @@ mod tests {
         let stats = moqcast_playback_stats::PlaybackStats::default();
         let session = stats.begin(1);
         for (error, expected) in [
-            (
-                moq_video::Error::Codec(anyhow::anyhow!("bad settings")),
-                true,
-            ),
+            (moq_video::Error::Codec("bad settings".into()), true),
             (moq_video::Error::NoDecoder("missing".into()), false),
+            (
+                moq_video::Error::UnsupportedConfig("unsupported".into()),
+                false,
+            ),
             (
                 moq_video::Error::UnsupportedCodec("unsupported".into()),
                 false,
@@ -1665,9 +1720,9 @@ mod color_tests {
             decoder_generation: 3,
             sequence: 19,
         };
-        let timestamp = moq_tokio::moq_net::Timestamp::from_micros(123_456).unwrap();
+        let timestamp = moq_net::Timestamp::from_micros(123_456).unwrap();
         let result = PlaybackFrame::from_video(
-            moq_video::Frame::new(Surface::I420(surface), timestamp),
+            moq_video::Frame::new(timestamp, Surface::I420(surface)),
             identity,
             Some((640, 360)),
             turns,
@@ -1702,7 +1757,16 @@ mod color_tests {
     #[test]
     fn full_range_preserves_dark_and_light_gray() {
         let size = Size::new(2, 2);
-        for color in [Color::Bt601Full, Color::Bt709Full] {
+        for color in [
+            Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT601
+            },
+            Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT709
+            },
+        ] {
             for y in [16, 235] {
                 let result = converted(size, uniform(size, y, 128, 128), Some(color), 0, false);
                 assert_pixel(&result, [y, y, y, 255]);
@@ -1714,10 +1778,26 @@ mod color_tests {
     fn explicit_matrix_controls_saturated_red() {
         let size = Size::new(2, 2);
         for (color, y, u, v) in [
-            (Color::Bt601Limited, 81, 90, 240),
-            (Color::Bt709Limited, 63, 102, 240),
-            (Color::Bt601Full, 76, 85, 255),
-            (Color::Bt709Full, 54, 99, 255),
+            (Color::BT601, 81, 90, 240),
+            (Color::BT709, 63, 102, 240),
+            (
+                Color {
+                    range: moq_video::color::Range::Full,
+                    ..Color::BT601
+                },
+                76,
+                85,
+                255,
+            ),
+            (
+                Color {
+                    range: moq_video::color::Range::Full,
+                    ..Color::BT709
+                },
+                54,
+                99,
+                255,
+            ),
         ] {
             let result = converted(size, uniform(size, y, u, v), Some(color), 0, false);
             assert_pixel(&result, [255, 0, 0, 255]);
@@ -1727,7 +1807,7 @@ mod color_tests {
     #[test]
     fn limited_range_preserves_black_and_white() {
         let size = Size::new(2, 2);
-        for color in [Color::Bt601Limited, Color::Bt709Limited] {
+        for color in [Color::BT601, Color::BT709] {
             for (y, expected) in [(16, 0), (235, 255)] {
                 let result = converted(size, uniform(size, y, 128, 128), Some(color), 0, false);
                 assert_pixel(&result, [expected, expected, expected, 255]);
@@ -1751,7 +1831,16 @@ mod color_tests {
         let size = Size::new(2, 4);
         let mut data = vec![32, 64, 96, 128, 160, 192, 208, 224];
         data.extend([128; 4]);
-        let plain = converted(size, data.clone(), Some(Color::Bt601Full), 0, false);
+        let plain = converted(
+            size,
+            data.clone(),
+            Some(Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT601
+            }),
+            0,
+            false,
+        );
         // Fixed asymmetric landmarks check all rotations and the existing platform flip order.
         let expected = [
             [[0, 1, 2, 3, 4, 5, 6, 7], [1, 0, 3, 2, 5, 4, 7, 6]],
@@ -1764,7 +1853,10 @@ mod color_tests {
                 let result = converted(
                     size,
                     data.clone(),
-                    Some(Color::Bt601Full),
+                    Some(Color {
+                        range: moq_video::color::Range::Full,
+                        ..Color::BT601
+                    }),
                     turns as u8,
                     flip != 0,
                 );
@@ -1859,7 +1951,7 @@ mod catalog_tests {
         ] {
             let mut next = current.clone();
             match field {
-                "broadcast" => next.broadcast = Some("./replacement".into()),
+                "broadcast" => next.broadcast = Some("./replacement".try_into().unwrap()),
                 "codec" => next.codec = "avc1.42c01e".parse().unwrap(),
                 "description" => next.description = Some(vec![1, 100, 0, 40].into()),
                 "coded_width" => next.coded_width = Some(1920),

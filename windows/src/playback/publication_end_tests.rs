@@ -1,6 +1,5 @@
 //! Device-free frames through the actual subscriber, decoder and playback loop.
 use super::*;
-use moq_tokio::moq_net;
 use moq_video::encode;
 use moqcast_diagnostics::media::WatchSource;
 
@@ -16,27 +15,27 @@ enum Sequence {
     RejectedReplacementConfig,
     NoPlayableFrame,
     UnplayedTrackEnds,
+    NearbySuccessor,
+    NearbyNoSuccessor,
     MediaFailure,
     RemovedReader,
+    RetargetBeforeFirstFrame,
+    RetargetAfterFirstFrame,
+    ResumeAfterEncoderEnd,
+    StopBeforeFirstFrame(WatchStop),
     Stop(WatchStop),
 }
 
-fn publish_frames(
-    video: &mut encode::Producer,
-    config: &encode::Config,
-    first: u64,
-) -> anyhow::Result<()> {
+async fn publish_frames(video: &mut encode::Producer, first: u64) -> anyhow::Result<()> {
     let size = moq_video::Size::new(160, 96);
     let pixels = [36_u8, 120, 210, 255].repeat(size.pixels() as usize);
-    let mut encoder = encode::Encoder::new(config)?;
     for index in first..first + 6 {
         let frame = moq_video::Frame::new(
-            moq_video::Surface::rgba(&pixels, size)?,
             moq_net::Timestamp::from_micros(index * 33_333)?,
+            moq_video::Surface::rgba(&pixels, size)?,
         );
-        video.publish(&encoder.encode(&frame)?)?;
+        video.write(frame).await?;
     }
-    video.publish(&encoder.finish()?)?;
     Ok(())
 }
 
@@ -80,12 +79,20 @@ fn advertise_disabled_vp8(
 ) -> anyhow::Result<()> {
     let mut config = hang::catalog::VideoConfig::new(hang::catalog::VideoCodec::VP8);
     config.enabled = false;
-    catalog.mutate(|entry| {
-        if remove_first {
-            entry.video.renditions.remove("a.avc3");
-        }
-        entry.video.renditions.insert("disabled-vp8".into(), config);
-    })?;
+    catalog.mutate(
+        |entry| {
+            if remove_first {
+                entry.video.renditions.remove("a.avc3");
+            }
+            entry.video.renditions.insert("disabled-vp8".into(), config);
+        },
+        None,
+    )?;
+    Ok(())
+}
+
+async fn wait_for_demand(mut demand: moq_net::track::Demand, wanted: bool) -> anyhow::Result<()> {
+    while demand.wanted_changed().await? != wanted {}
     Ok(())
 }
 
@@ -108,55 +115,68 @@ fn omit_avcc(
     catalog: &mut moq_mux::catalog::Producer,
 ) -> anyhow::Result<hang::catalog::VideoConfig> {
     let working = catalog.snapshot().video.renditions["a.avc3"].clone();
-    catalog.mutate(|entry| {
-        let video = entry.video.renditions.get_mut("a.avc3").unwrap();
-        // The SDK reports Codec before probing a backend for CMAF without avcC.
-        video.container = hang::catalog::Container::Cmaf {
-            init: vec![1].into(),
-        };
-        video.description = None;
-    })?;
+    catalog.mutate(
+        |entry| {
+            let video = entry.video.renditions.get_mut("a.avc3").unwrap();
+            // CMAF requires avcC, while a legacy H.264 track may use Annex B.
+            video.container = hang::catalog::Container::Cmaf {
+                init: vec![1].into(),
+            };
+            video.description = None;
+        },
+        None,
+    )?;
     Ok(working)
 }
 
 async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
-    let mut broadcast = moq_tokio::origin::spawn().create_broadcast("fixture")?;
+    let route =
+        moq_tokio::origin::spawn().route("fixture", moq_net::origin::RouteOptions::hidden())?;
+    let mut broadcast = route.broadcast().clone();
     let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
-    let mut config = encode::Config::new(160, 96, moq_video::Rate::new(30, 1)?);
-    config.kind = encode::Kind::Software;
-    let rendition = config.probe().await?;
-    let track = |name, catalog: &moq_mux::catalog::Producer| {
-        let producer =
-            broadcast.create_track(name, catalog.track_info(hang::catalog::PRIORITY.video))?;
-        encode::Producer::with_track(producer, catalog.clone(), rendition.clone())
+    let mut config = encode::Config::new(160, 96, moq_video::FrameRate::new(30, 1)?);
+    config.backend = encode::Backend::Software;
+    let track = |name: &str, catalog: &moq_mux::catalog::Producer| {
+        let mut options = encode::Options::new(config.clone());
+        options.track = Some(name.to_owned());
+        encode::Producer::new(&broadcast, catalog.clone(), options)
     };
     // Keep the media producer's own registration active in the removal test.
     // The advertised catalog can then change while the old subscription still receives data.
     let mut private_metadata = moq_net::broadcast::Info::new().produce();
-    let media_catalog = if sequence == Sequence::RemovedReader {
+    let private_registration = matches!(
+        sequence,
+        Sequence::RemovedReader
+            | Sequence::RetargetBeforeFirstFrame
+            | Sequence::RetargetAfterFirstFrame
+    );
+    let media_catalog = if private_registration {
         moq_mux::catalog::Producer::new(&mut private_metadata, Default::default())?
     } else {
         catalog.clone()
     };
-    let mut first = track("a.avc3", &media_catalog)?;
+    let mut first = track("a.avc3", &media_catalog).await?;
     let working = if sequence == Sequence::RejectedStartupConfig {
         Some(omit_avcc(&mut catalog)?)
     } else {
         None
     };
-    if sequence == Sequence::RemovedReader {
-        catalog.mutate(|entry| entry.video = media_catalog.snapshot().video)?;
+    if private_registration {
+        catalog.mutate(|entry| entry.video = media_catalog.snapshot().video, None)?;
     }
     let mut alternate = if sequence == Sequence::AdvertisedAlternative {
-        let mut disabled = rendition.clone();
+        let mut disabled = catalog.snapshot().video.renditions["a.avc3"].clone();
         disabled.enabled = false;
-        catalog.mutate(|entry| {
-            entry
-                .video
-                .renditions
-                .insert("aa.disabled".into(), disabled);
-        })?;
-        Some(track("b.avc3", &catalog)?)
+        catalog.mutate(
+            |entry| {
+                entry
+                    .video
+                    .renditions
+                    .insert("aa.disabled".into(), disabled);
+            },
+            None,
+        )?;
+        Some(track("b.avc3", &catalog).await?)
     } else {
         None
     };
@@ -167,6 +187,7 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     let (_volume, volume) = watch::channel(50);
     let source = match sequence {
         Sequence::AdvertisedAlternative
+        | Sequence::UnplayedTrackEnds
         | Sequence::LaterAlternative
         | Sequence::DisabledOnlyBetweenTracks
         | Sequence::DisabledOnlyBeforeFirstFrame => WatchSource::Relay,
@@ -186,18 +207,25 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     if let Some(working) = working {
         waiting_for_video(&mut inbox).await;
         assert!(received.borrow().is_none());
-        catalog.mutate(|entry| {
-            entry.video.renditions.insert("a.avc3".into(), working);
-        })?;
+        catalog.mutate(
+            |entry| {
+                entry.video.renditions.insert("a.avc3".into(), working);
+            },
+            None,
+        )?;
     }
-    first.demand().used().await?;
+    wait_for_demand(first.demand(), true).await?;
     if !matches!(
         sequence,
         Sequence::NoPlayableFrame
             | Sequence::UnplayedTrackEnds
+            | Sequence::NearbySuccessor
+            | Sequence::NearbyNoSuccessor
             | Sequence::DisabledOnlyBeforeFirstFrame
+            | Sequence::RetargetBeforeFirstFrame
+            | Sequence::StopBeforeFirstFrame(_)
     ) {
-        publish_frames(&mut first, &config, 0)?;
+        publish_frames(&mut first, 0).await?;
         presented(&mut inbox, &received, 1).await;
     }
     match sequence {
@@ -208,13 +236,18 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
             let working = omit_avcc(&mut catalog)?;
             waiting_for_video(&mut inbox).await;
             assert!(received.borrow().is_none());
-            let demand = first.demand();
-            demand.unused().await?;
-            catalog.mutate(|entry| {
-                entry.video.renditions.insert("a.avc3".into(), working);
-            })?;
-            demand.used().await?;
-            publish_frames(&mut first, &config, 30)?;
+            wait_for_demand(first.demand(), false).await?;
+            // The first notification clears the old frame. Wait for the
+            // replacement decoder to reject the incomplete config as well.
+            waiting_for_video(&mut inbox).await;
+            catalog.mutate(
+                |entry| {
+                    entry.video.renditions.insert("a.avc3".into(), working);
+                },
+                None,
+            )?;
+            wait_for_demand(first.demand(), true).await?;
+            publish_frames(&mut first, 30).await?;
             presented(&mut inbox, &received, 2).await;
             catalog.finish()?;
         }
@@ -223,23 +256,47 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
             advertise_disabled_vp8(&mut catalog, true)?;
             waiting_for_video(&mut inbox).await;
             assert!(received.borrow().is_none());
-            assert!(first.demand().is_used());
-            let mut next = track("b.avc3", &catalog)?;
-            next.demand().used().await?;
-            publish_frames(&mut next, &config, 0)?;
+            assert!(first.demand().wanted());
+            let mut next = track("b.avc3", &catalog).await?;
+            wait_for_demand(next.demand(), true).await?;
+            publish_frames(&mut next, 0).await?;
             presented(&mut inbox, &received, 2).await;
             assert_eq!(
                 received.borrow().as_ref().unwrap().identity.view_generation,
                 1
             );
-            next.finish()?;
+            let _finished = next.finish().await?;
             catalog.finish()?;
         }
-        Sequence::UnplayedTrackEnds => first.finish()?,
+        Sequence::UnplayedTrackEnds => {
+            let _finished = first.finish().await?;
+        }
+        Sequence::NearbySuccessor | Sequence::NearbyNoSuccessor => {
+            let finished = first.finish().await?;
+            waiting_for_video(&mut inbox).await;
+            assert!(received.borrow().is_none());
+            drop(finished);
+            if sequence == Sequence::NearbySuccessor {
+                let mut next = track("b.avc3", &catalog).await?;
+                tokio::select! {
+                    result = wait_for_demand(next.demand(), true) => result?,
+                    result = terminal(&mut inbox) => panic!("ended before successor: {result:?}"),
+                }
+                publish_frames(&mut next, 0).await?;
+                presented(&mut inbox, &received, 1).await;
+                let _finished = next.finish().await?;
+                catalog.finish()?;
+            } else {
+                catalog.finish()?;
+            }
+        }
         Sequence::RemovedReader => {
-            catalog.mutate(|entry| {
-                entry.video.renditions.remove("a.avc3");
-            })?;
+            catalog.mutate(
+                |entry| {
+                    entry.video.renditions.remove("a.avc3");
+                },
+                None,
+            )?;
             loop {
                 if let ViewEvent::WaitingForVideo { .. } =
                     inbox.recv().await.expect("wait for replacement")
@@ -248,21 +305,56 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
                 }
             }
             assert!(received.borrow_and_update().is_none());
-            publish_frames(&mut first, &config, 30)?;
-            first.finish()?;
-            first.demand().unused().await?;
+            publish_frames(&mut first, 30).await?;
+            let demand = first.demand();
+            let _finished = first.finish().await?;
+            wait_for_demand(demand, false).await?;
             assert!(
                 received.borrow().is_none(),
                 "a removed video track presented another frame"
             );
             catalog.finish()?;
         }
-        Sequence::Stop(reason) => {
+        Sequence::RetargetBeforeFirstFrame | Sequence::RetargetAfterFirstFrame => {
+            // Nearby keeps the catalog ID. Only the subscribed track moves.
+            let mut next = track("b.avc3", &media_catalog).await?;
+            let mut config = media_catalog.snapshot().video.renditions["b.avc3"].clone();
+            config.track = Some("b.avc3".to_owned());
+            catalog.mutate(
+                |entry| {
+                    entry.video.renditions.insert("a.avc3".to_owned(), config);
+                },
+                None,
+            )?;
+            wait_for_demand(next.demand(), true).await?;
+            assert!(!first.demand().wanted());
+            assert!(received.borrow().is_none());
+            publish_frames(&mut next, 0).await?;
+            presented(&mut inbox, &received, 2).await;
+            catalog.finish()?;
+            let _finished = next.finish().await?;
+        }
+        Sequence::ResumeAfterEncoderEnd => {
+            first.discontinuity().await?;
+            publish_frames(&mut first, 30).await?;
+            let resumed = received
+                .wait_for(|frame| {
+                    frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.timestamp_us >= 30 * 33_333)
+                })
+                .await?;
+            assert_eq!(resumed.as_ref().unwrap().identity.decoder_generation, 1);
+            catalog.finish()?;
+        }
+        Sequence::Stop(reason) | Sequence::StopBeforeFirstFrame(reason) => {
             stop.send_replace(Some(reason));
             subscriber.await?.map_err(anyhow::Error::msg)?;
+            assert!(!first.demand().wanted());
             return Ok(());
         }
-        Sequence::MediaFailure => first.abort(moq_net::Error::Transport("fixture failure".into())),
+        // An unfinished local producer delivers a read error to its subscriber.
+        Sequence::MediaFailure => drop(first),
         Sequence::DisabledOnlyBetweenTracks => {
             use moq_mux::catalog::{CatalogFormat, Consumer, Stream};
             let mut observer =
@@ -272,38 +364,38 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
                     .next()
                     .await?
                     .unwrap()
+                    .value
                     .video
                     .renditions
                     .contains_key("a.avc3")
             );
             advertise_disabled_vp8(&mut catalog, false)?;
-            first.finish()?;
-            drop(first);
+            drop(first.finish().await?);
             loop {
-                let tracks = observer.next().await?.unwrap().video.renditions;
+                let tracks = observer.next().await?.unwrap().value.video.renditions;
                 if tracks.len() == 1 && tracks.contains_key("disabled-vp8") {
                     break;
                 }
             }
             waiting_for_video(&mut inbox).await;
             assert!(received.borrow().is_none());
-            let mut next = track("b.avc3", &catalog)?;
+            let mut next = track("b.avc3", &catalog).await?;
             let demand = next.demand();
             tokio::select! {
-                used = demand.used() => used?,
+                used = wait_for_demand(demand, true) => used?,
                 result = terminal(&mut inbox) => panic!("already playing session rejected the catalog gap: {result:?}"),
             }
-            publish_frames(&mut next, &config, 0)?;
+            publish_frames(&mut next, 0).await?;
             presented(&mut inbox, &received, 2).await;
             assert_eq!(
                 received.borrow().as_ref().unwrap().identity.view_generation,
                 1
             );
-            next.finish()?;
+            let _finished = next.finish().await?;
             catalog.finish()?;
         }
         Sequence::VideoFirst | Sequence::LaterAlternative | Sequence::AdvertisedAlternative => {
-            first.finish()?;
+            let _finished = first.finish().await?;
             if sequence != Sequence::AdvertisedAlternative {
                 // Observe the old decoder releasing its output before allowing
                 // either the replacement or the catalog EOF to arrive.
@@ -317,12 +409,12 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
                     }
                 }
                 if sequence == Sequence::LaterAlternative {
-                    alternate = Some(track("b.avc3", &catalog)?);
+                    alternate = Some(track("b.avc3", &catalog).await?);
                 }
             }
             if let Some(ref mut next) = alternate {
-                next.demand().used().await?;
-                publish_frames(next, &config, 0)?;
+                wait_for_demand(next.demand(), true).await?;
+                publish_frames(next, 0).await?;
                 presented(&mut inbox, &received, 2).await;
             }
             catalog.finish()?;
@@ -331,7 +423,10 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
     let result = terminal(&mut inbox).await;
     if matches!(
         sequence,
-        Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds | Sequence::MediaFailure
+        Sequence::NoPlayableFrame
+            | Sequence::UnplayedTrackEnds
+            | Sequence::NearbyNoSuccessor
+            | Sequence::MediaFailure
     ) {
         assert!(
             result.is_err(),
@@ -345,7 +440,10 @@ async fn exercise(sequence: Sequence) -> anyhow::Result<()> {
         joined.is_err(),
         matches!(
             sequence,
-            Sequence::NoPlayableFrame | Sequence::UnplayedTrackEnds | Sequence::MediaFailure
+            Sequence::NoPlayableFrame
+                | Sequence::UnplayedTrackEnds
+                | Sequence::NearbyNoSuccessor
+                | Sequence::MediaFailure
         )
     );
     Ok(())
@@ -397,7 +495,9 @@ async fn rejected_replacement_config_recovers_on_the_same_track() {
 
 #[tokio::test]
 async fn disabled_only_catalog_at_startup_reports_no_supported_video() -> anyhow::Result<()> {
-    let mut broadcast = moq_tokio::origin::spawn().create_broadcast("fixture")?;
+    let route =
+        moq_tokio::origin::spawn().route("fixture", moq_net::origin::RouteOptions::hidden())?;
+    let mut broadcast = route.broadcast().clone();
     let mut catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
     advertise_disabled_vp8(&mut catalog, false)?;
     let (events, mut inbox) = mpsc::channel(16);
@@ -443,7 +543,39 @@ async fn removing_a_live_track_hides_its_frames_before_its_reader_ends() {
 }
 
 #[tokio::test]
-async fn an_exhausted_video_before_any_frame_is_a_startup_failure() {
+async fn same_catalog_id_replaces_both_pending_and_playing_subscriptions() {
+    verify(Sequence::RetargetBeforeFirstFrame).await;
+    verify(Sequence::RetargetAfterFirstFrame).await;
+}
+
+#[tokio::test]
+async fn stopping_or_withdrawing_before_the_first_group_releases_the_subscription() {
+    for reason in [
+        WatchStop::User,
+        WatchStop::Withdrawn,
+        WatchStop::ConnectionLost,
+    ] {
+        verify(Sequence::StopBeforeFirstFrame(reason)).await;
+    }
+}
+
+#[tokio::test]
+async fn encoder_end_can_resume_without_replacing_the_subscription() {
+    verify(Sequence::ResumeAfterEncoderEnd).await;
+}
+
+#[tokio::test]
+async fn nearby_can_replace_an_ended_track_before_the_first_frame() {
+    verify(Sequence::NearbySuccessor).await;
+}
+
+#[tokio::test]
+async fn nearby_fails_when_the_catalog_ends_without_a_first_frame() {
+    verify(Sequence::NearbyNoSuccessor).await;
+}
+
+#[tokio::test]
+async fn relay_exhausted_before_any_frame_is_a_startup_failure() {
     verify(Sequence::UnplayedTrackEnds).await;
 }
 

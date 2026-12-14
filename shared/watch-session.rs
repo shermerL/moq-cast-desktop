@@ -2,6 +2,10 @@
 use moqcast_diagnostics::media;
 use moqcast_playback_stats::PlaybackStats;
 
+// Allow the previous group's FIN to be acknowledged across a keyframe boundary.
+// This is an expiry limit, not a minimum playout delay.
+pub(crate) const VIDEO_ONLY_MAX_DELAY: std::time::Duration = std::time::Duration::from_millis(33);
+
 /// The reason the runtime interrupted a watch that still owned its media.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WatchStop {

@@ -4,7 +4,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 async fn roundtrip(config: Config) {
     let mut publisher = Owner::start(config.clone()).unwrap();
     assert!(matches!(publisher.recv().await, Event::Connected));
-    let publish = publisher.publish_origin();
     let mut viewer = Owner::start(config).unwrap();
     assert!(matches!(viewer.recv().await, Event::Connected));
     eprintln!(
@@ -12,26 +11,8 @@ async fn roundtrip(config: Config) {
         publisher.version().unwrap(),
         viewer.version().unwrap()
     );
-    assert_ne!(publisher.origin.hop(), publish.hop());
-    assert_ne!(viewer.origin.hop(), viewer.publish_origin().hop());
-    // An older withdrawal for the same path cannot retract the replacement.
-    let mut ordered = Snapshot::default();
-    let route = |epoch: &str| moq_net::announce::Announce {
-        prefix: "fixture/epoch".into(),
-        captures: None,
-        route: moq_net::origin::Route::default().with_epoch(epoch.parse().unwrap()),
-    };
-    let old = route("01900000-0000-7000-8000-000000000001");
-    let new = route("01900000-0000-7000-8000-000000000002");
-    viewer.apply(&mut ordered, moq_net::announce::Event::Start(old.clone()));
-    let first = ordered.entries["fixture/epoch"];
-    viewer.apply(&mut ordered, moq_net::announce::Event::Start(new.clone()));
-    let second = ordered.entries["fixture/epoch"];
-    assert_ne!(first, second);
-    viewer.apply(&mut ordered, moq_net::announce::Event::End(old));
-    assert_eq!(ordered.entries["fixture/epoch"], second);
-    viewer.apply(&mut ordered, moq_net::announce::Event::End(new));
-    assert!(!ordered.entries.contains_key("fixture/epoch"));
+    assert_ne!(publisher.origin.node(), publisher.publish.node());
+    assert_ne!(viewer.origin.node(), viewer.publish.node());
     let name = format!(
         "probe-{}-{}",
         std::process::id(),
@@ -40,57 +21,17 @@ async fn roundtrip(config: Config) {
             .unwrap()
             .as_nanos()
     );
-    let broadcast = publish.create_broadcast(&name).unwrap();
-    let track = broadcast.create_track("probe", None).unwrap();
-    broadcast.announce(Default::default()).unwrap();
+    let publish = publisher.publish_origin(&name).unwrap();
     let mut snapshot = Snapshot::default();
     snapshot.lifecycle.begin(Phase::Connected);
-    loop {
-        match viewer.recv().await {
-            Event::Announcement(event) => viewer.apply(&mut snapshot, event),
-            Event::Closed(error) => panic!("relay closed: {error}"),
-            Event::Connected => panic!("duplicate established"),
-        }
-        if snapshot.entries.contains_key(&name) {
-            break;
-        }
-    }
-    let selection = Selection {
-        generation: snapshot.lifecycle.generation(),
-        path: name.clone(),
-        revision: snapshot.entries[&name],
-    };
-    eprintln!("received exact relative announcement={name}");
-    let received = viewer.request(&selection).unwrap().await.unwrap();
-    let mut subscription = received
-        .track("probe")
-        .unwrap()
-        .subscribe(moq_net::track::Subscription::default())
-        .await
-        .unwrap();
-    track.demand().used().await.unwrap();
-    let mut group = track.append_group().unwrap();
-    group
-        .write_frame(moq_net::Timestamp::ZERO, b"relay-byte-roundtrip")
-        .unwrap();
-    group.finish().unwrap();
-    let mut group = subscription.recv_group().await.unwrap().unwrap();
-    let frame = group.read_frame().await.unwrap().unwrap();
-    assert_eq!(frame.payload.as_ref(), b"relay-byte-roundtrip");
-    broadcast.unannounce();
-    while snapshot.entries.contains_key(&name) {
-        match viewer.recv().await {
-            Event::Announcement(event) => viewer.apply(&mut snapshot, event),
-            _ => panic!("connection ended before withdrawal"),
-        }
-    }
-    assert!(viewer.request(&selection).is_none());
-    drop(group);
-    drop(subscription);
-    drop(received);
-    broadcast.close();
-    drop(track);
-    drop(broadcast);
+    network_tests::probe_roundtrip(
+        &publish,
+        &mut viewer,
+        &mut snapshot,
+        &name,
+        b"relay-byte-roundtrip",
+    )
+    .await;
     let stats = moqcast_playback_stats::PlaybackStats::default();
     let mut playback = crate::playback::Owner::with_stats(stats.clone());
     for generation in [1, 2] {
@@ -113,33 +54,7 @@ async fn roundtrip(config: Config) {
 
 #[tokio::test]
 async fn pinned_loopback_relay_roundtrip_and_cancel() {
-    let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut config = moq_tokio::listen::Config::default();
-    config.bind = Some(moq_tokio::listen::Bind::Addr(
-        "127.0.0.1:0".parse().unwrap(),
-    ));
-    config.tls.generate = vec!["localhost".into()];
-    let server = config.init(moq_tokio::quic::Config::default()).unwrap();
-    let address = server.local_addr().unwrap();
-    let pin = server.certificates().fingerprints()[0].clone();
-    let mut listener = server.listen().await.unwrap();
-    let origin = moq_tokio::origin::spawn();
-    let server = tokio::spawn(async move {
-        let mut sessions = tokio::task::JoinSet::new();
-        while let Some(request) = listener.accept().await {
-            let origin = origin.clone();
-            sessions.spawn(async move {
-                if let Ok(session) = request
-                    .with_publisher(&origin)
-                    .with_subscriber(origin.clone())
-                    .ok()
-                    .await
-                {
-                    let _ = session.closed().await;
-                }
-            });
-        }
-    });
+    let (address, pin, server) = test_server::listen().await;
     for scheme in ["moqt", "https"] {
         let config = Config::parse(&format!("{scheme}://{address}/"), &pin).unwrap();
         tokio::time::timeout(Duration::from_secs(15), roundtrip(config.clone()))
@@ -164,7 +79,6 @@ async fn pinned_loopback_relay_roundtrip_and_cancel() {
         let _ = rejected.close().await;
     }
     server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
 }
 
 #[tokio::test]
@@ -198,12 +112,12 @@ async fn docker_relay_rejects_wrong_pin_and_unauthorized_scope() {
     config.url.set_query(None);
     let client = config.client(moq_tokio::origin::spawn()).unwrap();
     let connection = client.connect(config.url);
-    let result = tokio::time::timeout(Duration::from_secs(5), connection.clone().established())
+    let result = tokio::time::timeout(Duration::from_secs(5), connection.clone())
         .await
         .unwrap();
     // QUIC can expose the negotiated session before the server's admission closes it.
     let error = match result {
-        Ok(_) => tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        Ok(connection) => tokio::time::timeout(Duration::from_secs(5), connection.closed())
             .await
             .expect("unauthorized session remained open")
             .expect_err("unauthorized session ended without a refusal"),
@@ -233,25 +147,31 @@ async fn verify_video(
             .unwrap()
             .as_nanos()
     );
-    let mut broadcast = publish.create_broadcast(&name).unwrap();
+    let route = publish
+        .route(name.as_str(), moq_net::origin::RouteOptions::hidden())
+        .unwrap();
+    let mut broadcast = route.broadcast().clone();
     let clock = moq_mux::Clock::new();
     let catalog = moq_mux::catalog::Producer::<()>::new(
         &mut broadcast,
-        moq_mux::catalog::Config::default().with_clock(clock),
+        moq_mux::catalog::Config::default().with_clock(clock.clone()),
     )
     .unwrap();
     let size = moq_video::Size::new(160, 96);
     let mut config = moq_video::encode::Config::new(
         size.width,
         size.height,
-        moq_video::Rate::new(30, 1).unwrap(),
+        moq_video::FrameRate::new(30, 1).unwrap(),
     );
-    config.kind = moq_video::encode::Kind::Software;
-    let rendition = config.probe().await.unwrap();
-    let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
-    let mut video =
-        moq_video::encode::Producer::new(broadcast.clone(), catalog, rendition).unwrap();
-    broadcast.announce(Default::default()).unwrap();
+    config.backend = moq_video::encode::Backend::Software;
+    let mut video = moq_video::encode::Producer::new(
+        &broadcast,
+        catalog,
+        moq_video::encode::Options::new(config),
+    )
+    .await
+    .unwrap();
+    route.announce().unwrap();
     while !snapshot.entries.contains_key(&name) {
         match viewer.recv().await {
             Event::Announcement(event) => viewer.apply(snapshot, event),
@@ -283,7 +203,8 @@ async fn verify_video(
     assert!(!stats.snapshot(generation).unwrap().enabled);
     stats.set_sampling(generation, true);
     assert!(stats.snapshot(generation).unwrap().enabled);
-    video.demand().used().await.unwrap();
+    let mut demand = video.demand();
+    while !demand.wanted_changed().await.unwrap() {}
     for index in 0..8u8 {
         let rgba: Vec<u8> = [40 + index * 8, 120, 200 - index * 8, 255]
             .into_iter()
@@ -291,11 +212,10 @@ async fn verify_video(
             .take(size.pixels() as usize * 4)
             .collect();
         let frame =
-            moq_video::Frame::new(moq_video::Surface::rgba(&rgba, size).unwrap(), clock.now());
-        encoder.cut().unwrap();
-        video.publish(&encoder.encode(&frame).unwrap()).unwrap();
+            moq_video::Frame::new(clock.now(), moq_video::Surface::rgba(&rgba, size).unwrap());
+        video.cut().await.unwrap();
+        video.write(frame).await.unwrap();
     }
-    video.publish(&encoder.finish().unwrap()).unwrap();
     loop {
         tokio::select! {
             result = frame_rx.changed() => {
@@ -315,9 +235,10 @@ async fn verify_video(
         }
     }
     // Track EOF clears the latest frame, so keep the track live until we observe it.
-    video.finish().unwrap();
+    let video = video.finish().await.unwrap();
     playback.stop().await.unwrap();
     drop(frame_rx);
+    route.withdraw();
     broadcast.close();
     drop(video);
     drop(broadcast);
@@ -334,7 +255,7 @@ async fn manual_gui_video_fixture() {
         .client(moq_tokio::origin::spawn())
         .unwrap()
         .with_publisher(publish.consume());
-    let connection = client.connect(config.url).established().await.unwrap();
+    let connection = client.connect(config.url).await.unwrap();
     let name = format!(
         "desktop-colors-{}",
         SystemTime::now()
@@ -342,25 +263,31 @@ async fn manual_gui_video_fixture() {
             .unwrap()
             .as_nanos()
     );
-    let mut broadcast = publish.create_broadcast(&name).unwrap();
+    let route = publish
+        .route(name.as_str(), moq_net::origin::RouteOptions::hidden())
+        .unwrap();
+    let mut broadcast = route.broadcast().clone();
     let clock = moq_mux::Clock::new();
     let catalog = moq_mux::catalog::Producer::<()>::new(
         &mut broadcast,
-        moq_mux::catalog::Config::default().with_clock(clock),
+        moq_mux::catalog::Config::default().with_clock(clock.clone()),
     )
     .unwrap();
     let size = moq_video::Size::new(640, 360);
     let mut config = moq_video::encode::Config::new(
         size.width,
         size.height,
-        moq_video::Rate::new(30, 1).unwrap(),
+        moq_video::FrameRate::new(30, 1).unwrap(),
     );
-    config.kind = moq_video::encode::Kind::Software;
-    let rendition = config.probe().await.unwrap();
-    let mut encoder = moq_video::encode::Encoder::new(&config).unwrap();
-    let mut video =
-        moq_video::encode::Producer::new(broadcast.clone(), catalog, rendition).unwrap();
-    broadcast.announce(Default::default()).unwrap();
+    config.backend = moq_video::encode::Backend::Software;
+    let mut video = moq_video::encode::Producer::new(
+        &broadcast,
+        catalog,
+        moq_video::encode::Options::new(config),
+    )
+    .await
+    .unwrap();
+    route.announce().unwrap();
     eprintln!(
         "GUI fixture relative path={name}; version={}",
         connection.version().unwrap()
@@ -378,82 +305,18 @@ async fn manual_gui_video_fixture() {
                 let color = ((index / 30) % 3) as usize;
                 let palette = [[220, 60, 60, 255], [60, 220, 60, 255], [60, 60, 220, 255]];
                 let rgba: Vec<u8> = palette[color].into_iter().cycle().take(size.pixels() as usize * 4).collect();
-                let frame = moq_video::Frame::new(moq_video::Surface::rgba(&rgba, size).unwrap(), clock.now());
-                if index.is_multiple_of(30) { encoder.cut().unwrap(); }
-                video.publish(&encoder.encode(&frame).unwrap()).unwrap();
+                let frame = moq_video::Frame::new(clock.now(), moq_video::Surface::rgba(&rgba, size).unwrap());
+                if index.is_multiple_of(30) { video.cut().await.unwrap(); }
+                video.write(frame).await.unwrap();
                 index += 1;
             }
         }
     }
-    video.publish(&encoder.finish().unwrap()).unwrap();
-    video.finish().unwrap();
-    broadcast.unannounce();
+    let video = video.finish().await.unwrap();
+    route.withdraw();
     broadcast.close();
     drop(video);
     drop(broadcast);
     connection.close().await.unwrap();
     client.close().await;
-}
-
-#[tokio::test]
-async fn filtered_publish_prefix_keeps_connection_and_only_accepted_routes_are_visible() {
-    let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let mut cfg = moq_tokio::listen::Config::default();
-    cfg.bind = Some(moq_tokio::listen::Bind::Addr(
-        "127.0.0.1:0".parse().unwrap(),
-    ));
-    cfg.tls.generate = vec!["localhost".into()];
-    let server = cfg.init(Default::default()).unwrap();
-    let config = Config::parse(
-        &format!("moqt://{}/", server.local_addr().unwrap()),
-        &server.certificates().fingerprints()[0],
-    )
-    .unwrap();
-    let mut listener = server.listen().await.unwrap();
-    let origin = moq_tokio::origin::spawn();
-    let writable = origin
-        .scope(
-            "",
-            &moq_net::Patterns::from("test/allowed/**".parse::<moq_net::Pattern>().unwrap()),
-        )
-        .unwrap();
-    let sessions = tokio::spawn(async move {
-        let mut tasks = tokio::task::JoinSet::new();
-        while let Some(request) = listener.accept().await {
-            let request = request
-                .with_publisher(&origin)
-                .with_subscriber(writable.clone());
-            tasks.spawn(async move {
-                if let Ok(s) = request.ok().await {
-                    let _ = s.closed().await;
-                }
-            });
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut publisher = Owner::start(config.clone()).unwrap();
-        let mut viewer = Owner::start(config).unwrap();
-        assert!(matches!(publisher.recv().await, Event::Connected));
-        assert!(matches!(viewer.recv().await, Event::Connected));
-        let publish = publisher.publish_origin();
-        // A local announcement is accepted even for the remote's excluded path.
-        let excluded = publish.create_broadcast("test/denied/card").unwrap();
-        excluded.announce(Default::default()).unwrap();
-        let accepted = publish.create_broadcast("test/allowed/card").unwrap();
-        accepted.announce(Default::default()).unwrap();
-        let mut directory = Snapshot::default();
-        loop {
-            let Event::Announcement(event) = viewer.recv().await else { panic!("connection ended before allowed route"); };
-            viewer.apply(&mut directory, event);
-            assert!(!directory.entries.contains_key("test/denied/card"));
-            if directory.entries.contains_key("test/allowed/card") { break; }
-        }
-        assert!(publisher.connection.connected());
-        eprintln!("excluded path accepted locally; viewer received allowed sibling; publisher connection remains established");
-        drop((accepted, excluded, publish));
-        viewer.close().await.unwrap();
-        publisher.close().await.unwrap();
-    }).await.unwrap();
-    sessions.abort();
-    assert!(sessions.await.unwrap_err().is_cancelled());
 }

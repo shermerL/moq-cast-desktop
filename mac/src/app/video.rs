@@ -124,7 +124,7 @@ impl Presenter {
                         .update_egui_texture_from_wgpu_texture(
                             &self.state.device,
                             &output.create_view(&Default::default()),
-                            render::wgpu::FilterMode::Linear,
+                            egui_wgpu::wgpu::FilterMode::Linear,
                             texture.id,
                         );
                 }
@@ -133,7 +133,7 @@ impl Presenter {
             None => self.state.renderer.write().register_native_texture(
                 &self.state.device,
                 &output.create_view(&Default::default()),
-                render::wgpu::FilterMode::Linear,
+                egui_wgpu::wgpu::FilterMode::Linear,
             ),
         };
         self.size = Some(size);

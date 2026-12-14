@@ -5,6 +5,8 @@ mod desktop;
 mod diagnostics;
 #[path = "../../shared/diagnostics/native_ui.rs"]
 mod media_diagnostics;
+#[cfg(test)]
+pub(crate) use media_diagnostics::sharing as sharing_information;
 #[path = "../../shared/diagnostics/media_intent.rs"]
 mod media_intent;
 use media_intent::{Destination, MediaIntent};

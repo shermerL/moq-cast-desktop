@@ -7,7 +7,6 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, trace};
 
-use crate::current_time_millis;
 use crate::error::{e_fmt, Error, Result};
 use crate::service_info::{decode_txt, is_unicast_link_local, DnsRegistry, MyIntf, ServiceInfo};
 
@@ -25,6 +24,7 @@ use std::{
     hash::Hash,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     str,
+    time::{Duration, Instant},
 };
 
 /// Represents a network interface identifier defined by the OS.
@@ -289,7 +289,7 @@ impl fmt::Display for RRType {
 pub const CLASS_IN: u16 = 1;
 pub const CLASS_MASK: u16 = 0x7FFF;
 
-/// Cache-flush bit: the most significant bit of the rrclass field of the resource record.
+/// Cache-flush bit: the most significant bit of the rrclass field of the resource record.  
 pub const CLASS_CACHE_FLUSH: u16 = 0x8000;
 
 /// RFC 6762 §6.7: The resource record TTL given in a legacy unicast response SHOULD NOT
@@ -455,13 +455,15 @@ impl DnsEntryExt for DnsQuestion {
 #[derive(Debug, Clone)]
 pub struct DnsRecord {
     pub(crate) entry: DnsEntry,
-    ttl: u32,     // in seconds, 0 means this record should not be cached
-    created: u64, // UNIX time in millis
-    expires: u64, // expires at this UNIX time in millis
+    ttl: u32, // in seconds, 0 means this record should not be cached
+    /// When this record was created (received or registered).
+    created: Instant,
+    /// When this record expires.
+    expires: Instant,
 
     /// Support re-query an instance before its PTR record expires.
     /// See https://datatracker.ietf.org/doc/html/rfc6762#section-5.2
-    refresh: u64, // UNIX time in millis
+    refresh: Instant,
 
     /// If conflict resolution decides to change the name, this is the new one.
     new_name: Option<String>,
@@ -469,7 +471,7 @@ pub struct DnsRecord {
 
 impl DnsRecord {
     fn new(name: &str, ty: RRType, class: u16, ttl: u32) -> Self {
-        let created = current_time_millis();
+        let created = Instant::now();
 
         // From RFC 6762 section 5.2:
         // "... The querier should plan to issue a query at 80% of the record
@@ -492,31 +494,31 @@ impl DnsRecord {
         self.ttl
     }
 
-    pub const fn get_expire_time(&self) -> u64 {
+    pub const fn get_expire_time(&self) -> Instant {
         self.expires
     }
 
-    pub const fn get_refresh_time(&self) -> u64 {
+    pub const fn get_refresh_time(&self) -> Instant {
         self.refresh
     }
 
-    pub const fn is_expired(&self, now: u64) -> bool {
+    pub fn is_expired(&self, now: Instant) -> bool {
         now >= self.expires
     }
 
     /// Returns whether record expires in 1 second.
     ///
     /// This is useful because mDNS sets TTL to 1 (not 0) for expiring records.
-    pub const fn expires_soon(&self, now: u64) -> bool {
-        now + 1000 >= self.expires
+    pub fn expires_soon(&self, now: Instant) -> bool {
+        now + Duration::from_millis(1000) >= self.expires
     }
 
-    pub const fn refresh_due(&self, now: u64) -> bool {
+    pub fn refresh_due(&self, now: Instant) -> bool {
         now >= self.refresh
     }
 
     /// Returns whether `now` (in millis) has passed half of TTL.
-    pub fn halflife_passed(&self, now: u64) -> bool {
+    pub fn halflife_passed(&self, now: Instant) -> bool {
         let halflife = get_expiration_time(self.created, self.ttl, 50);
         now > halflife
     }
@@ -532,14 +534,14 @@ impl DnsRecord {
     }
 
     /// Returns if this record is due for refresh. If yes, `refresh` time is updated.
-    pub fn refresh_maybe(&mut self, now: u64) -> bool {
+    pub fn refresh_maybe(&mut self, now: Instant) -> bool {
         if self.is_expired(now) || !self.refresh_due(now) {
             return false;
         }
 
         trace!(
             "{} qtype {} is due to refresh",
-            &self.entry.name,
+            self.entry.name,
             self.entry.ty
         );
 
@@ -562,20 +564,38 @@ impl DnsRecord {
         true
     }
 
-    /// Returns the remaining TTL in seconds
-    fn get_remaining_ttl(&self, now: u64) -> u32 {
-        let remaining_millis = get_expiration_time(self.created, self.ttl, 100) - now;
-        cmp::max(0, remaining_millis / 1000) as u32
-    }
-
     /// Return the absolute time for this record being created
-    pub const fn get_created(&self) -> u64 {
+    pub const fn get_created(&self) -> Instant {
         self.created
     }
 
-    /// Set the absolute expiration time in millis
-    fn set_expire(&mut self, expire_at: u64) {
+    /// Set the expiration time
+    fn set_expire(&mut self, expire_at: Instant) {
         self.expires = expire_at;
+    }
+
+    /// Moves this record's timestamps back by `elapsed`, as if `elapsed`
+    /// more time had passed since it was created.
+    ///
+    /// If a timestamp cannot be moved back that far, the record is marked
+    /// expired instead.
+    fn age_by(&mut self, elapsed: Duration) {
+        match (
+            self.created.checked_sub(elapsed),
+            self.expires.checked_sub(elapsed),
+            self.refresh.checked_sub(elapsed),
+        ) {
+            (Some(created), Some(expires), Some(refresh)) => {
+                self.created = created;
+                self.expires = expires;
+                self.refresh = refresh;
+            }
+            _ => {
+                // `created` is in the past, so the record is expired now.
+                self.expires = self.created;
+                self.refresh = self.created;
+            }
+        }
     }
 
     fn reset_ttl(&mut self, other: &Self) {
@@ -592,11 +612,9 @@ impl DnsRecord {
     }
 
     /// Modify TTL to reflect the remaining life time from `now`.
-    pub fn update_ttl(&mut self, now: u64) {
-        if now > self.created {
-            let elapsed = now - self.created;
-            self.ttl -= (elapsed / 1000) as u32;
-        }
+    pub fn update_ttl(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.created);
+        self.ttl = self.ttl.saturating_sub(elapsed.as_secs() as u32);
     }
 
     pub fn set_new_name(&mut self, new_name: String) {
@@ -696,33 +714,38 @@ pub trait DnsRecordExt: fmt::Debug {
         self.get_record_mut().reset_ttl(other.get_record());
     }
 
-    fn get_created(&self) -> u64 {
+    fn get_created(&self) -> Instant {
         self.get_record().get_created()
     }
 
-    fn get_expire(&self) -> u64 {
+    fn get_expire(&self) -> Instant {
         self.get_record().get_expire_time()
     }
 
-    fn set_expire(&mut self, expire_at: u64) {
+    fn set_expire(&mut self, expire_at: Instant) {
         self.get_record_mut().set_expire(expire_at);
     }
 
     /// Set expire as `expire_at` if it is sooner than the current `expire`.
-    fn set_expire_sooner(&mut self, expire_at: u64) {
+    fn set_expire_sooner(&mut self, expire_at: Instant) {
         if expire_at < self.get_expire() {
             self.get_record_mut().set_expire(expire_at);
         }
     }
 
+    /// Ages the record by `elapsed`.
+    fn age_by(&mut self, elapsed: Duration) {
+        self.get_record_mut().age_by(elapsed);
+    }
+
     /// Returns true if the record expires in 1 second from `now`.
-    fn expires_soon(&self, now: u64) -> bool {
+    fn expires_soon(&self, now: Instant) -> bool {
         self.get_record().expires_soon(now)
     }
 
     /// Given `now`, if the record is due to refresh, this method updates the refresh time
     /// and returns the new refresh time. Otherwise, returns None.
-    fn updated_refresh_time(&mut self, now: u64) -> Option<u64> {
+    fn updated_refresh_time(&mut self, now: Instant) -> Option<Instant> {
         if self.get_record_mut().refresh_maybe(now) {
             Some(self.get_record().get_refresh_time())
         } else {
@@ -732,8 +755,15 @@ pub trait DnsRecordExt: fmt::Debug {
 
     /// Returns true if another record has matched content,
     /// and if its TTL is at least half of this record's.
+    ///
+    /// A TTL above this record's own cannot be the remaining time of what we sent,
+    /// so that answer is treated as invalid and does not suppress. A querier that
+    /// cached the record from an earlier registration with a larger TTL gets one
+    /// extra answer, which is harmless.
     fn suppressed_by_answer(&self, other: &dyn DnsRecordExt) -> bool {
-        self.matches(other) && (other.get_record().ttl > self.get_record().ttl / 2)
+        let ttl = self.get_record().ttl;
+        let other_ttl = other.get_record().ttl;
+        self.matches(other) && other_ttl > ttl / 2 && other_ttl <= ttl
     }
 
     /// Required by RFC 6762 Section 7.1: Known-Answer Suppression.
@@ -774,6 +804,11 @@ impl DnsAddress {
             address,
             interface_id,
         }
+    }
+
+    /// Returns the address without its interface scope.
+    pub(crate) const fn ip(&self) -> IpAddr {
+        self.address
     }
 
     pub fn address(&self) -> ScopedIp {
@@ -1170,7 +1205,7 @@ impl DnsRecordExt for DnsHostInfo {
     }
 
     fn write(&self, packet: &mut DnsOutPacket) -> WriteResult {
-        debug!("Writing HInfo: cpu {} os {}", &self.cpu, &self.os);
+        debug!("Writing HInfo: cpu {} os {}", self.cpu, self.os);
         packet.write_bytes(self.cpu.as_bytes());
         packet.write_bytes(self.os.as_bytes());
         Ok(())
@@ -1357,8 +1392,8 @@ pub struct DnsOutPacket {
     /// All bytes in `data` is the actual packet on the wire.
     data: Vec<u8>,
 
-    /// k: name, v: offset
-    names: HashMap<String, u16>,
+    /// k: length-prefixed labels (without the root terminator), v: offset
+    names: HashMap<Vec<u8>, u16>,
 
     /// Max byte size of `data`. i.e. the max packet size.
     max_size: usize,
@@ -1438,7 +1473,7 @@ impl DnsOutPacket {
     /// Writes a record (answer, authoritative answer, additional).
     ///
     /// In error cases nothing is written to the packet.
-    fn write_record(&mut self, record_ext: &dyn DnsRecordExt, now: u64) -> WriteResult {
+    fn write_record(&mut self, record_ext: &dyn DnsRecordExt) -> WriteResult {
         let start_size = self.size();
 
         let record = record_ext.get_record();
@@ -1451,11 +1486,7 @@ impl DnsOutPacket {
             self.write_short(record.entry.class);
         }
 
-        if now == 0 {
-            self.write_u32(record.ttl);
-        } else {
-            self.write_u32(record.get_remaining_ttl(now));
-        }
+        self.write_u32(record.ttl);
 
         // Placeholder for record size
         self.write_short(0);
@@ -1575,21 +1606,30 @@ impl DnsOutPacket {
             return Err(WriteError::NameTooLong);
         }
 
+        // Length prefixes preserve label boundaries, even when a label
+        // contains a literal dot or backslash.
+        let mut name_bytes = Vec::new();
+        for label in &labels {
+            name_bytes.push(label.len() as u8);
+            name_bytes.extend_from_slice(label.as_bytes());
+        }
+
         // Write each label
-        for (i, label) in labels.iter().enumerate() {
-            // Build the remaining name for compression (with dots as separators)
-            let remaining: String = labels[i..].join(".");
+        let mut suffix_offset = 0;
+        for label in &labels {
+            let remaining = &name_bytes[suffix_offset..];
 
             // Check if we can use compression for the remaining part
             const POINTER_MASK: u16 = 0xC000;
-            if let Some(&offset) = self.names.get(&remaining) {
+            if let Some(&offset) = self.names.get(remaining) {
                 let pointer = offset | POINTER_MASK;
                 self.write_short(pointer);
                 return Ok(());
             }
 
             // Store this position for potential future compression
-            self.names.insert(remaining, self.size() as u16);
+            self.names.insert(remaining.to_vec(), self.size() as u16);
+            suffix_offset += label.len() + 1;
 
             // Write the label
             self.write_utf8(label)?;
@@ -1797,7 +1837,7 @@ pub struct DnsOutgoing {
     id: u16,
     multicast: bool,
     questions: Vec<DnsQuestion>,
-    answers: Vec<(DnsRecordBox, u64)>,
+    answers: Vec<DnsRecordBox>,
     authorities: Vec<DnsRecordBox>,
     additionals: Vec<DnsRecordBox>,
     known_answer_count: i64, // for internal maintenance only
@@ -1822,7 +1862,7 @@ impl DnsOutgoing {
     }
 
     /// For testing purposes only.
-    pub(crate) fn _answers(&self) -> &[(DnsRecordBox, u64)] {
+    pub(crate) fn _answers(&self) -> &[DnsRecordBox] {
         &self.answers
     }
 
@@ -1900,13 +1940,13 @@ impl DnsOutgoing {
 
     //    o  All address records (type "A" and "AAAA") named in the SRV rdata.
     pub fn add_additional_answer(&mut self, answer: impl DnsRecordExt + 'static) {
-        trace!("add_additional_answer: {:?}", &answer);
+        trace!("add_additional_answer: {:?}", answer);
         self.additionals.push(answer.boxed());
     }
 
     /// A workaround as Rust doesn't allow us to pass DnsRecordBox in as `impl DnsRecordExt`
     pub fn add_answer_box(&mut self, answer_box: DnsRecordBox) {
-        self.answers.push((answer_box, 0));
+        self.answers.push(answer_box);
     }
 
     pub fn add_authority(&mut self, record: DnsRecordBox) {
@@ -1918,7 +1958,7 @@ impl DnsOutgoing {
     where
         F: FnMut(&DnsRecordBox) -> bool,
     {
-        self.answers.retain(|(record, _)| keep(record));
+        self.answers.retain(|record| keep(record));
     }
 
     /// Retains only the additional records for which `keep` returns true.
@@ -1930,7 +1970,7 @@ impl DnsOutgoing {
     }
 
     /// Returns true if `answer` is added to the outgoing msg.
-    /// Returns false if `answer` was not added as it expired or suppressed by the incoming `msg`.
+    /// Returns false if `answer` was not added as it is suppressed by the incoming `msg`.
     pub fn add_answer(
         &mut self,
         msg: &DnsIncoming,
@@ -1943,23 +1983,15 @@ impl DnsOutgoing {
             return false;
         }
 
-        self.add_answer_at_time(answer, 0)
+        self.add_answer_record(answer);
+        true
     }
 
-    /// Returns true if `answer` is added to the outgoing msg.
-    /// Returns false if the answer is expired `now` hence not added.
-    /// If `now` is 0, do not check if the answer expires.
-    pub fn add_answer_at_time(
-        &mut self,
-        answer: impl DnsRecordExt + Send + 'static,
-        now: u64,
-    ) -> bool {
-        if now == 0 || !answer.get_record().is_expired(now) {
-            trace!("add_answer push: {:?}", &answer);
-            self.answers.push((answer.boxed(), now));
-            return true;
-        }
-        false
+    /// Adds `answer` to the outgoing msg unconditionally. Its full TTL is
+    /// written on the wire.
+    pub fn add_answer_record(&mut self, answer: impl DnsRecordExt + Send + 'static) {
+        trace!("add_answer push: {:?}", answer);
+        self.answers.push(answer.boxed());
     }
 
     /// Answers the matching parent or subtype PTR question for `service` with additional records
@@ -1993,38 +2025,45 @@ impl DnsOutgoing {
         let service_fullname = dns_registry.resolve_name(service.get_fullname());
         let hostname = dns_registry.resolve_name(service.get_hostname());
 
-        let ptr_added = self.add_answer(
-            msg,
+        // RFC 6762 section 8.1: don't point to an instance name whose SRV or
+        // TXT record is still being probed, e.g. after a rename.
+        if dns_registry.is_type_probing(service_fullname, RRType::SRV)
+            || dns_registry.is_type_probing(service_fullname, RRType::TXT)
+        {
+            trace!("instance {service_fullname} is still being probed");
+            return;
+        }
+
+        let service_ptr = |owner: &str| {
             DnsPointer::new(
-                queried_name,
+                owner,
                 RRType::PTR,
                 CLASS_IN,
                 service.get_other_ttl(),
                 service_fullname.to_string(),
-            ),
-        );
+            )
+        };
+
+        let ptr_added = self.add_answer(msg, service_ptr(queried_name));
 
         if !ptr_added {
             trace!("answer was not added for msg {:?}", msg);
             return;
         }
 
-        // Parent browsers can use the subtype as metadata. When it was queried
-        // directly, its PTR belongs in Answer, subject to known-answer suppression.
-        if let Some(sub) = service.get_subtype() {
-            let subtype_queried = msg
+        if let Some(subtype) = service.get_subtype() {
+            // Check all questions so the result is independent of their order.
+            let subtype_ptr_requested = msg
                 .questions()
                 .iter()
-                .any(|q| q.entry_type() == RRType::PTR && q.entry_name() == sub);
-            let ptr = DnsPointer::new(
-                sub,
-                RRType::PTR,
-                CLASS_IN,
-                service.get_other_ttl(),
-                service_fullname.to_string(),
-            );
-            if !subtype_queried && !ptr.suppressed_by(msg) {
-                self.add_additional_answer(ptr);
+                .any(|q| q.entry_name() == subtype && q.entry_type() == RRType::PTR);
+
+            if !subtype_ptr_requested {
+                let ptr = service_ptr(subtype);
+
+                if !ptr.suppressed_by(msg) {
+                    self.add_additional_answer(ptr);
+                }
             }
         }
 
@@ -2047,7 +2086,11 @@ impl DnsOutgoing {
             service.generate_txt(),
         ));
 
-        for address in intf_addrs {
+        // Same for an address of the host that is still being probed.
+        for address in intf_addrs
+            .into_iter()
+            .filter(|addr| !dns_registry.is_address_probing(hostname, addr))
+        {
             self.add_additional_answer(DnsAddress::new(
                 hostname,
                 ip_address_rr_type(&address),
@@ -2081,7 +2124,7 @@ impl DnsOutgoing {
             record.entry.cache_flush = false;
             record.ttl = record.ttl.min(LEGACY_UNICAST_MAX_TTL);
         };
-        for (rec, _) in &mut self.answers {
+        for rec in &mut self.answers {
             update(rec);
         }
         for rec in &mut self.additionals {
@@ -2129,21 +2172,21 @@ impl DnsOutgoing {
             builder.add(Section::Question, |packet| packet.write_question(question));
         }
 
-        for (answer, time) in self.answers.iter() {
+        for answer in self.answers.iter() {
             builder.add(Section::Answer, |packet| {
-                packet.write_record(answer.as_ref(), *time)
+                packet.write_record(answer.as_ref())
             });
         }
 
         for auth in self.authorities.iter() {
             builder.add(Section::Authority, |packet| {
-                packet.write_record(auth.as_ref(), 0)
+                packet.write_record(auth.as_ref())
             });
         }
 
         for addi in self.additionals.iter() {
             builder.add(Section::Additional, |packet| {
-                packet.write_record(addi.as_ref(), 0)
+                packet.write_record(addi.as_ref())
             });
         }
 
@@ -2335,7 +2378,7 @@ impl DnsIncoming {
     }
 
     fn read_questions(&mut self) -> Result<()> {
-        trace!("read_questions: {}", &self.num_questions);
+        trace!("read_questions: {}", self.num_questions);
         for i in 0..self.num_questions {
             let name = self.read_name()?;
 
@@ -2418,7 +2461,7 @@ impl DnsIncoming {
             if slice.len() < RR_HEADER_REMAIN {
                 return Err(Error::Msg(format!(
                     "read_others: RR '{}' is too short after name: {} bytes",
-                    &name,
+                    name,
                     slice.len()
                 )));
             }
@@ -2453,22 +2496,22 @@ impl DnsIncoming {
             match self.read_rdata(ty, class, ttl, rdata_len, &name) {
                 Ok(Some(record)) => {
                     if self.offset == next_offset {
-                        trace!("read_rr_records: {:?}", &record);
+                        trace!("read_rr_records: {:?}", record);
                         rr_records.push(record);
                     } else {
                         debug!(
                             "skipping record '{}' (type {}): RDATA ended at {}, expected {}",
-                            &name, ty, self.offset, next_offset
+                            name, ty, self.offset, next_offset
                         );
                     }
                 }
                 Ok(None) => {
-                    trace!("Unsupported DNS record type: {} name: {}", ty, &name);
+                    trace!("Unsupported DNS record type: {} name: {}", ty, name);
                 }
                 Err(e) => {
                     debug!(
                         "skipping record '{}' (type {}) with invalid RDATA: {}",
-                        &name, ty, e,
+                        name, ty, e,
                     );
                 }
             }
@@ -2694,7 +2737,8 @@ impl DnsIncoming {
     /// domain name encoding.
     fn read_name(&mut self) -> Result<String> {
         let mut name = String::new();
-        self.offset = self.read_labels(self.offset, &mut name)?;
+        let mut wire_len = 0;
+        self.offset = self.read_labels(self.offset, &mut name, &mut wire_len)?;
         Ok(name)
     }
 
@@ -2725,8 +2769,16 @@ impl DnsIncoming {
     ///            ^len               ^ pointer: 0xC00C ^ 0xC000 = 12, jump back to offset 12
     /// ```
     ///
+    /// `wire_len` counts the bytes of the name on the wire, which is what
+    /// `MAX_NAME_BYTES` limits. `name` itself can be longer because of escapes.
+    ///
     /// Takes `&self` so that following a pointer cannot move the read cursor.
-    fn read_labels(&self, mut offset: usize, name: &mut String) -> Result<usize> {
+    fn read_labels(
+        &self,
+        mut offset: usize,
+        name: &mut String,
+        wire_len: &mut usize,
+    ) -> Result<usize> {
         let data = &self.data[..];
 
         // From RFC1035:
@@ -2782,19 +2834,27 @@ impl DnsIncoming {
                     //  bytes:  | 05 | "_http" | C0 | 0C |
                     //          +----+---------+----+----+
                     //            ^len           ^pointer targets offset 12.
-                    if name.len() + label.len() + 1 > MAX_NAME_BYTES {
+                    *wire_len += label.len() + 1;
+                    if *wire_len > MAX_NAME_BYTES {
                         return Err(Error::Msg(format!(
                             "read_labels: name exceeds {MAX_NAME_BYTES} bytes: {name}"
                         )));
                     }
 
-                    *name += label;
+                    // Escape a dot or backslash inside a label (RFC 6763 section 4.3), the same
+                    // form `write_name` and `ServiceInfo::new` use, so names compare equal.
+                    for ch in label.chars() {
+                        if ch == '.' || ch == '\\' {
+                            name.push('\\');
+                        }
+                        name.push(ch);
+                    }
                     *name += ".";
                     offset = ending;
                 }
                 0xC0 => {
                     // Message compression: a pointer marks the end of a domain name.
-                    self.follow_pointer(offset, name)?;
+                    self.follow_pointer(offset, name, wire_len)?;
                     return Ok(offset + U16_SIZE);
                 }
                 _ => {
@@ -2814,7 +2874,7 @@ impl DnsIncoming {
     ///
     /// See https://datatracker.ietf.org/doc/html/rfc1035#section-4.1.4 for
     /// message compression.
-    fn follow_pointer(&self, at: usize, name: &mut String) -> Result<()> {
+    fn follow_pointer(&self, at: usize, name: &mut String, wire_len: &mut usize) -> Result<()> {
         let data = &self.data[..];
         let mut pointer_at = at;
 
@@ -2846,7 +2906,7 @@ impl DnsIncoming {
             pointer_at = target;
         };
 
-        self.read_labels(target, name)?;
+        self.read_labels(target, name, wire_len)?;
         Ok(())
     }
 }
@@ -2861,12 +2921,12 @@ const fn u32_from_be_slice(s: &[u8]) -> u32 {
     u32::from_be_bytes(u8_array)
 }
 
-/// Returns the UNIX time in millis at which this record will have expired
-/// by a certain percentage.
-const fn get_expiration_time(created: u64, ttl: u32, percent: u32) -> u64 {
-    // 'created' is in millis, 'ttl' is in seconds, hence:
+/// Returns the time at which this record will have expired by a certain
+/// percentage of its TTL.
+fn get_expiration_time(created: Instant, ttl: u32, percent: u32) -> Instant {
+    // 'ttl' is in seconds, hence:
     // ttl * 1000 * (percent / 100) => ttl * percent * 10
-    created + (ttl as u64 * percent as u64 * 10)
+    created + Duration::from_millis(ttl as u64 * percent as u64 * 10)
 }
 
 #[cfg(test)]
@@ -2874,7 +2934,7 @@ mod tests {
     use super::{
         u16_from_be_slice, DnsAddress, DnsHostInfo, DnsIncoming, DnsOutPacket, DnsOutgoing,
         DnsPointer, DnsTxt, RRType, CLASS_CACHE_FLUSH, CLASS_IN, FLAGS_QR_QUERY, FLAGS_QR_RESPONSE,
-        FLAGS_TC, MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT, MSG_HEADER_LEN,
+        FLAGS_TC, MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT,
     };
     use crate::InterfaceId;
     use std::collections::HashMap;
@@ -2944,8 +3004,8 @@ mod tests {
             ]
         );
         let mut expected_names = HashMap::new();
-        expected_names.insert("123.test".to_string(), 12);
-        expected_names.insert("test".to_string(), 16);
+        expected_names.insert(b"\x03123\x04test".to_vec(), 12);
+        expected_names.insert(b"\x04test".to_vec(), 16);
         assert_eq!(&packets[0].names, &expected_names);
     }
 
@@ -2980,9 +3040,9 @@ mod tests {
             ]
         );
         let mut expected_names = HashMap::new();
-        expected_names.insert("123.test".to_string(), 12);
-        expected_names.insert("test".to_string(), 16);
-        expected_names.insert("124.test".to_string(), 26);
+        expected_names.insert(b"\x03123\x04test".to_vec(), 12);
+        expected_names.insert(b"\x04test".to_vec(), 16);
+        expected_names.insert(b"\x03124\x04test".to_vec(), 26);
         assert_eq!(&packets[0].names, &expected_names);
     }
 
@@ -3009,24 +3069,21 @@ mod tests {
             ]
         );
         let mut expected_names = HashMap::new();
-        expected_names.insert("test.local".to_string(), 12);
-        expected_names.insert("local".to_string(), 17);
+        expected_names.insert(b"\x04test\x05local".to_vec(), 12);
+        expected_names.insert(b"\x05local".to_vec(), 17);
         assert_eq!(&packets[0].names, &expected_names);
     }
 
     #[test]
     fn test_dns_outgoing_serialization_answer_at_time() {
         let mut out = DnsOutgoing::new(0);
-        out.add_answer_at_time(
-            DnsPointer::new(
-                "test",
-                RRType::PTR,
-                CLASS_IN,
-                0xaaaa5555,
-                "test-service".to_string(),
-            ),
-            0,
-        );
+        out.add_answer_record(DnsPointer::new(
+            "test",
+            RRType::PTR,
+            CLASS_IN,
+            0xaaaa5555,
+            "test-service".to_string(),
+        ));
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
         assert_eq!(packets.len(), 1);
         assert_eq!(
@@ -3040,26 +3097,20 @@ mod tests {
         );
 
         let mut out = DnsOutgoing::new(0);
-        out.add_answer_at_time(
-            DnsPointer::new(
-                "test",
-                RRType::CNAME,
-                CLASS_IN,
-                0xaaaa5555,
-                "test-service.local".to_string(),
-            ),
-            0,
-        );
-        out.add_answer_at_time(
-            DnsPointer::new(
-                "test",
-                RRType::AAAA,
-                CLASS_IN,
-                0xffffffff,
-                "test-service.local".to_string(),
-            ),
-            0,
-        );
+        out.add_answer_record(DnsPointer::new(
+            "test",
+            RRType::CNAME,
+            CLASS_IN,
+            0xaaaa5555,
+            "test-service.local".to_string(),
+        ));
+        out.add_answer_record(DnsPointer::new(
+            "test",
+            RRType::AAAA,
+            CLASS_IN,
+            0xffffffff,
+            "test-service.local".to_string(),
+        ));
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
         assert_eq!(packets.len(), 1);
         assert_eq!(
@@ -3073,10 +3124,130 @@ mod tests {
             ]
         );
         let mut expected_names = HashMap::new();
-        expected_names.insert("test".to_string(), 12);
-        expected_names.insert("test-service.local".to_string(), 28);
-        expected_names.insert("local".to_string(), 41);
+        expected_names.insert(b"\x04test".to_vec(), 12);
+        expected_names.insert(b"\x0ctest-service\x05local".to_vec(), 28);
+        expected_names.insert(b"\x05local".to_vec(), 41);
         assert_eq!(&packets[0].names, &expected_names);
+    }
+
+    /// Check the wire representation, independently of read_name's escaping.
+    #[test]
+    fn test_dns_outgoing_compression_preserves_label_boundaries() {
+        let cases: &[(&str, &str, &[u8], &[u8])] = &[
+            (
+                r"L\.A.B.local.",
+                "L.A.B.local.",
+                b"\x03L.A\x01B\x05local\0",
+                b"\x01L\x01A\xc0\x10",
+            ),
+            (
+                "L.A.B.local.",
+                r"L\.A.B.local.",
+                b"\x01L\x01A\x01B\x05local\0",
+                b"\x03L.A\xc0\x10",
+            ),
+            (
+                r"L\.A.B.local.",
+                "x.L.A.B.local.",
+                b"\x03L.A\x01B\x05local\0",
+                b"\x01x\x01L\x01A\xc0\x10",
+            ),
+            (
+                "L.A.B.local.",
+                r"x.L\.A.B.local.",
+                b"\x01L\x01A\x01B\x05local\0",
+                b"\x01x\x03L.A\xc0\x10",
+            ),
+            (
+                r"L\\.A.B.local.",
+                r"L\\\.A.B.local.",
+                b"\x02L\\\x01A\x01B\x05local\0",
+                b"\x04L\\.A\xc0\x11",
+            ),
+            (
+                r"L\\\.A.B.local.",
+                r"L\\.A.B.local.",
+                b"\x04L\\.A\x01B\x05local\0",
+                b"\x02L\\\x01A\xc0\x11",
+            ),
+        ];
+
+        for &(first, second, first_wire, second_wire) in cases {
+            let mut out = DnsOutgoing::new(0);
+            out.add_question(first, RRType::PTR);
+            out.add_question(second, RRType::PTR);
+            let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
+            assert_eq!(packets.len(), 1);
+            let mut expected = first_wire.to_vec();
+            expected.extend_from_slice(&[0, 12, 0, 1]); // PTR, IN
+            expected.extend_from_slice(second_wire);
+            expected.extend_from_slice(&[0, 12, 0, 1]);
+            assert_eq!(&packets[0].as_bytes()[4..6], &[0, 2]);
+            assert_eq!(
+                &packets[0].as_bytes()[super::MSG_HEADER_LEN..],
+                expected,
+                "{first} then {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_dns_outgoing_compression_max_length_labels() {
+        // 63 UTF-8 bytes, including a dot inside the first label. The full
+        // name occupies 255 bytes, including length octets and the root.
+        let first_label = format!("{}.ab", "界".repeat(20));
+        let second_label = "b".repeat(63);
+        let third_label = "c".repeat(63);
+        let fourth_label = "d".repeat(61);
+        let first = format!(
+            "{}.{}.{}.{}.",
+            first_label.replace('.', r"\."),
+            second_label,
+            third_label,
+            fourth_label
+        );
+        let second = format!("{first_label}.{second_label}.{third_label}.{fourth_label}.");
+        let mut packet = DnsOutPacket::new(MAX_PKT_DEFAULT);
+        packet.write_name(&first).unwrap();
+        let second_offset = packet.size();
+        packet.write_name(&second).unwrap();
+
+        let mut expected = vec![60];
+        expected.extend_from_slice("界".repeat(20).as_bytes());
+        expected.extend_from_slice(&[2, b'a', b'b', 0xc0, 76]); // share b... at 12 + 64
+        assert_eq!(second_offset, super::MSG_HEADER_LEN + 255);
+        assert_eq!(&packet.as_bytes()[second_offset..], expected);
+        // Repeated long names still compress to their own first occurrence.
+        let repeated_offset = packet.size();
+        packet.write_name(&first).unwrap();
+        assert_eq!(&packet.as_bytes()[repeated_offset..], &[0xc0, 12]);
+    }
+
+    #[test]
+    fn test_dns_outgoing_compression_packet_boundary() {
+        let mut out = DnsOutgoing::new(0);
+        out.add_question(r"L\.A.B.local.", RRType::PTR);
+        out.add_question("L.A.B.local.", RRType::PTR);
+        out.add_question("L.A.B.local.", RRType::PTR);
+
+        // Both distinct names fit exactly at 39 bytes; the repeated second
+        // name takes another six bytes using a pointer to offset 29.
+        let packets = out.to_packets(45, IPV6);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].size(), 45);
+        assert_eq!(&packets[0].as_bytes()[39..], &[0xc0, 29, 0, 12, 0, 1]);
+
+        // At one byte less, the third question starts a new packet. Its
+        // compression table must not refer to offsets in the previous one.
+        let packets = out.to_packets(44, IPV6);
+        assert_eq!(packets.len(), 2);
+        assert_eq!(packets[0].size(), 39);
+        assert_eq!(&packets[0].as_bytes()[4..6], &[0, 2]);
+        assert_eq!(&packets[1].as_bytes()[4..6], &[0, 1]);
+        assert_eq!(
+            &packets[1].as_bytes()[super::MSG_HEADER_LEN..],
+            b"\x01L\x01A\x01B\x05local\0\0\x0c\0\x01"
+        );
     }
 
     /// A question whose name has a label longer than 63 bytes cannot be
@@ -3102,8 +3273,8 @@ mod tests {
 
         // The rolled back name must not leave a stale compression offset behind.
         let mut expected_names = HashMap::new();
-        expected_names.insert("123.test".to_string(), 12);
-        expected_names.insert("test".to_string(), 16);
+        expected_names.insert(b"\x03123\x04test".to_vec(), 12);
+        expected_names.insert(b"\x04test".to_vec(), 16);
         assert_eq!(&packets[0].names, &expected_names);
     }
 
@@ -3113,26 +3284,20 @@ mod tests {
     fn test_dns_outgoing_record_label_too_long() {
         let long_label = "a".repeat(64);
         let mut out = DnsOutgoing::new(0);
-        out.add_answer_at_time(
-            DnsPointer::new(
-                "_test._tcp.local.",
-                RRType::PTR,
-                CLASS_IN,
-                0,
-                format!("{long_label}._test._tcp.local."),
-            ),
+        out.add_answer_record(DnsPointer::new(
+            "_test._tcp.local.",
+            RRType::PTR,
+            CLASS_IN,
             0,
-        );
-        out.add_answer_at_time(
-            DnsPointer::new(
-                "_test._tcp.local.",
-                RRType::PTR,
-                CLASS_IN,
-                0,
-                "ok._test._tcp.local.".to_string(),
-            ),
+            format!("{long_label}._test._tcp.local."),
+        ));
+        out.add_answer_record(DnsPointer::new(
+            "_test._tcp.local.",
+            RRType::PTR,
+            CLASS_IN,
             0,
-        );
+            "ok._test._tcp.local.".to_string(),
+        ));
 
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
         assert_eq!(packets.len(), 1);
@@ -3153,9 +3318,11 @@ mod tests {
     }
 
     /// A name learned from the network can hold a label that ends with a
-    /// backslash, which escapes the following label separator. Unescaping such
-    /// a name on the way out merges two 63-byte labels into a 127-byte one.
-    /// This used to panic the daemon thread. See issue #483.
+    /// backslash. Unescaped, that backslash escaped the following label
+    /// separator, and re-emitting the name merged two 63-byte labels into a
+    /// 127-byte one, which used to panic the daemon thread (issue #483).
+    /// Reading now escapes the backslash, so the labels stay separate and the
+    /// question goes back out exactly as it came in.
     #[test]
     fn test_incoming_name_with_merged_labels_does_not_panic() {
         // A query with one question: "aa..a\" + "bb..b", 63 bytes each.
@@ -3169,7 +3336,7 @@ mod tests {
         data.extend([0, 12, 0, 1]); // PTR, IN
 
         let incoming = DnsIncoming::new(
-            data,
+            data.clone(),
             InterfaceId {
                 name: "test".to_string(),
                 index: 1,
@@ -3178,16 +3345,82 @@ mod tests {
         .unwrap();
         let name = incoming.questions()[0].entry.name.clone();
 
-        // The two labels merged: the trailing backslash escaped the separator.
-        assert!(name.starts_with("aaa"));
-        assert!(name.contains("\\.bbb"));
+        // The trailing backslash is escaped, so it no longer eats the separator.
+        assert_eq!(name, format!("{}\\\\.{}.", "a".repeat(62), "b".repeat(63)));
 
-        // Re-emitting it must drop the question rather than panic.
+        // Re-emitting it gives back the same two labels.
         let mut out = DnsOutgoing::new(0);
         out.add_question(&name, RRType::PTR);
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
         assert_eq!(packets.len(), 1);
-        assert_eq!(packets[0].as_bytes(), &[0; MSG_HEADER_LEN]);
+        assert_eq!(packets[0].as_bytes(), &data[..]);
+    }
+
+    /// A dot inside a label belongs to that label (RFC 6763 section 4.3).
+    /// Reading it must escape it as `\.`, the form `ServiceInfo::new` stores,
+    /// or a query for the instance "L.A.R.A Hub" never matches the registered
+    /// service and gets no answer.
+    #[test]
+    fn test_incoming_label_with_dot_is_escaped() {
+        // A query with one question: SRV for "L.A.R.A Hub" + "_lara" + "_tcp" + "local".
+        let mut data: Vec<u8> = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in ["L.A.R.A Hub", "_lara", "_tcp", "local"] {
+            data.push(label.len() as u8);
+            data.extend_from_slice(label.as_bytes());
+        }
+        data.push(0);
+        data.extend([0, 33, 0, 1]); // SRV, IN
+
+        let incoming = DnsIncoming::new(
+            data,
+            InterfaceId {
+                name: "test".to_string(),
+                index: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            incoming.questions()[0].entry.name,
+            r"L\.A\.R\.A Hub._lara._tcp.local."
+        );
+    }
+
+    /// The 255-byte limit is on the wire size of a name (RFC 1035 section 2.3.4).
+    /// Escaping makes the text longer than that, and must not reject a legal name.
+    #[test]
+    fn test_incoming_name_limit_ignores_escapes() {
+        // 3 labels of 63 dots, then "local": 199 bytes on the wire, 387 once escaped.
+        let dots = ".".repeat(63);
+        let mut data: Vec<u8> = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in [dots.as_str(), dots.as_str(), dots.as_str(), "local"] {
+            data.push(label.len() as u8);
+            data.extend_from_slice(label.as_bytes());
+        }
+        data.push(0);
+        data.extend([0, 12, 0, 1]); // PTR, IN
+
+        let incoming = DnsIncoming::new(data, test_interface_id()).unwrap();
+        let escaped = r"\.".repeat(63);
+        assert_eq!(
+            incoming.questions()[0].entry.name,
+            format!("{escaped}.{escaped}.{escaped}.local.")
+        );
+    }
+
+    /// A name above 255 bytes on the wire is still rejected.
+    #[test]
+    fn test_incoming_name_over_limit_is_rejected() {
+        // 4 labels of 63 bytes: 257 bytes on the wire.
+        let long = "a".repeat(63);
+        let mut data: Vec<u8> = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for _ in 0..4 {
+            data.push(long.len() as u8);
+            data.extend_from_slice(long.as_bytes());
+        }
+        data.push(0);
+        data.extend([0, 12, 0, 1]); // PTR, IN
+
+        assert!(DnsIncoming::new(data, test_interface_id()).is_err());
     }
 
     /// A pointer that points into the name currently being read is a loop:
@@ -3489,7 +3722,7 @@ mod tests {
 
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
         for i in 0..ANSWER_COUNT {
-            out.add_answer_at_time(ptr_answer(i), 0);
+            out.add_answer_record(ptr_answer(i));
         }
 
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
@@ -3558,12 +3791,14 @@ mod tests {
     #[test]
     fn test_dns_outgoing_oversized_record_sent_alone() {
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-        out.add_answer_at_time(ptr_answer(0), 0);
-        out.add_answer_at_time(
-            DnsTxt::new("big._spill._tcp.local.", CLASS_IN, 4500, vec![b'x'; 2000]),
-            0,
-        );
-        out.add_answer_at_time(ptr_answer(1), 0);
+        out.add_answer_record(ptr_answer(0));
+        out.add_answer_record(DnsTxt::new(
+            "big._spill._tcp.local.",
+            CLASS_IN,
+            4500,
+            vec![b'x'; 2000],
+        ));
+        out.add_answer_record(ptr_answer(1));
 
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
         assert_eq!(packets.len(), 3, "the big record needs a packet to itself");
@@ -3589,17 +3824,14 @@ mod tests {
     #[test]
     fn test_dns_outgoing_record_over_absolute_ceiling_dropped() {
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-        out.add_answer_at_time(ptr_answer(0), 0);
-        out.add_answer_at_time(
-            DnsTxt::new(
-                "huge._spill._tcp.local.",
-                CLASS_IN,
-                4500,
-                vec![b'x'; MAX_PKT_ABSOLUTE_IPV6],
-            ),
-            0,
-        );
-        out.add_answer_at_time(ptr_answer(1), 0);
+        out.add_answer_record(ptr_answer(0));
+        out.add_answer_record(DnsTxt::new(
+            "huge._spill._tcp.local.",
+            CLASS_IN,
+            4500,
+            vec![b'x'; MAX_PKT_ABSOLUTE_IPV6],
+        ));
+        out.add_answer_record(ptr_answer(1));
 
         let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
         for packet in &packets {
@@ -3620,7 +3852,7 @@ mod tests {
     fn test_dns_outgoing_all_sections_spill() {
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
         for i in 0..40 {
-            out.add_answer_at_time(ptr_answer(i), 0);
+            out.add_answer_record(ptr_answer(i));
         }
         for i in 40..80 {
             out.add_authority(Box::new(ptr_answer(i)));
@@ -3657,16 +3889,13 @@ mod tests {
             (vec![0x40, 0, 0, 8], vec![1, 28]),
         ] {
             let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | super::FLAGS_AA);
-            out.add_answer_at_time(
-                super::DnsNSec::new(
-                    "negative.local.",
-                    CLASS_IN | super::CLASS_CACHE_FLUSH,
-                    120,
-                    "negative.local.".to_string(),
-                    bitmap.clone(),
-                ),
-                0,
-            );
+            out.add_answer_record(super::DnsNSec::new(
+                "negative.local.",
+                CLASS_IN | super::CLASS_CACHE_FLUSH,
+                120,
+                "negative.local.".to_string(),
+                bitmap.clone(),
+            ));
             let packets = out.to_packets(MAX_PKT_DEFAULT, IPV6);
             assert_eq!(packets.len(), 1);
             let data = packets[0].as_bytes().to_vec();
@@ -3703,5 +3932,46 @@ mod tests {
             types,
             [RRType::SVCB, RRType::HTTPS, RRType::AAAA, RRType::A]
         );
+    }
+
+    /// Whether a PTR with TTL 4500 is still sent in response to a query that
+    /// lists the same PTR as a known answer with `known_ttl`.
+    fn is_answered_with_known_ttl(known_ttl: u32) -> bool {
+        let ptr = |ttl: u32| {
+            DnsPointer::new(
+                "_svc._tcp.local.",
+                RRType::PTR,
+                CLASS_IN,
+                ttl,
+                "inst._svc._tcp.local.".to_string(),
+            )
+        };
+
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question("_svc._tcp.local.", RRType::PTR);
+        query.add_answer_record(ptr(known_ttl));
+        let packets = query.to_packets(MAX_PKT_DEFAULT, IPV6);
+        let incoming =
+            DnsIncoming::new(packets[0].as_bytes().to_vec(), test_interface_id()).unwrap();
+
+        DnsOutgoing::new(FLAGS_QR_RESPONSE).add_answer(&incoming, ptr(4500))
+    }
+
+    /// A known answer cannot have more time left than the TTL we send. Android 13
+    /// lists about 390000 s for a 4500 s PTR. If that suppressed the answer, the
+    /// querier would stop getting the SRV and A records sent along with it, and
+    /// drop the service when they expire.
+    #[test]
+    fn test_known_answer_with_impossible_ttl_does_not_suppress() {
+        assert!(is_answered_with_known_ttl(4501));
+        assert!(is_answered_with_known_ttl(390_000));
+    }
+
+    /// RFC 6762 section 7.1: suppress when the known TTL is more than half of ours.
+    #[test]
+    fn test_known_answer_suppresses_above_half_ttl() {
+        assert!(is_answered_with_known_ttl(2250));
+        assert!(!is_answered_with_known_ttl(2251));
+        assert!(!is_answered_with_known_ttl(4500));
     }
 }

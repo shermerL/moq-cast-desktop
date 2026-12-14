@@ -6,20 +6,21 @@
 //! AV1 OBU temporal units, and VP8 / VP9 frames untouched. Gates output until the
 //! first keyframe so the backend never sees a delta frame it can't decode.
 //!
-//! The container decides the NAL framing. CMAF samples are always
-//! length-prefixed (ISO/IEC 14496-15), so even an avc3 / hev1 track, whose
-//! parameter sets ride in the samples, converts with the length size from its
-//! description. A Legacy or LOC track is Annex-B when the codec says its
-//! parameter sets are in band (avc3 / hev1), and length-prefixed otherwise
-//! (avc1 / hvc1).
+//! The catalog's `description` decides the NAL framing, never the codec
+//! prefix. A configuration record (avcC / hvcC) means length-prefixed NAL units
+//! of its length size, its parameter sets seeding every keyframe; no record
+//! means Annex-B carrying its own parameter sets. The prefix only says where
+//! the parameter sets live: avc3 / hev1 may repeat them in band beside a
+//! record, as the fMP4 and HLS imports publish. CMAF samples are always
+//! length-prefixed, so a CMAF track needs its record.
 //!
-//! A track that says avc1 and carries no description is read as Annex-B rather
-//! than refused. A browser encoding with WebCodecs' `annexb` output keeps the
-//! avc1 label while putting its parameter sets in band, which is what
-//! `@moq/publish` does today. Length-prefixed payloads without their parameter
-//! sets could not be decoded anyway, so the lenient reading only ever turns an
-//! error into a picture.
+//! A Legacy or LOC avc1 / hvc1 track with no record contradicts itself and is
+//! read as Annex-B rather than refused, as older `@moq/publish` builds labelled
+//! their Annex-B output: length-prefixed payloads without their parameter sets
+//! could not be decoded anyway, so the lenient reading only ever turns an error
+//! into a picture.
 
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
@@ -28,14 +29,14 @@ use hang::catalog::{AV1, Container, VP9, VideoCodec, VideoConfig};
 use moq_mux::codec::{annexb, h264, h265};
 use moq_net::Timestamp;
 
-use super::backend::{self, Backend, Codec};
-use crate::{Error, Frame, Output, Size, Surface};
+use super::backend::{self, Codec};
+use crate::{Color, Error, Frame, Output, Size};
 
 /// Which decoder implementation to use. `#[non_exhaustive]` so new selection
 /// strategies can be added without breaking external `match`es.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub enum Kind {
+pub enum Backend {
 	/// Prefer a platform hardware decoder, falling back to enabled software.
 	#[default]
 	Auto,
@@ -59,7 +60,7 @@ pub enum Kind {
 #[non_exhaustive]
 pub struct Config {
 	/// Which backend to use.
-	pub kind: Kind,
+	pub backend: Backend,
 	/// Where decoded pictures live.
 	///
 	/// [`Output::Native`] hands back whatever the backend decoded into: a
@@ -71,7 +72,10 @@ pub struct Config {
 	/// decode straight to system memory does, the rest download each picture.
 	/// Ask for it when the pixels are headed for the CPU anyway, since a GPU
 	/// surface handed out and downloaded later costs an allocation the backend
-	/// could have skipped.
+	/// could have skipped. [`Output::Render`] keeps the surfaces
+	/// `render::Renderer` imports and downloads the rest; a player that draws
+	/// asks `render::output` of its device, which picks it where the device
+	/// imports.
 	pub output: Output,
 	/// Ask the decoder to scale its output to this size (both dimensions even)
 	/// instead of the stream's native one.
@@ -83,8 +87,13 @@ pub struct Config {
 	/// [`Frame::resize`](crate::Frame::resize) to the rest; the hint only lets a
 	/// decoder that can make that a no-op do so.
 	pub scale_hint: Option<Size>,
-	#[cfg(apple)]
-	pub(super) packet_entry: Option<(Size, Bytes)>,
+	/// The hardware the decoder opens. [`Device::Auto`](crate::Device::Auto)
+	/// (the default) picks one: VA-API the first render node that encodes,
+	/// decodes, and scales, so a DMA-BUF moves between them without a copy;
+	/// NVDEC the first CUDA device; V4L2 the first node that decodes H.264,
+	/// which a driver whose format enumeration is wrong can defeat. Name the
+	/// encoder's device so a frame passes to it without a copy.
+	pub device: crate::Device,
 }
 
 impl Config {
@@ -96,15 +105,20 @@ impl Config {
 
 /// How to turn a container payload into a backend access unit.
 enum Conversion {
-	/// The payload is already in the backend's input framing: Annex-B for a
-	/// Legacy or LOC avc3 / hev1, OBU temporal units for AV1, one coded frame for
-	/// VP8 / VP9.
+	/// The payload is already in the backend's input framing: Annex-B for an
+	/// H.264 / H.265 track with no record, OBU temporal units for AV1, one coded
+	/// frame for VP8 / VP9.
 	Passthrough,
-	/// avc1 / hvc1, and every CMAF H.264 / H.265 track: length-prefixed NALs.
+	/// An H.264 / H.265 track with a record: length-prefixed NALs.
 	/// Replace the length prefixes with start codes and prepend `keyframe_prefix`
 	/// (the description's parameter sets, empty when they are all in band) ahead
-	/// of every keyframe.
-	LengthPrefixed { length_size: usize, keyframe_prefix: Bytes },
+	/// of every keyframe. `pins_size` is whether the description carries an
+	/// SPS, which fixes the picture size for the whole track.
+	LengthPrefixed {
+		length_size: usize,
+		keyframe_prefix: Bytes,
+		pins_size: bool,
+	},
 }
 
 impl Conversion {
@@ -116,6 +130,7 @@ impl Conversion {
 			Self::LengthPrefixed {
 				length_size,
 				keyframe_prefix,
+				..
 			} => {
 				let prefix = keyframe.then(|| keyframe_prefix.as_ref());
 				Ok(annexb::from_length_prefixed(payload, *length_size, prefix).map_err(moq_mux::Error::from)?)
@@ -123,6 +138,12 @@ impl Conversion {
 		}
 	}
 }
+
+/// The most colour switches a decoder waits on. Each one is a keyframe whose
+/// pictures the backend still holds behind earlier ones, so a decoder never needs
+/// more than it holds pictures: at most 16 for H.264 and H.265, and this leaves
+/// room for a hardware pipeline beyond that, as the consumer's arrivals do.
+const SWITCHES: usize = 32;
 
 /// Decodes container payloads (the codec bitstream) into raw [`Frame`]s.
 ///
@@ -142,61 +163,80 @@ impl Conversion {
 /// }
 /// ```
 pub struct Decoder {
-	backend: Box<dyn Backend>,
+	backend: Box<dyn backend::Backend>,
+	codec: Codec,
 	conversion: Conversion,
 	output: Output,
 	got_keyframe: bool,
+	/// The space the stream's pictures are in: what the last keyframe's SPS
+	/// signalled, or the guess for the catalog's coded size. Labels the pictures
+	/// a backend hands back unlabelled, which keeps their space once a decoder
+	/// scale or a resize moves them across 576 lines.
+	color: Option<Color>,
+	/// Spaces later keyframes switched to, each from that keyframe's timestamp.
+	/// A reordering backend can still be holding pictures from before the
+	/// switch, which keep the old space until output reaches the keyframe.
+	switches: VecDeque<(Timestamp, Option<Color>)>,
+	/// Set by [`flush`](Self::flush) until the tail is received or more input
+	/// arrives, so a switch no picture reached still applies to the next stream.
+	flushed: bool,
 	/// Keeps direct use bound to the constructing thread, regardless of backend.
 	_thread_bound: PhantomData<Rc<()>>,
 }
 
 impl Decoder {
-	/// Build a decoder for the catalog's video config. Errors if the codec is
-	/// not supported by the native backends.
+	/// Build a decoder for the catalog's video config.
+	///
+	/// On Windows, the Media Foundation backend requires this thread to enter
+	/// the COM multithreaded apartment. From a single-threaded apartment, use
+	/// [`Sink::open`](super::Sink::open) to run the codec on its own thread.
+	///
+	/// A codec or description this build cannot decode is
+	/// [`Error::UnsupportedCodec`], and so is a stream every decoder for its codec
+	/// refused because its device cannot decode it. When any of them failed to open
+	/// for another reason, such as a missing driver, the result is
+	/// [`Error::NoDecoder`], a fault rather than a property of the track.
 	pub fn new(catalog: &VideoConfig, config: &Config) -> Result<Self, Error> {
-		// CMAF samples are length-prefixed whatever the sample entry; Legacy and LOC
-		// carry Annex-B exactly when the parameter sets are in band.
+		// The description decides the framing, never the codec prefix: with a
+		// configuration record the NAL units are length-prefixed by its length size,
+		// without one they are Annex-B. CMAF samples are always length-prefixed, so
+		// they need the record.
 		let cmaf = matches!(catalog.container, Container::Cmaf { .. });
+		let description = catalog
+			.description
+			.as_ref()
+			.filter(|description| !description.is_empty());
 		let (codec, conversion) = match &catalog.codec {
 			VideoCodec::H264(h264) => {
-				let conversion = match (cmaf || !h264.inline, catalog.description.as_ref()) {
-					(false, _) => Conversion::Passthrough,
-					(true, Some(avcc)) => {
-						let params = h264::Avcc::parse(avcc).map_err(moq_mux::Error::from)?;
+				let conversion = match description {
+					Some(avcc) => {
+						let params = h264::Avcc::parse(avcc)
+							.map_err(|err| Error::UnsupportedCodec(format!("invalid avcC description: {err}")))?;
 						let keyframe_prefix = annexb::build_prefix(params.sps.iter().chain(params.pps.iter()));
 						Conversion::LengthPrefixed {
 							length_size: params.length_size,
 							keyframe_prefix,
+							pins_size: !params.sps.is_empty(),
 						}
 					}
-					(true, None) if cmaf => {
-						return Err(Error::Codec(anyhow::anyhow!(
-							"CMAF H.264 track is missing its avcC description"
-						)));
-					}
-					(true, None) => {
-						tracing::warn!("avc1 track has no avcC description; reading it as Annex-B");
-						Conversion::Passthrough
-					}
+					None => annexb_conversion(cmaf, h264.in_band, "H.264", "avcC")?,
 				};
 				(Codec::H264, conversion)
 			}
 			VideoCodec::H265(h265) => {
-				let conversion = if !cmaf && h265.in_band {
-					Conversion::Passthrough
-				} else {
-					let hvcc = catalog.description.as_ref().ok_or_else(|| {
-						Error::Codec(anyhow::anyhow!(
-							"length-prefixed H.265 track is missing its hvcC description"
-						))
-					})?;
-					let params = h265::Hvcc::parse(hvcc).map_err(moq_mux::Error::from)?;
-					let keyframe_prefix =
-						annexb::build_prefix(params.vps.iter().chain(params.sps.iter()).chain(params.pps.iter()));
-					Conversion::LengthPrefixed {
-						length_size: params.length_size,
-						keyframe_prefix,
+				let conversion = match description {
+					Some(hvcc) => {
+						let params = h265::Hvcc::parse(hvcc)
+							.map_err(|err| Error::UnsupportedCodec(format!("invalid hvcC description: {err}")))?;
+						let keyframe_prefix =
+							annexb::build_prefix(params.vps.iter().chain(params.sps.iter()).chain(params.pps.iter()));
+						Conversion::LengthPrefixed {
+							length_size: params.length_size,
+							keyframe_prefix,
+							pins_size: !params.sps.is_empty(),
+						}
 					}
+					None => annexb_conversion(cmaf, h265.in_band, "H.265", "hvcC")?,
 				};
 				(Codec::H265, conversion)
 			}
@@ -213,24 +253,17 @@ impl Decoder {
 			size.validate("decoder scale hint")?;
 		}
 
-		#[cfg(apple)]
-		let apple_config = {
-			let mut options = config.clone();
-			options.packet_entry = catalog
-				.coded_width
-				.zip(catalog.coded_height)
-				.and_then(|(w, h)| apple_packet_entry(catalog).map(|entry| (Size::new(w, h), entry)));
-			options
-		};
-		#[cfg(apple)]
-		let config = &apple_config;
-		let backend = backend::open(codec, config)?;
+		let backend = backend::open(&stream(catalog, codec, &conversion), config)?;
 		tracing::debug!(decoder = backend.name(), "opened video decoder");
 		Ok(Self {
 			backend,
+			codec,
 			conversion,
 			output: config.output,
 			got_keyframe: false,
+			color: declared(catalog),
+			switches: VecDeque::new(),
+			flushed: false,
 			_thread_bound: PhantomData,
 		})
 	}
@@ -240,108 +273,256 @@ impl Decoder {
 		self.backend.name()
 	}
 
-	/// Execution class of this backend. A Media Foundation transform can negotiate
-	/// a GPU surface while internally decoding in software, so its class is unknown.
+	/// Execution class, when the active backend can attest it.
 	pub fn execution(&self) -> Option<&'static str> {
 		self.backend.execution()
 	}
 
-	/// Identifier reported by the active codec instance, when its API provides one.
+	/// Device owning the active session, when the backend reports it.
 	pub fn adapter_id(&self) -> Option<String> {
 		self.backend.adapter_id()
 	}
 
-	/// Decode one container frame, returning zero or more raw frames. `timestamp` is
-	/// this frame's presentation time; it rides through the decoder and comes back on
-	/// each output frame, so a reordering decoder (B-frames) stamps every picture
-	/// with its own presentation time rather than this access unit's. With no
-	/// reordering the two coincide.
-	pub fn decode(&mut self, payload: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<Vec<Frame>, Error> {
+	/// Submit one container frame, whose raw frames come out of
+	/// [`receive`](Self::receive). `timestamp` is this frame's presentation time;
+	/// it rides through the decoder and comes back on each output frame, so a
+	/// reordering decoder (B-frames) stamps every picture with its own
+	/// presentation time rather than this access unit's. With no reordering the
+	/// two coincide.
+	pub fn decode(&mut self, payload: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		// Wait for the first keyframe: a decoder started mid-GOP can't decode
 		// delta frames, and the parameter sets ride along with the keyframe.
-		if !self.got_keyframe {
-			if !keyframe {
-				return Ok(Vec::new());
-			}
-			self.got_keyframe = true;
+		if !self.got_keyframe && !keyframe {
+			return Ok(());
 		}
 
+		self.flushed = false;
+		let submitted = self.submit(payload, timestamp, keyframe);
+		// Set by how the keyframe went rather than by its arrival: one that failed
+		// leaves nothing for the deltas behind it to predict from.
+		if keyframe {
+			self.got_keyframe = submitted.is_ok();
+		}
+		submitted
+	}
+
+	/// Convert one access unit and hand it to the backend.
+	fn submit(&mut self, payload: &Bytes, timestamp: Timestamp, keyframe: bool) -> Result<(), Error> {
 		let access_unit = self.conversion.access_unit(payload, keyframe)?;
-		let frames = self.backend.decode(access_unit, timestamp, keyframe)?;
-		self.deliver(frames)
+		let signalled = keyframe
+			.then(|| super::vui::signalled(self.codec, &access_unit))
+			.flatten();
+		// A refused keyframe yields no picture, so its switch would wait for one forever.
+		self.backend.decode(access_unit, timestamp, keyframe)?;
+		if keyframe {
+			self.switch(timestamp, signalled);
+		}
+		Ok(())
 	}
 
-	/// Return the frames the backend still holds once the stream has ended.
+	/// Record the space a keyframe at `timestamp` switched to, if it signalled one.
+	fn switch(&mut self, timestamp: Timestamp, signalled: Option<Option<Color>>) {
+		// Nothing decoded before a keyframe presents at or after it, so a switch there was
+		// never going to be reached: only timestamps that run backwards leave one.
+		while self.switches.back().is_some_and(|(at, _)| *at >= timestamp) {
+			self.switches.pop_back();
+		}
+		let Some(color) = signalled else { return };
+		if self.switches.back().map_or(self.color, |(_, color)| *color) == color {
+			return;
+		}
+		// A backend that drops pictures leaves switches no output reaches. The oldest is
+		// applied early rather than kept, so the queue stays bounded.
+		if self.switches.len() == SWITCHES
+			&& let Some((_, color)) = self.switches.pop_front()
+		{
+			self.color = color;
+		}
+		self.switches.push_back((timestamp, color));
+	}
+
+	/// Pop the oldest ready raw frame, or `None` while the decoder holds the rest.
 	///
-	/// Call this after the last access unit and before dropping the decoder. The
-	/// decoder remains reusable and waits for a keyframe before accepting the
-	/// next stream.
-	pub fn flush(&mut self) -> Result<Vec<Frame>, Error> {
-		self.got_keyframe = false;
-		let frames = self.backend.flush()?;
-		self.deliver(frames)
+	/// Call until it returns `None` after each [`decode`](Self::decode) and
+	/// [`flush`](Self::flush).
+	pub fn receive(&mut self) -> Result<Option<Frame>, Error> {
+		let Some(frame) = self.backend.receive()? else {
+			// The tail is out, so a switch no picture reached still applies.
+			if std::mem::take(&mut self.flushed)
+				&& let Some((_, color)) = self.switches.drain(..).next_back()
+			{
+				self.color = color;
+			}
+			return Ok(None);
+		};
+		self.deliver(frame).map(Some)
 	}
 
-	/// Put the backend's pictures in the representation [`Config::output`]
-	/// asked for.
+	/// Mark the end of input, so [`receive`](Self::receive) returns the frames
+	/// the backend still holds once the stream has ended.
+	///
+	/// Call this after the last access unit, and receive, before dropping the
+	/// decoder. The decoder remains reusable and waits for a keyframe before
+	/// accepting the next stream.
+	pub fn flush(&mut self) -> Result<(), Error> {
+		self.got_keyframe = false;
+		self.backend.flush()?;
+		self.flushed = true;
+		Ok(())
+	}
+
+	/// Put a backend picture in the representation [`Config::output`] asked for.
 	///
 	/// The one place the choice is enforced, so a backend only has to know
 	/// about it when decoding to the CPU directly is cheaper than downloading
 	/// afterwards (VAAPI). A surface with no CPU path fails here rather than
 	/// arriving GPU-resident at a caller that said it could not take one.
-	fn deliver(&self, frames: Vec<Frame>) -> Result<Vec<Frame>, Error> {
-		match self.output {
-			Output::Native => Ok(frames),
-			Output::Cpu => frames
-				.into_iter()
-				.map(|frame| Ok(Frame::new(Surface::I420(frame.surface.into_i420()?), frame.timestamp)))
-				.collect(),
+	fn deliver(&mut self, frame: Frame) -> Result<Frame, Error> {
+		// Output is in presentation order, and nothing decoded after a keyframe is
+		// shown before it, so a picture's timestamp says which side of a switch it
+		// is on.
+		while let Some(&(at, color)) = self.switches.front()
+			&& frame.timestamp >= at
+		{
+			self.color = color;
+			self.switches.pop_front();
 		}
+		let mut surface = self.output.convert(frame.surface)?;
+		if let Some(color) = self.color {
+			surface.label(color);
+		}
+		Ok(Frame::new(frame.timestamp, surface))
+	}
+
+	/// Submit one container frame and collect everything it readied.
+	#[cfg(test)]
+	pub(crate) fn decode_all(
+		&mut self,
+		payload: &Bytes,
+		timestamp: Timestamp,
+		keyframe: bool,
+	) -> Result<Vec<Frame>, Error> {
+		self.decode(payload, timestamp, keyframe)?;
+		self.receive_all()
+	}
+
+	/// Flush and collect the tail.
+	#[cfg(test)]
+	pub(crate) fn flush_all(&mut self) -> Result<Vec<Frame>, Error> {
+		self.flush()?;
+		self.receive_all()
+	}
+
+	#[cfg(test)]
+	fn receive_all(&mut self) -> Result<Vec<Frame>, Error> {
+		let mut frames = Vec::new();
+		while let Some(frame) = self.receive()? {
+			frames.push(frame);
+		}
+		Ok(frames)
 	}
 }
 
-#[cfg(apple)]
-fn apple_packet_entry(config: &VideoConfig) -> Option<Bytes> {
-	match &config.codec {
-		VideoCodec::AV1(av1) => {
-			if let Some(description) = &config.description {
-				return (description.len() >= 4 && description[0] == 0x81).then(|| description.clone());
-			}
-			// These paths admit only 8-bit, 4:2:0 streams. Legacy AV1 carries
-			// its sequence header OBU in the random-access sample.
-			Some(
-				vec![
-					0x81,
-					(av1.profile << 5) | av1.level,
-					(u8::from(av1.tier == 'H') << 7) | 0x0c | (av1.chroma_sample_position & 3),
-					0,
-				]
-				.into(),
-			)
-		}
-		VideoCodec::VP9(vp9) => Some(
-			vec![
-				1,
-				0,
-				0,
-				0,
-				vp9.profile,
-				vp9.level,
-				(vp9.bit_depth << 4) | (vp9.chroma_subsampling << 1) | u8::from(vp9.full_range),
-				vp9.color_primaries,
-				vp9.transfer_characteristics,
-				vp9.matrix_coefficients,
-				0,
-				0,
-			]
-			.into(),
+/// The space the catalog declares for the stream, until a keyframe says.
+///
+/// H.264 and H.265 signal theirs in every keyframe, so this only lasts for
+/// AV1 and VP9 on a backend that reports none. Their codec strings default an
+/// omitted colour to BT.709 limited, so that pairing says nothing and the
+/// coded size's guess stands in; any other was written on purpose.
+fn declared(catalog: &VideoConfig) -> Option<Color> {
+	use crate::color::{CodePoints, Range};
+
+	let coded = catalog
+		.coded_width
+		.zip(catalog.coded_height)
+		.map(|(width, height)| Size::new(width, height));
+	let (primaries, transfer, matrix, full_range) = match &catalog.codec {
+		VideoCodec::VP9(vp9) => (
+			vp9.color_primaries,
+			vp9.transfer_characteristics,
+			vp9.matrix_coefficients,
+			vp9.full_range,
 		),
-		_ => None,
+		VideoCodec::AV1(av1) => (
+			av1.color_primaries,
+			av1.transfer_characteristics,
+			av1.matrix_coefficients,
+			av1.full_range,
+		),
+		_ => return coded.map(Color::infer),
+	};
+	if (primaries, transfer, matrix, full_range) == (1, 1, 1, false) {
+		return coded.map(Color::infer);
+	}
+	let codes = CodePoints {
+		primaries,
+		transfer,
+		matrix,
+	};
+	let range = match full_range {
+		true => Range::Full,
+		false => Range::Limited,
+	};
+	// An unspecified field among declared ones takes the guess for the coded
+	// size, or for SD when the catalog has none.
+	Color::from_code_points(Some(codes), range, coded.unwrap_or_default())
+}
+
+/// The conversion for an H.264 / H.265 track with no configuration record:
+/// its frames are Annex-B and carry their own parameter sets.
+///
+/// A CMAF track has no Annex-B framing, so one without a record is refused. A
+/// Legacy or LOC track whose codec says its parameter sets are out of band
+/// (avc1 / hvc1) contradicts itself, but its frames can only decode if they
+/// carry them, so it is read as Annex-B rather than refused.
+fn annexb_conversion(cmaf: bool, in_band: bool, codec: &str, record: &str) -> Result<Conversion, Error> {
+	if cmaf {
+		return Err(Error::UnsupportedCodec(format!(
+			"CMAF {codec} track is missing its {record} description"
+		)));
+	}
+	if !in_band {
+		tracing::warn!(
+			"{codec} track says its parameter sets are out of band but has no {record}; reading it as Annex-B"
+		);
+	}
+	Ok(Conversion::Passthrough)
+}
+
+/// What the catalog says about the stream before its first picture, for the
+/// backends to ask their devices with.
+fn stream(catalog: &VideoConfig, codec: Codec, conversion: &Conversion) -> backend::Stream {
+	let (parameter_sets, pins_size) = match conversion {
+		Conversion::LengthPrefixed {
+			keyframe_prefix,
+			pins_size,
+			..
+		} => (
+			(!keyframe_prefix.is_empty()).then(|| keyframe_prefix.clone()),
+			*pins_size,
+		),
+		Conversion::Passthrough => (None, false),
+	};
+	backend::Stream {
+		codec,
+		h264_profile: match &catalog.codec {
+			VideoCodec::H264(h264) => Some(h264.profile),
+			_ => None,
+		},
+		// The catalog's coded size is a ceiling the picture resizes below in
+		// band, so it is the picture's size only when the description's SPS
+		// pins it.
+		size: catalog
+			.coded_width
+			.zip(catalog.coded_height)
+			.filter(|_| pins_size)
+			.map(|(width, height)| Size::new(width, height)),
+		parameter_sets,
 	}
 }
 
 fn is_supported_av1(av1: &AV1) -> bool {
-	av1.bitdepth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
+	av1.bit_depth == 8 && !av1.mono_chrome && av1.chroma_subsampling_x && av1.chroma_subsampling_y
 }
 
 /// Profile 0 is 8-bit 4:2:0, with either chroma siting (`vpcC` 0 or 1).
@@ -351,12 +532,15 @@ fn is_supported_vp9(vp9: &VP9) -> bool {
 
 #[cfg(test)]
 mod tests {
-	#![cfg_attr(not(feature = "openh264"), allow(dead_code, unused_imports))]
+	#![cfg_attr(
+		not(feature = "openh264"),
+		allow(dead_code, unused_imports, reason = "only the `openh264` feature uses it")
+	)]
 
 	use moq_net::Timestamp;
 
 	use super::backend::{self, Codec, probe};
-	use crate::encode::{Config as EncodeConfig, Encoder, Kind as EncodeKind};
+	use crate::encode::{Backend as EncodeBackend, Config as EncodeConfig, Encoder};
 	use crate::frame::I420;
 	use crate::{Frame, Surface};
 
@@ -365,7 +549,7 @@ mod tests {
 	fn flat_frame(index: u64, level: u8, size: crate::Size) -> Frame {
 		let rgba = vec![level; size.pixels() as usize * 4];
 		let surface = Surface::rgba(&rgba, size).unwrap();
-		Frame::new(surface, Timestamp::from_micros(index * 33_333).unwrap())
+		Frame::new(Timestamp::from_micros(index * 33_333).unwrap(), surface)
 	}
 
 	/// The `index`th frame of a mid-gray 320x240 stream, at 30fps.
@@ -400,17 +584,27 @@ mod tests {
 		assert_eq!(decoder.name(), expect_name);
 
 		let mut decoded = Vec::new();
+		let mut decode = |encoded: crate::encode::Encoded| {
+			decoded.extend(
+				decoder
+					.decode_all(encoded.payload, encoded.timestamp, encoded.keyframe)
+					.unwrap(),
+			);
+		};
 		for i in 0..10u64 {
-			let keyframe = i == 0;
-			if keyframe {
+			if i == 0 {
 				encoder.cut().unwrap();
 			}
 			// Distinct, spread-apart timestamps so a round-tripped value is unambiguous.
-			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
-				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, keyframe).unwrap());
+			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+				decode(encoded);
 			}
 		}
-		decoded.extend(decoder.flush().unwrap());
+		// A pipelined encoder (MediaCodec) still holds the last frames.
+		for encoded in encoder.flush_all().unwrap() {
+			decode(encoded);
+		}
+		decoded.extend(decoder.flush_all().unwrap());
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
 		for out in &decoded {
@@ -420,7 +614,7 @@ mod tests {
 		// The timestamp rides through the codec and comes back on each picture,
 		// including any tail released by the drain. It returns in presentation order:
 		// strictly increasing and drawn from the values we fed.
-		let micros: Vec<u128> = decoded.iter().map(|d| d.timestamp.as_micros()).collect();
+		let micros: Vec<u128> = decoded.iter().map(|d| d.timestamp.as_micros().unwrap()).collect();
 		assert!(
 			micros.windows(2).all(|w| w[0] < w[1]),
 			"decoded timestamps not strictly increasing: {micros:?}"
@@ -432,9 +626,9 @@ mod tests {
 	}
 
 	/// A decoder config selecting one backend by kind.
-	fn decode_config(kind: super::Kind) -> super::Config {
+	fn decode_config(kind: super::Backend) -> super::Config {
 		super::Config {
-			kind,
+			backend: kind,
 			..super::Config::new()
 		}
 	}
@@ -443,8 +637,8 @@ mod tests {
 	/// An openh264 (software H.264) encoder for a `size` test stream at 30fps.
 	fn h264_software_encoder(size: crate::Size) -> Encoder {
 		Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Software,
-			..EncodeConfig::new(size.width, size.height, crate::Rate::new(30, 1).unwrap())
+			backend: EncodeBackend::Software,
+			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 		})
 		.expect("openh264 encoder")
 	}
@@ -457,7 +651,8 @@ mod tests {
 	#[test]
 	#[cfg(feature = "openh264")]
 	fn openh264_round_trip() {
-		let decoder = backend::open(Codec::H264, &decode_config(super::Kind::Software)).expect("openh264 decoder");
+		let decoder =
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "openh264");
 	}
 
@@ -469,7 +664,7 @@ mod tests {
 		// The catalog shape observed from @moq/publish: `"codec": "avc1.640028"`
 		// and no `description`.
 		let h264 = hang::catalog::H264 {
-			inline: false,
+			in_band: false,
 			profile: 0x64,
 			constraints: 0x00,
 			level: 0x28,
@@ -478,7 +673,7 @@ mod tests {
 		assert_eq!(catalog.codec.to_string(), "avc1.640028");
 		assert!(catalog.description.is_none());
 
-		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software))
+		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Backend::Software))
 			.expect("a description-less avc1 track opens rather than erroring");
 		assert!(
 			matches!(decoder.conversion, super::Conversion::Passthrough),
@@ -494,12 +689,16 @@ mod tests {
 			if keyframe {
 				encoder.cut().unwrap();
 			}
-			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
+			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
 				assert!(
 					encoded.payload.starts_with(&[0, 0, 0, 1]) || encoded.payload.starts_with(&[0, 0, 1]),
 					"the test feeds Annex-B, not length-prefixed NALs"
 				);
-				decoded.extend(decoder.decode(&encoded.payload, encoded.timestamp, keyframe).unwrap());
+				decoded.extend(
+					decoder
+						.decode_all(&encoded.payload, encoded.timestamp, keyframe)
+						.unwrap(),
+				);
 			}
 		}
 
@@ -535,7 +734,7 @@ mod tests {
 	#[cfg(feature = "openh264")]
 	fn cmaf_avc3_decodes_length_prefixed_samples() {
 		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0xc0,
 			level: 0x1f,
@@ -546,7 +745,7 @@ mod tests {
 		// configurationVersion, profile, compatibility, level, 4-byte lengths, no SPS, no PPS.
 		catalog.description = Some(bytes::Bytes::from_static(&[0x01, 0x42, 0xc0, 0x1f, 0xff, 0xe0, 0x00]));
 
-		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software)).unwrap();
+		let mut decoder = super::Decoder::new(&catalog, &decode_config(super::Backend::Software)).unwrap();
 		let mut encoder = h264_software_encoder(gray_size());
 		let mut decoded = Vec::new();
 		for i in 0..5u64 {
@@ -554,12 +753,12 @@ mod tests {
 			if keyframe {
 				encoder.cut().unwrap();
 			}
-			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
+			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
 				let sample = length_prefixed(&encoded.payload);
-				decoded.extend(decoder.decode(&sample, encoded.timestamp, keyframe).unwrap());
+				decoded.extend(decoder.decode_all(&sample, encoded.timestamp, keyframe).unwrap());
 			}
 		}
-		decoded.extend(decoder.flush().unwrap());
+		decoded.extend(decoder.flush_all().unwrap());
 
 		assert!(!decoded.is_empty(), "decoder produced no frames");
 		for out in &decoded {
@@ -572,75 +771,52 @@ mod tests {
 	/// framing from the container and hands the backend start-coded NAL units.
 	#[tokio::test]
 	async fn hev1_cmaf_round_trip_reaches_the_backend_as_annexb() {
-		// One keyframe of a 64x64 HEVC stream from x265.
-		const VPS: &[u8] = &[
-			0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
-			0x03, 0x00, 0x1e, 0x95, 0x98, 0x09,
-		];
-		const SPS: &[u8] = &[
-			0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e,
-			0xa0, 0x20, 0x81, 0x04, 0xd9, 0x65, 0x66, 0x92, 0x4c, 0xaf, 0x01, 0x68, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08,
-			0x00, 0x00, 0x03, 0x00, 0xf0, 0x40,
-		];
-		const PPS: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40];
-		const IDR: &[u8] = &[0x28, 0x01, 0xaf, 0x08, 0x60, 0xf9, 0x2a, 0x5c, 0xf3, 0x65, 0x62, 0xe8];
-
 		let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-		tokio::spawn(moq_net::time::run(driver));
-		let mut source = origin.publish("test", Default::default()).unwrap();
+		tokio::spawn(moq_net::clock::run(driver));
+		let source = origin.route("test", Default::default()).unwrap();
 		let mut source_catalog =
-			moq_mux::catalog::Producer::new(&mut source, moq_mux::catalog::Config::default()).unwrap();
+			moq_mux::catalog::Producer::new(&mut source.broadcast().clone(), moq_mux::catalog::Config::default())
+				.unwrap();
 		let track = source
+			.broadcast()
 			.create_track("video", hang::container::track_info(hang::catalog::PRIORITY.video))
 			.unwrap();
-		let mut config = hang::catalog::VideoConfig::new(hang::catalog::H265 {
-			in_band: true,
-			profile_space: 0,
-			profile_idc: 2,
-			profile_compatibility_flags: [0x20, 0, 0, 0],
-			tier_flag: false,
-			level_idc: 0x1e,
-			constraint_flags: [0x90, 0, 0, 0, 0, 0],
-		});
+		let mut config = hev1_catalog(true);
 		config.coded_width = Some(64);
 		config.coded_height = Some(64);
 		source_catalog
-			.modify()
+			.modify(None)
 			.unwrap()
 			.video
 			.renditions
 			.insert("video".to_string(), config);
 		let mut producer = moq_mux::container::Producer::new(
 			track,
-			moq_mux::catalog::hang::Container::Legacy(moq_mux::container::Kind::Video),
+			moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Video),
 		);
-		let mut keyframe = Vec::new();
-		for nal in [VPS, SPS, PPS, IDR] {
-			keyframe.extend_from_slice(&[0, 0, 0, 1]);
-			keyframe.extend_from_slice(nal);
-		}
 		producer
-			.write(moq_mux::container::Frame {
-				timestamp: Timestamp::from_micros(0).unwrap(),
-				duration: Some(Timestamp::from_micros(33_333).unwrap()),
-				payload: keyframe.into(),
-				keyframe: true,
-			})
+			.write(
+				moq_mux::container::Frame::new(Timestamp::from_micros(0).unwrap(), hevc_keyframe())
+					.with_keyframe(true)
+					.with_duration(Some(Timestamp::from_micros(33_333).unwrap())),
+			)
 			.unwrap();
-		producer.finish().unwrap();
+		let _finished = producer.finish().unwrap();
 
-		let catalog = moq_mux::catalog::Consumer::<()>::new(&source.consume(), moq_mux::catalog::CatalogFormat::Hang)
+		let broadcast = origin.consume().request("test", None).await.unwrap();
+		let catalog = moq_mux::catalog::Consumer::<()>::new(&broadcast, moq_mux::catalog::CatalogFormat::Hang)
 			.await
 			.unwrap();
-		let mut export = moq_mux::container::fmp4::Export::new(moq_mux::Source::new(origin.consume(), "test"), catalog)
-			.with_max_delay(std::time::Duration::from_secs(30));
+		let mut export =
+			moq_mux::container::fmp4::Export::new(moq_mux::Source::new(origin.consume(), broadcast), catalog)
+				.with_delay(moq_mux::container::Delay::default().with_max(std::time::Duration::from_secs(30)));
 		let init = export.next().await.unwrap().expect("CMAF init");
 		let fragment = export.next().await.unwrap().expect("CMAF fragment");
 
 		let mut broadcast = moq_net::broadcast::Info::new().produce();
 		let subscriber = broadcast.consume();
 		let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
-		let mut import = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve());
+		let mut import = moq_mux::container::fmp4::Import::new(broadcast, catalog.reserve()).with_cmaf(true);
 		import.decode(&init).unwrap();
 		import.decode(&fragment).unwrap();
 
@@ -655,27 +831,36 @@ mod tests {
 		let track = subscriber
 			.track(name)
 			.unwrap()
-			.subscribe(moq_net::track::Subscription::default().with_max_delay(std::time::Duration::from_secs(30)))
+			.subscribe(
+				moq_net::track::Subscription::default().with_ranges([moq_net::track::Range::from(
+					moq_net::track::Start::Live {
+						min: Some(std::time::Duration::from_secs(30)),
+						max: Some(std::time::Duration::from_secs(30)),
+					},
+				)]),
+			)
 			.await
 			.unwrap();
 		let mut track =
-			moq_mux::container::Consumer::new(track, moq_mux::catalog::hang::Container::try_from(config).unwrap());
-		let sample = track.read().await.unwrap().expect("an imported sample");
+			moq_mux::container::Consumer::new(track, moq_mux::catalog::hang::Wire::try_from(config).unwrap());
+		let sample = loop {
+			let read = track.read().await.unwrap().expect("an imported sample");
+			if let moq_mux::container::Read::Frame { frame, .. } = read {
+				break frame;
+			}
+		};
 		assert!(sample.keyframe);
 
-		let decoder =
-			super::Decoder::new(config, &decode_config(super::Kind::Named(probe::BUFFERED_NAME.into()))).unwrap();
+		let decoder = super::Decoder::new(
+			config,
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
+		)
+		.unwrap();
 		let access_unit = decoder
 			.conversion
 			.access_unit(&sample.payload, sample.keyframe)
 			.unwrap();
-		let mut buf = access_unit.clone();
-		let mut nals = moq_mux::codec::annexb::NalIterator::new(&mut buf);
-		let mut types = Vec::new();
-		for nal in nals.by_ref() {
-			types.push(nal.unwrap()[0] >> 1);
-		}
-		types.extend(nals.flush().unwrap().map(|nal| nal[0] >> 1));
+		let types = hevc_nal_types(&access_unit);
 		// VPS (32), SPS (33), PPS (34), then the IDR_W_RADL slice (20): every NAL
 		// found by its start code, and the parameter sets ahead of the slice.
 		assert_eq!(types.first(), Some(&32), "{types:?}");
@@ -683,10 +868,251 @@ mod tests {
 		assert_eq!(types.last(), Some(&20), "{types:?}");
 	}
 
+	/// One keyframe of a 64x64 HEVC stream from x265, as Annex-B.
+	fn hevc_keyframe() -> bytes::Bytes {
+		const VPS: &[u8] = &[
+			0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+			0x03, 0x00, 0x1e, 0x95, 0x98, 0x09,
+		];
+		const SPS: &[u8] = &[
+			0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e,
+			0xa0, 0x20, 0x81, 0x04, 0xd9, 0x65, 0x66, 0x92, 0x4c, 0xaf, 0x01, 0x68, 0x08, 0x00, 0x00, 0x03, 0x00, 0x08,
+			0x00, 0x00, 0x03, 0x00, 0xf0, 0x40,
+		];
+		const PPS: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22, 0x40];
+		const IDR: &[u8] = &[0x28, 0x01, 0xaf, 0x08, 0x60, 0xf9, 0x2a, 0x5c, 0xf3, 0x65, 0x62, 0xe8];
+		let mut keyframe = Vec::new();
+		for nal in [VPS, SPS, PPS, IDR] {
+			keyframe.extend_from_slice(&[0, 0, 0, 1]);
+			keyframe.extend_from_slice(nal);
+		}
+		keyframe.into()
+	}
+
+	/// The H.265 NAL unit types of an Annex-B access unit, in order.
+	fn hevc_nal_types(access_unit: &bytes::Bytes) -> Vec<u8> {
+		let mut buf = access_unit.clone();
+		let mut nals = moq_mux::codec::annexb::NalIterator::new(&mut buf);
+		let mut types = Vec::new();
+		for nal in nals.by_ref() {
+			types.push(nal.unwrap()[0] >> 1);
+		}
+		types.extend(nals.flush().unwrap().map(|nal| nal[0] >> 1));
+		types
+	}
+
+	fn hev1_catalog(in_band: bool) -> hang::catalog::VideoConfig {
+		hang::catalog::VideoConfig::new(hang::catalog::H265 {
+			in_band,
+			profile_space: 0,
+			profile_idc: 2,
+			profile_compatibility_flags: [0x20, 0, 0, 0],
+			tier: hang::catalog::Tier::Main,
+			level_idc: 0x1e,
+			constraint_flags: [0x90, 0, 0, 0, 0, 0],
+		})
+	}
+
+	/// A Legacy hev1 track with an hvcC, as `moq publish fmp4` and the HLS import
+	/// publish ffmpeg's default HEVC MP4: the record says the frames are
+	/// length-prefixed, whatever the codec prefix says about the parameter sets.
+	#[test]
+	fn legacy_hev1_with_a_record_is_length_prefixed() {
+		let mut hvc1 = moq_mux::codec::h265::Hvc1::new();
+		let sample = hvc1
+			.transform(hevc_keyframe())
+			.unwrap()
+			.expect("a length-prefixed sample");
+		let mut catalog = hev1_catalog(true);
+		catalog.description = Some(hvc1.hvcc().expect("an hvcC").clone());
+
+		let decoder = super::Decoder::new(
+			&catalog,
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
+		)
+		.unwrap();
+		let access_unit = decoder.conversion.access_unit(&sample, true).unwrap();
+		// VPS (32), SPS (33), PPS (34) from the record, then the IDR_W_RADL slice (20).
+		assert_eq!(hevc_nal_types(&access_unit), [32, 33, 34, 20]);
+	}
+
+	/// An hvc1 track with no record carries Annex-B with its parameter sets, the
+	/// only framing that decodes without one, as H.264 reads a record-less avc1.
+	#[test]
+	fn hvc1_without_a_record_is_annexb() {
+		let decoder = super::Decoder::new(
+			&hev1_catalog(false),
+			&decode_config(super::Backend::Named(probe::BUFFERED_NAME.into())),
+		)
+		.unwrap();
+		let keyframe = hevc_keyframe();
+		let access_unit = decoder.conversion.access_unit(&keyframe, true).unwrap();
+		assert_eq!(hevc_nal_types(&access_unit), [32, 33, 34, 20]);
+	}
+
+	/// A CMAF track has no Annex-B framing, so one with no record is refused.
+	#[test]
+	fn cmaf_hev1_without_a_record_is_refused() {
+		let mut catalog = hev1_catalog(true);
+		catalog.container = hang::catalog::Container::Cmaf {
+			init: bytes::Bytes::new(),
+		};
+		let config = decode_config(super::Backend::Named(probe::BUFFERED_NAME.into()));
+		assert!(super::Decoder::new(&catalog, &config).is_err());
+	}
+
+	/// A reordering backend still holds the old sequence's last picture when a
+	/// keyframe switches space, and that picture keeps the space it was coded
+	/// in.
+	#[test]
+	#[cfg(feature = "openh264")]
+	fn a_held_picture_keeps_the_space_it_was_coded_in() {
+		use crate::Color;
+
+		let size = crate::Size::new(64, 64);
+		let keyframe = |color: Color| {
+			let mut encoder = Encoder::new(&EncodeConfig {
+				backend: EncodeBackend::Software,
+				color: Some(color),
+				..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
+			})
+			.unwrap();
+			encoder.cut().unwrap();
+			let i420 = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+			let frame = Frame::new(
+				Timestamp::from_micros(0).unwrap(),
+				Surface::I420(i420.with_color(color)),
+			);
+			encoder.encode_all(&frame).unwrap().remove(0).payload
+		};
+		let (first, second) = (
+			Timestamp::from_micros(0).unwrap(),
+			Timestamp::from_micros(33_333).unwrap(),
+		);
+
+		let kind = super::Backend::Named(probe::BUFFERED_NAME.into());
+		let mut decoder = super::Decoder::new(&probe_catalog(), &decode_config(kind)).unwrap();
+		assert!(
+			decoder
+				.decode_all(&keyframe(Color::BT709), first, true)
+				.unwrap()
+				.is_empty()
+		);
+		let held = decoder.decode_all(&keyframe(Color::BT601), second, true).unwrap();
+		assert_eq!(held.len(), 1);
+		assert_eq!(held[0].timestamp, first);
+		assert_eq!(held[0].surface.color(), Some(Color::BT709));
+		let tail = decoder.flush_all().unwrap();
+		assert_eq!(tail[0].timestamp, second);
+		assert_eq!(tail[0].surface.color(), Some(Color::BT601));
+	}
+
+	/// The colour switches a decoder waits on stay bounded whatever a publisher's
+	/// keyframes signal: spaces that alternate while no picture comes back, and
+	/// keyframe timestamps that run backwards.
+	#[test]
+	fn color_switches_stay_bounded() {
+		let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::H265 {
+			in_band: true,
+			profile_space: 0,
+			profile_idc: 2,
+			profile_compatibility_flags: [0x20, 0, 0, 0],
+			tier: hang::catalog::Tier::Main,
+			level_idc: 0x1e,
+			constraint_flags: [0x90, 0, 0, 0, 0, 0],
+		});
+		catalog.coded_width = Some(64);
+		catalog.coded_height = Some(64);
+		let kind = super::Backend::Named(probe::HOLDING_NAME.into());
+		let mut decoder = super::Decoder::new(&catalog, &decode_config(kind)).unwrap();
+		let keyframe = |index: u64| {
+			let sps = match index % 2 {
+				0 => super::super::vui::SPS_HDR10,
+				_ => super::super::vui::SPS_NVENC,
+			};
+			bytes::Bytes::from([&[0, 0, 0, 1], sps].concat())
+		};
+
+		for index in 0..100u64 {
+			let at = Timestamp::from_micros(index * 1_000).unwrap();
+			decoder.decode(&keyframe(index), at, true).unwrap();
+			assert!(decoder.switches.len() <= super::SWITCHES);
+		}
+		assert_eq!(decoder.switches.len(), super::SWITCHES);
+		for index in (0..100u64).rev() {
+			let at = Timestamp::from_micros(index).unwrap();
+			decoder.decode(&keyframe(index), at, true).unwrap();
+			assert!(
+				decoder.switches.len() <= 1,
+				"a switch after a later keyframe stays queued"
+			);
+		}
+	}
+
+	/// A VP9 catalog that declares BT.2020 PQ labels the pictures a backend
+	/// hands back unlabelled with it, rather than the coded size's guess; one
+	/// with the codec string's defaults keeps the guess.
+	#[test]
+	fn a_declared_vp9_space_labels_the_pictures() {
+		use crate::Color;
+		use crate::color::{Matrix, Primaries, Range, Transfer};
+
+		// SD, so the guess (BT.601) differs from the codec string's default.
+		let color = |vp9: hang::catalog::VP9| {
+			let mut catalog = hang::catalog::VideoConfig::new(hang::catalog::VP9 { bit_depth: 8, ..vp9 });
+			catalog.coded_width = Some(640);
+			catalog.coded_height = Some(480);
+			let kind = super::Backend::Named(probe::BUFFERED_NAME.into());
+			let mut decoder = super::Decoder::new(&catalog, &decode_config(kind)).unwrap();
+			let payload = bytes::Bytes::from_static(&[0]);
+			decoder
+				.decode_all(&payload, Timestamp::from_micros(0).unwrap(), true)
+				.unwrap();
+			decoder.flush_all().unwrap().remove(0).surface.color()
+		};
+
+		let pq = hang::catalog::VP9 {
+			color_primaries: 9,
+			transfer_characteristics: 16,
+			matrix_coefficients: 9,
+			..Default::default()
+		};
+		let expected = Color {
+			matrix: Matrix::Bt2020,
+			range: Range::Limited,
+			primaries: Primaries::Bt2020,
+			transfer: Transfer::Pq,
+		};
+		assert_eq!(color(pq), Some(expected));
+		assert_eq!(color(Default::default()), Some(Color::BT601));
+	}
+
+	/// A keyframe the backend fails to decode leaves the gate closed, so the
+	/// deltas behind it never reach a codec holding no reference for them.
+	#[test]
+	fn a_keyframe_that_fails_to_decode_keeps_the_gate_closed() {
+		let kind = super::Backend::Named(probe::IMMEDIATE_NAME.into());
+		let mut decoder = super::Decoder::new(&probe_catalog(), &decode_config(kind)).unwrap();
+		let at = |micros| Timestamp::from_micros(micros).unwrap();
+
+		let corrupt = bytes::Bytes::from_static(probe::CORRUPT);
+		assert!(decoder.decode_all(&corrupt, at(0), true).is_err());
+		let delta = bytes::Bytes::from_static(&[0]);
+		assert!(decoder.decode_all(&delta, at(33_333), false).unwrap().is_empty());
+
+		// The next keyframe that decodes opens it.
+		assert_eq!(decoder.decode_all(&delta, at(66_666), true).unwrap().len(), 1);
+		assert_eq!(decoder.decode_all(&delta, at(99_999), false).unwrap().len(), 1);
+
+		// And one that fails mid-stream closes it again.
+		assert!(decoder.decode_all(&corrupt, at(133_332), true).is_err());
+		assert!(decoder.decode_all(&delta, at(166_665), false).unwrap().is_empty());
+	}
+
 	/// An inline-H.264 catalog the test probes accept.
 	fn probe_catalog() -> hang::catalog::VideoConfig {
 		hang::catalog::VideoConfig::new(hang::catalog::H264 {
-			inline: true,
+			in_band: true,
 			profile: 0x42,
 			constraints: 0,
 			level: 30,
@@ -697,13 +1123,14 @@ mod tests {
 	/// `scale_hint`, and the frame it decodes one access unit to.
 	fn decode_native(output: crate::Output, scale_hint: Option<crate::Size>) -> Frame {
 		let config = super::Config {
-			kind: super::Kind::Named(probe::NATIVE_NAME.into()),
+			backend: super::Backend::Named(probe::NATIVE_NAME.into()),
 			output,
 			scale_hint,
+			..Default::default()
 		};
 		let mut decoder = super::Decoder::new(&probe_catalog(), &config).expect("the native probe opens");
 		let mut frames = decoder
-			.decode(
+			.decode_all(
 				&bytes::Bytes::from_static(b"access unit"),
 				Timestamp::from_micros(0).unwrap(),
 				true,
@@ -724,6 +1151,37 @@ mod tests {
 		let opened = probe::native_opened().expect("the backend recorded its config");
 		assert_eq!(opened.output, crate::Output::Cpu);
 		assert_eq!(opened.scale_hint, Some(hint));
+	}
+
+	/// The catalog's coded size reaches the backends only when the description's
+	/// SPS pins it. Otherwise it is a ceiling the picture resizes below in band,
+	/// so a device must not refuse the stream by it.
+	#[test]
+	fn only_a_pinned_size_reaches_the_backends() {
+		let mut catalog = probe_catalog();
+		catalog.coded_width = Some(8192);
+		catalog.coded_height = Some(8192);
+
+		let in_band = super::stream(&catalog, Codec::H264, &super::Conversion::Passthrough);
+		assert_eq!(in_band.size, None);
+
+		// A description with only a PPS leaves the SPS, and so the size, in band.
+		let unpinned = super::Conversion::LengthPrefixed {
+			length_size: 4,
+			keyframe_prefix: bytes::Bytes::from_static(b"\0\0\0\x01pps"),
+			pins_size: false,
+		};
+		let pps_only = super::stream(&catalog, Codec::H264, &unpinned);
+		assert_eq!(pps_only.size, None);
+		assert!(pps_only.parameter_sets.is_some());
+
+		let pinned = super::Conversion::LengthPrefixed {
+			length_size: 4,
+			keyframe_prefix: bytes::Bytes::from_static(b"\0\0\0\x01sps"),
+			pins_size: true,
+		};
+		let described = super::stream(&catalog, Codec::H264, &pinned);
+		assert_eq!(described.size, Some(crate::Size::new(8192, 8192)));
 	}
 
 	/// CPU output is enforced by the front end, so a backend that hands back
@@ -773,7 +1231,7 @@ mod tests {
 	fn odd_scale_hint_is_refused() {
 		let _probe = probe::native_exclusive();
 		let config = super::Config {
-			kind: super::Kind::Named(probe::NATIVE_NAME.into()),
+			backend: super::Backend::Named(probe::NATIVE_NAME.into()),
 			scale_hint: Some(crate::Size::new(161, 121)),
 			..super::Config::new()
 		};
@@ -793,21 +1251,21 @@ mod tests {
 	#[test]
 	fn av1_software_decoder_matches_build_features() {
 		let catalog = hang::catalog::VideoConfig::new(hang::catalog::AV1::default());
-		let decoder = super::Decoder::new(&catalog, &decode_config(super::Kind::Software));
+		let decoder = super::Decoder::new(&catalog, &decode_config(super::Backend::Software));
 		#[cfg(feature = "software-codecs")]
 		assert_eq!(decoder.unwrap().name(), "libaom");
 		#[cfg(not(feature = "software-codecs"))]
-		assert!(matches!(decoder, Err(crate::Error::NoDecoder(_))));
+		assert!(matches!(decoder, Err(crate::Error::UnsupportedCodec(_))));
 	}
 
 	#[test]
 	fn av1_rejects_unsupported_catalog_shape() {
 		let av1 = hang::catalog::AV1 {
-			bitdepth: 10,
+			bit_depth: 10,
 			..hang::catalog::AV1::default()
 		};
 		let catalog = hang::catalog::VideoConfig::new(av1);
-		let config = decode_config(super::Kind::Auto);
+		let config = decode_config(super::Backend::Auto);
 		let Err(err) = super::Decoder::new(&catalog, &config) else {
 			panic!("10-bit AV1 decode unexpectedly opened");
 		};
@@ -817,9 +1275,41 @@ mod tests {
 	#[cfg(all(apple, feature = "openh264"))]
 	#[test]
 	fn videotoolbox_round_trip() {
-		let decoder = backend::open(Codec::H264, &decode_config(super::Kind::Named("videotoolbox".into())))
-			.expect("videotoolbox decoder");
+		let decoder = backend::open(
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("videotoolbox".into())),
+		)
+		.expect("videotoolbox decoder");
 		round_trip(h264_software_encoder(gray_size()), decoder, "videotoolbox");
+	}
+
+	/// With the OpenH264 fallback compiled in beside the platform's hardware
+	/// codec, automatic selection opens the hardware one to encode and to decode.
+	#[cfg(all(feature = "openh264", any(apple, all(target_os = "android", feature = "mediacodec"))))]
+	#[cfg_attr(
+		target_os = "android",
+		ignore = "needs an Android device or emulator: just rs android-test"
+	)]
+	#[test]
+	fn auto_prefers_hardware_over_openh264() {
+		let hardware = if cfg!(target_os = "android") {
+			"mediacodec"
+		} else {
+			"videotoolbox"
+		};
+		// The fallback opens here, so passing it over below is selection's choice.
+		assert_eq!(h264_software_encoder(gray_size()).name(), "openh264");
+
+		let size = gray_size();
+		let encoder = Encoder::new(&EncodeConfig::new(
+			size.width,
+			size.height,
+			crate::FrameRate::new(30, 1).unwrap(),
+		))
+		.expect("an automatic encoder");
+		assert_eq!(encoder.name(), hardware);
+		let decoder = backend::open(&Codec::H264.into(), &super::Config::new()).expect("an automatic decoder");
+		round_trip(encoder, decoder, hardware);
 	}
 
 	/// Encode `count` gray frames and decode them, returning the decoded pictures.
@@ -827,8 +1317,11 @@ mod tests {
 	#[cfg(all(apple, feature = "openh264"))]
 	fn decode_gray(count: u64) -> Vec<Frame> {
 		let mut encoder = h264_software_encoder(gray_size());
-		let mut decoder = backend::open(Codec::H264, &decode_config(super::Kind::Named("videotoolbox".into())))
-			.expect("videotoolbox decoder");
+		let mut decoder = backend::open(
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("videotoolbox".into())),
+		)
+		.expect("videotoolbox decoder");
 
 		let mut decoded = Vec::new();
 		for i in 0..count {
@@ -836,8 +1329,12 @@ mod tests {
 			if keyframe {
 				encoder.cut().unwrap();
 			}
-			for encoded in encoder.encode(&gray_frame(i)).unwrap() {
-				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, keyframe).unwrap());
+			for encoded in encoder.encode_all(&gray_frame(i)).unwrap() {
+				decoded.extend(
+					decoder
+						.decode_all(encoded.payload, encoded.timestamp, keyframe)
+						.unwrap(),
+				);
 			}
 		}
 
@@ -884,8 +1381,8 @@ mod tests {
 		}
 
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("videotoolbox".into()),
-			..EncodeConfig::new(160, 120, crate::Rate::new(30, 1).unwrap())
+			backend: EncodeBackend::Named("videotoolbox".into()),
+			..EncodeConfig::new(160, 120, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(mut encoder) = encoder else {
 			eprintln!("skipping: no VideoToolbox H.264 hardware encoder available");
@@ -897,9 +1394,9 @@ mod tests {
 			if i == 0 {
 				encoder.cut().unwrap();
 			}
-			packets += encoder.encode(out).unwrap().len();
+			packets += encoder.encode_all(out).unwrap().len();
 		}
-		packets += encoder.finish().unwrap().len();
+		packets += encoder.flush_all().unwrap().len();
 
 		assert!(packets > 0, "re-encoding decoded surfaces produced no packets");
 	}
@@ -912,17 +1409,46 @@ mod tests {
 	#[test]
 	fn videotoolbox_hevc_round_trip() {
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("videotoolbox".into()),
+			backend: EncodeBackend::Named("videotoolbox".into()),
 			codec: crate::encode::Codec::H265,
-			..EncodeConfig::new(320, 240, crate::Rate::new(30, 1).unwrap())
+			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(encoder) = encoder else {
 			eprintln!("skipping: no VideoToolbox H.265 hardware encoder available");
 			return;
 		};
-		let decoder = backend::open(Codec::H265, &decode_config(super::Kind::Named("videotoolbox".into())))
-			.expect("videotoolbox H.265 decoder");
+		let decoder = backend::open(
+			&Codec::H265.into(),
+			&decode_config(super::Backend::Named("videotoolbox".into())),
+		)
+		.expect("videotoolbox H.265 decoder");
 		round_trip(encoder, decoder, "videotoolbox");
+	}
+
+	/// The same over VA-API: HEVC encode emitting hev1 and HEVC decode, both on
+	/// the render node the two share. Skips without a VA-API H.265 encoder, which
+	/// includes radeonsi at this size (its H.265 minimum width is 384).
+	#[cfg(all(target_os = "linux", feature = "vaapi"))]
+	#[test]
+	fn vaapi_hevc_round_trip() {
+		let encoder = match Encoder::new(&EncodeConfig {
+			backend: EncodeBackend::Named("vaapi".into()),
+			codec: crate::encode::Codec::H265,
+			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
+		}) {
+			Ok(encoder) => encoder,
+			// No H.265 encoder, or none this small: AMD's VCN 5 starts at 384 wide.
+			Err(err) => {
+				eprintln!("skipping: no VA-API H.265 encoder at 320x240: {err}");
+				return;
+			}
+		};
+		let decoder = backend::open(
+			&Codec::H265.into(),
+			&decode_config(super::Backend::Named("vaapi".into())),
+		)
+		.expect("a VA-API H.265 decoder beside the encoder");
+		round_trip(encoder, decoder, "vaapi");
 	}
 
 	#[cfg(all(target_os = "windows", feature = "openh264"))]
@@ -931,8 +1457,8 @@ mod tests {
 		// Requires a hardware decoder MFT (GPU). Skip on machines without one
 		// rather than fail: CI runners are often headless.
 		let Ok(decoder) = backend::open(
-			Codec::H264,
-			&decode_config(super::Kind::Named("mediafoundation".into())),
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("mediafoundation".into())),
 		) else {
 			eprintln!("skipping: no Media Foundation H.264 hardware decoder available");
 			return;
@@ -962,8 +1488,8 @@ mod tests {
 	fn decode_levels(count: u64, size: crate::Size) -> Option<(Vec<Frame>, Box<dyn backend::Backend>)> {
 		let mut encoder = h264_software_encoder(size);
 		let decoder = backend::open(
-			Codec::H264,
-			&decode_config(super::Kind::Named("mediafoundation".into())),
+			&Codec::H264.into(),
+			&decode_config(super::Backend::Named("mediafoundation".into())),
 		);
 		let Ok(mut decoder) = decoder else {
 			eprintln!("skipping: no Media Foundation H.264 hardware decoder available");
@@ -976,8 +1502,12 @@ mod tests {
 			if keyframe {
 				encoder.cut().unwrap();
 			}
-			for encoded in encoder.encode(&flat_frame(i, level(i), size)).unwrap() {
-				decoded.extend(decoder.decode(encoded.payload, encoded.timestamp, keyframe).unwrap());
+			for encoded in encoder.encode_all(&flat_frame(i, level(i), size)).unwrap() {
+				decoded.extend(
+					decoder
+						.decode_all(encoded.payload, encoded.timestamp, keyframe)
+						.unwrap(),
+				);
 			}
 		}
 
@@ -1100,8 +1630,8 @@ mod tests {
 		}
 
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("mediafoundation".into()),
-			..EncodeConfig::new(size.width, size.height, crate::Rate::new(30, 1).unwrap())
+			backend: EncodeBackend::Named("mediafoundation".into()),
+			..EncodeConfig::new(size.width, size.height, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(mut encoder) = encoder else {
 			eprintln!("skipping: no Media Foundation H.264 hardware encoder available");
@@ -1113,9 +1643,9 @@ mod tests {
 			if i == 0 {
 				encoder.cut().unwrap();
 			}
-			reencoded.extend(encoder.encode(out).unwrap());
+			reencoded.extend(encoder.encode_all(out).unwrap());
 		}
-		reencoded.extend(encoder.finish().unwrap());
+		reencoded.extend(encoder.flush_all().unwrap());
 		assert!(
 			!reencoded.is_empty(),
 			"re-encoding decoded textures produced no packets"
@@ -1123,12 +1653,13 @@ mod tests {
 
 		// Back to pixels through the software decoder, so this leans on nothing the
 		// hardware path just did.
-		let mut decoder = backend::open(Codec::H264, &decode_config(super::Kind::Software)).expect("openh264 decoder");
+		let mut decoder =
+			backend::open(&Codec::H264.into(), &decode_config(super::Backend::Software)).expect("openh264 decoder");
 		let mut out = Vec::new();
 		for (i, encoded) in reencoded.iter().enumerate() {
 			out.extend(
 				decoder
-					.decode(encoded.payload.clone(), encoded.timestamp, i == 0)
+					.decode_all(encoded.payload.clone(), encoded.timestamp, i == 0)
 					.unwrap(),
 			);
 		}
@@ -1163,7 +1694,7 @@ mod tests {
 			return;
 		};
 		let Some(device) = decoded.iter().find_map(|frame| match &frame.surface {
-			Surface::Texture(texture) => Some(texture.device()),
+			Surface::Texture(texture) => Some(&texture.device),
 			_ => None,
 		}) else {
 			panic!("Media Foundation decode did not return a Direct3D11 texture");
@@ -1185,8 +1716,8 @@ mod tests {
 		}
 
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("mediafoundation".into()),
-			..EncodeConfig::new(target.width, target.height, crate::Rate::new(30, 1).unwrap())
+			backend: EncodeBackend::Named("mediafoundation".into()),
+			..EncodeConfig::new(target.width, target.height, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(mut encoder) = encoder else {
 			eprintln!("skipping: no Media Foundation H.264 hardware encoder available");
@@ -1198,9 +1729,9 @@ mod tests {
 			if i == 0 {
 				encoder.cut().unwrap();
 			}
-			packets += encoder.encode(out).unwrap().len();
+			packets += encoder.encode_all(out).unwrap().len();
 		}
-		packets += encoder.finish().unwrap().len();
+		packets += encoder.flush_all().unwrap().len();
 
 		assert!(packets > 0, "re-encoding resized textures produced no packets");
 	}
@@ -1213,17 +1744,17 @@ mod tests {
 	#[test]
 	fn mediafoundation_hevc_round_trip() {
 		let encoder = Encoder::new(&EncodeConfig {
-			kind: EncodeKind::Named("mediafoundation".into()),
+			backend: EncodeBackend::Named("mediafoundation".into()),
 			codec: crate::encode::Codec::H265,
-			..EncodeConfig::new(320, 240, crate::Rate::new(30, 1).unwrap())
+			..EncodeConfig::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
 		});
 		let Ok(encoder) = encoder else {
 			eprintln!("skipping: no Media Foundation H.265 hardware encoder available");
 			return;
 		};
 		let Ok(decoder) = backend::open(
-			Codec::H265,
-			&decode_config(super::Kind::Named("mediafoundation".into())),
+			&Codec::H265.into(),
+			&decode_config(super::Backend::Named("mediafoundation".into())),
 		) else {
 			eprintln!("skipping: no Media Foundation H.265 hardware decoder available");
 			return;

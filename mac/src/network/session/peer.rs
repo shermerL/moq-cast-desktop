@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use moq_tokio::{Addrs, moq_net};
+use moq_tokio::Addrs;
 use thiserror::Error;
 
 use super::SessionOrigins;
@@ -31,7 +31,7 @@ pub(crate) enum DialError {
 pub(super) fn dial(
     peer: &PeerRecord,
     origins: SessionOrigins,
-) -> Result<moq_tokio::Connection, DialError> {
+) -> Result<moq_tokio::Connecting, DialError> {
     let fingerprint = peer
         .fingerprint
         .as_ref()
@@ -41,6 +41,7 @@ pub(super) fn dial(
     let config = direct_config(fingerprint.clone());
     let client = config
         .init(moq_tokio::quic::Config::default())?
+        .with_reconnect(true)
         .with_publisher(&origins.publish)
         .with_subscriber(origins.receive);
     Ok(client.connect(addrs))
@@ -49,14 +50,13 @@ pub(super) fn dial(
 fn direct_config(fingerprint: String) -> moq_tokio::connect::Config {
     let mut config = moq_tokio::connect::Config::default();
     config.bind = Some("[::]:0".parse().expect("valid ephemeral bind"));
-    config.once = Some(false);
-    config.backoff.timeout = RECONNECT_BUDGET;
-    config.timeout = CONNECT_TIMEOUT;
+    config.backoff.timeout = Some(RECONNECT_BUDGET.into());
+    config.timeout = Some(CONNECT_TIMEOUT.into());
     config.goaway.redirect = moq_tokio::Redirect::Ignore;
     config.version = config
         .versions()
         .iter()
-        .filter(|version| carries_request_path(version))
+        .filter(|version| version.has_request_path())
         .copied()
         .collect();
     config.tls = moq_tokio::tls::Connect::default();
@@ -75,15 +75,9 @@ fn targets(peer: &PeerRecord) -> Result<Addrs, DialError> {
     )
 }
 
-fn carries_request_path(version: &moq_net::Version) -> bool {
-    !version.is_lite() || version.code() >= 0xff0dad05
-}
-
 #[cfg(test)]
 mod tests {
     use std::{net::SocketAddr, time::Duration};
-
-    use moq_tokio::moq_net;
 
     use super::{dial, direct_config};
     use crate::network::{
@@ -103,7 +97,7 @@ mod tests {
     }
 
     async fn listener() -> (moq_tokio::Listener, SocketAddr, String) {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let server = server::bind("127.0.0.1:0".parse().expect("bind")).expect("server");
         let advertised = server.advertisement().clone();
         let listener = server.listen().await.expect("listen");
@@ -129,19 +123,20 @@ mod tests {
         let (mut listener, addr, fingerprint) = listener().await;
         let accept = tokio::spawn(async move {
             let request = listener.accept().await.expect("request");
-            server::accept(request, "proof", origins()).await
+            let session = server::accept(request, "proof", origins()).await;
+            (listener, session)
         });
 
         let connection = dial(&peer(addr, fingerprint, "proof"), origins())
             .expect("dial")
-            .established()
             .await
             .expect("established");
-        let session = accept.await.expect("accept task").expect("accepted");
+        let (_listener, session) = accept.await.expect("accept task");
+        let session = session.expect("accepted");
 
         assert!(connection.connected());
-        connection.abort(moq_net::Error::Cancel);
-        session.abort(moq_net::Error::Cancel);
+        connection.abort(moq_net::SessionError::Cancel.into());
+        session.abort(moq_net::SessionError::Cancel.into());
     }
 
     #[tokio::test]
@@ -149,25 +144,25 @@ mod tests {
         let (mut listener, addr, fingerprint) = listener().await;
         let accept = tokio::spawn(async move {
             let request = listener.accept().await.expect("request");
-            server::accept(request, "expected", origins()).await
+            let session = server::accept(request, "expected", origins()).await;
+            (listener, session)
         });
 
         let connection = dial(&peer(addr, fingerprint, "wrong"), origins()).expect("dial");
-        let established = tokio::time::timeout(Duration::from_secs(4), connection.established())
+        let established = tokio::time::timeout(Duration::from_secs(4), connection)
             .await
             .expect("credential rejection stays bounded");
-        let accepted = accept.await.expect("accept task");
+        let (_listener, accepted) = accept.await.expect("accept task");
 
         assert!(accepted.is_err());
-        match established {
-            Err(error) => assert!(error.is_auth()),
-            Ok(connection) => {
-                let closed = tokio::time::timeout(Duration::from_secs(3), connection.closed())
-                    .await
-                    .expect("rejection must close the client");
-                assert!(closed.is_err());
-            }
-        }
+        let error = match established {
+            Err(error) => error,
+            Ok(connection) => tokio::time::timeout(Duration::from_secs(3), connection.closed())
+                .await
+                .expect("rejection must close the client")
+                .expect_err("wrong credential"),
+        };
+        assert!(error.is_auth(), "{error:?}");
     }
 
     #[tokio::test]
@@ -176,12 +171,72 @@ mod tests {
         let accept = tokio::spawn(async move { listener.accept().await });
 
         let connection = dial(&peer(addr, "00".repeat(32), "proof"), origins()).expect("dial");
-        let result = tokio::time::timeout(Duration::from_secs(4), connection.established())
+        let result = tokio::time::timeout(Duration::from_secs(4), connection)
             .await
-            .expect("bounded connection attempt");
-
-        assert!(result.is_err());
+            .expect("fingerprint rejection stays bounded");
+        let error = result.expect_err("wrong pin must not establish a session");
+        assert!(matches!(error, moq_tokio::Error::Quic(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("fingerprint mismatch"),
+            "{error:?}"
+        );
         accept.abort();
+    }
+
+    #[cfg(feature = "watch")]
+    #[tokio::test]
+    async fn nearby_directory_can_reverse_publication_on_an_existing_connection() {
+        use crate::remote::{Directory, ScreenAvailability};
+        use moq_net::origin::RouteOptions;
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut listener, addr, fingerprint) = listener().await;
+            let a = origins();
+            let b = origins();
+            let mut at_a = Directory::start(a.receive.clone(), "a".into());
+            let mut at_b = Directory::start(b.receive.clone(), "b".into());
+            let server_origins = b.clone();
+            let accept = tokio::spawn(async move {
+                let request = listener.accept().await.unwrap();
+                let session = server::accept(request, "proof", server_origins)
+                    .await
+                    .unwrap();
+                (listener, session)
+            });
+            let client = dial(&peer(addr, fingerprint, "proof"), a.clone())
+                .unwrap()
+                .await
+                .unwrap();
+            let (_listener, server) = accept.await.unwrap();
+            for (origin, path, directory) in [
+                (&a.publish, "moqcast.screen/a", &mut at_b),
+                (&b.publish, "moqcast.screen/b", &mut at_a),
+            ] {
+                let mut last_revision = None;
+                for _ in 0..3 {
+                    let route = origin.route(path, RouteOptions::hidden()).unwrap();
+                    route.announce().unwrap();
+                    let available = directory.recv().await.unwrap().view;
+                    assert_eq!(available.availability, ScreenAvailability::Available);
+                    assert_ne!(last_revision, Some(available.revision));
+                    last_revision = Some(available.revision);
+                    let remote = directory.broadcast(path).unwrap();
+                    assert_eq!(remote.info().identity, Some(route.identity()));
+                    route.withdraw();
+                    let withdrawn = directory.recv().await.unwrap().view;
+                    assert_eq!(withdrawn.availability, ScreenAvailability::Withdrawn);
+                    assert_eq!(withdrawn.revision, available.revision);
+                    assert!(directory.broadcast(path).is_none());
+                }
+            }
+            assert!(client.connected());
+            at_a.stop().await.unwrap();
+            at_b.stop().await.unwrap();
+            client.abort(moq_net::SessionError::Cancel.into());
+            server.abort(moq_net::SessionError::Cancel.into());
+        })
+        .await
+        .expect("two-way announcements on the original session");
     }
 
     #[tokio::test]
@@ -210,12 +265,10 @@ mod tests {
 
         let a_connection = dial(&peer(addr, fingerprint.clone(), "proof"), a)
             .expect("A dial")
-            .established()
             .await
             .expect("A established");
         let c_connection = dial(&peer(addr, fingerprint, "proof"), c)
             .expect("C dial")
-            .established()
             .await
             .expect("C established");
         let (_listener, a_session, c_session) =
@@ -224,22 +277,15 @@ mod tests {
                 .expect("both sessions accepted")
                 .expect("accept task");
 
-        let from_a = a_publish
-            .create_broadcast("moqcast.screen/a")
+        let _from_a = a_publish
+            .route("moqcast.screen/a", Default::default())
             .expect("A broadcast");
-        from_a
-            .announce(moq_net::origin::Route::default())
-            .expect("A announcement");
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = async {
                     loop {
                         let update = b_announcements.next().await.expect("B receive origin");
-                        let update = match update {
-                            moq_net::announce::Event::Start(update)
-                            | moq_net::announce::Event::Update(update) => update,
-                            moq_net::announce::Event::End(_) => continue,
-                        };
+                        let moq_net::announce::Event::Present(update) = update else { continue };
                         if update.prefix.as_str() == "moqcast.screen/a" {
                             break;
                         }
@@ -252,22 +298,15 @@ mod tests {
         .await
         .expect("A broadcast reached B locally");
 
-        let from_b = b_publish
-            .create_broadcast("moqcast.screen/b")
+        let _from_b = b_publish
+            .route("moqcast.screen/b", Default::default())
             .expect("B broadcast");
-        from_b
-            .announce(moq_net::origin::Route::default())
-            .expect("B announcement");
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = async {
                     loop {
                         let update = a_announcements.next().await.expect("A receive origin");
-                        let update = match update {
-                            moq_net::announce::Event::Start(update)
-                            | moq_net::announce::Event::Update(update) => update,
-                            moq_net::announce::Event::End(_) => continue,
-                        };
+                        let moq_net::announce::Event::Present(update) = update else { continue };
                         if update.prefix.as_str() == "moqcast.screen/b" {
                             break;
                         }
@@ -283,10 +322,8 @@ mod tests {
         let c_saw_a_before_b = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let update = c_announcements.next().await.expect("C receive origin");
-                let update = match update {
-                    moq_net::announce::Event::Start(update)
-                    | moq_net::announce::Event::Update(update) => update,
-                    moq_net::announce::Event::End(_) => continue,
+                let moq_net::announce::Event::Present(update) = update else {
+                    continue;
                 };
                 match update.prefix.as_str() {
                     "moqcast.screen/a" => break true,
@@ -302,10 +339,8 @@ mod tests {
         let forwarded = tokio::time::timeout(Duration::from_secs(1), async {
             loop {
                 let update = c_announcements.next().await.expect("C receive origin");
-                let update = match update {
-                    moq_net::announce::Event::Start(update)
-                    | moq_net::announce::Event::Update(update) => update,
-                    moq_net::announce::Event::End(_) => continue,
+                let moq_net::announce::Event::Present(update) = update else {
+                    continue;
                 };
                 if update.prefix.as_str() == "moqcast.screen/a" {
                     break;
@@ -315,10 +350,10 @@ mod tests {
         .await;
         assert!(forwarded.is_err(), "C received A through B");
 
-        a_connection.abort(moq_net::Error::Cancel);
-        c_connection.abort(moq_net::Error::Cancel);
-        a_session.abort(moq_net::Error::Cancel);
-        c_session.abort(moq_net::Error::Cancel);
+        a_connection.abort(moq_net::SessionError::Cancel.into());
+        c_connection.abort(moq_net::SessionError::Cancel.into());
+        a_session.abort(moq_net::SessionError::Cancel.into());
+        c_session.abort(moq_net::SessionError::Cancel.into());
     }
 
     #[test]
@@ -363,7 +398,7 @@ mod tests {
             .parse()
             .expect("scoped local socket");
         assert!(local.ip().is_unicast_link_local() && local.scope_id() != 0);
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let _ = moq_tokio::Log::new(tracing::Level::INFO).init();
         let server = server::bind("[::]:0".parse().unwrap()).expect("bind dual-stack listener");
         let advertised = server.advertisement().clone();
@@ -381,7 +416,7 @@ mod tests {
         };
         let client = dial(&record, origins()).expect("dial");
         let (connected, accepted) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(client.established(), async {
+            tokio::join!(client, async {
                 let request = listener.accept().await.expect("incoming QUIC request");
                 server::accept(request, "scoped-proof", origins()).await
             })
@@ -391,8 +426,8 @@ mod tests {
         let connection = connected.expect("fingerprint accepted");
         let session = accepted.expect("credential accepted");
         assert!(connection.connected());
-        connection.abort(moq_net::Error::Cancel);
-        session.abort(moq_net::Error::Cancel);
+        connection.abort(moq_net::SessionError::Cancel.into());
+        session.abort(moq_net::SessionError::Cancel.into());
     }
 
     #[test]
@@ -422,7 +457,8 @@ mod tests {
         let (mut listener, addr, fingerprint) = listener().await;
         let accept = tokio::spawn(async move {
             let request = listener.accept().await.expect("request");
-            server::accept(request, "proof", origins()).await
+            let session = server::accept(request, "proof", origins()).await;
+            (listener, session)
         });
         // A bound socket absorbs datagrams without sending an ICMP refusal.
         let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -434,15 +470,16 @@ mod tests {
             .insert(0, format!("moqt://{blocked}").parse().unwrap());
         let connecting = dial(&record, origins()).expect("dial");
         let started = std::time::Instant::now();
-        let connection = tokio::time::timeout(Duration::from_secs(5), connecting.established())
+        let connection = tokio::time::timeout(Duration::from_secs(5), connecting)
             .await
             .expect("bounded connection")
             .expect("second candidate established");
         eprintln!("blackhole first candidate: {:?}", started.elapsed());
-        let session = accept.await.expect("accept task").expect("accepted");
+        let (_listener, session) = accept.await.expect("accept task");
+        let session = session.expect("accepted");
         assert!(connection.connected());
-        connection.abort(moq_net::Error::Cancel);
-        session.abort(moq_net::Error::Cancel);
+        connection.abort(moq_net::SessionError::Cancel.into());
+        session.abort(moq_net::SessionError::Cancel.into());
         drop(blackhole);
     }
 }

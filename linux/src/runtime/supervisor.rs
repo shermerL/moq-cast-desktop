@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::watch_session::{WatchSession, WatchStop};
-use moq_tokio::moq_net;
 use moqcast_diagnostics::media::WatchSource;
 use moqcast_playback_stats::PlaybackStats;
 use moqcast_ui::DEFAULT_PLAYER_VOLUME_PERCENT;
@@ -17,7 +16,7 @@ use crate::app::{
     AppSnapshot, DialRole, DiscoveredPeer, RemoteAudioSnapshot, RemoteVideoSnapshot,
     TransportState, UserCommand,
 };
-use crate::network::discovery::{PeerRegistry, PeerUpdate};
+use crate::network::discovery::{PeerRecord, PeerRegistry, PeerUpdate};
 use crate::network::{peer, server, service};
 use crate::publish::session::{Failure as PublishFailure, Options as PublishOptions, Publication};
 use crate::publish::source::{self, CaptureSource, SourceCatalog};
@@ -156,7 +155,8 @@ enum OperationEvent {
         error: Option<String>,
     },
     ScreenAnnouncement {
-        epoch: Option<moq_net::Epoch>,
+        identity: moq_net::Identity,
+        restart: bool,
         path: String,
         broadcast: Option<moq_net::broadcast::Consumer>,
     },
@@ -217,8 +217,8 @@ enum PeerSession {
 impl PeerSession {
     fn close(&self) {
         match self {
-            Self::Outbound(connection) => connection.abort(moq_net::Error::Cancel),
-            Self::Inbound(session) => session.abort(moq_net::Error::Cancel),
+            Self::Outbound(connection) => connection.abort(moq_net::SessionError::Cancel.into()),
+            Self::Inbound(session) => session.abort(moq_net::SessionError::Cancel.into()),
         }
     }
 
@@ -271,15 +271,32 @@ impl DiscoveryResources {
     }
 }
 
+struct PendingDial {
+    connection: moq_tokio::Connecting,
+    deadline: tokio::time::Instant,
+}
+
 #[derive(Default)]
 struct PeerResources {
     retired: Vec<JoinHandle<()>>,
     session: Option<PeerSession>,
-    connecting: Option<moq_tokio::Connection>,
-    attempt: Option<(crate::network::discovery::PeerRecord, tokio::time::Instant)>,
+    connecting: Option<PendingDial>,
+    // A connection can outlive its discovery record. A subsequent Found
+    // must still match the listener used by this generation.
+    advertisement: Option<PeerRecord>,
     pending: Option<JoinHandle<()>>,
     retry_budget: PeerRetryBudget,
     generation: u64,
+}
+
+fn retire_connecting(pending: moq_tokio::Connecting) -> JoinHandle<()> {
+    pending.abort(moq_net::SessionError::Cancel.into());
+    tokio::spawn(async move {
+        // Establishment may have won the race before SessionReady was delivered.
+        if let Ok(connection) = pending.await {
+            let _ = connection.closed().await;
+        }
+    })
 }
 
 impl PeerResources {
@@ -290,16 +307,13 @@ impl PeerResources {
 
     fn close(&mut self) {
         self.advance();
-        self.attempt = None;
+        self.advertisement = None;
         if let Some(task) = self.pending.take() {
             task.abort();
             self.retired.push(task);
         }
-        if let Some(connection) = self.connecting.take() {
-            connection.abort(moq_net::Error::Cancel);
-            self.retired.push(tokio::spawn(async move {
-                let _ = connection.closed().await;
-            }));
+        if let Some(dial) = self.connecting.take() {
+            self.retired.push(retire_connecting(dial.connection));
         }
         if let Some(session) = self.session.take() {
             session.close();
@@ -493,10 +507,10 @@ impl Origins {
         let (publish, publish_driver) = moq_net::origin::Producer::new(Default::default());
         let (receive, receive_driver) = moq_net::origin::Producer::new(Default::default());
         drivers.spawn(async move {
-            let _ = moq_net::time::run(publish_driver).await;
+            let _ = moq_net::clock::run(publish_driver).await;
         });
         drivers.spawn(async move {
-            let _ = moq_net::time::run(receive_driver).await;
+            let _ = moq_net::clock::run(receive_driver).await;
         });
         let announcements = watch_announcements(receive.clone(), events);
         Self {
@@ -644,10 +658,12 @@ impl Supervisor {
                 source,
             } => {
                 self.state.relay.publish_request += 1;
+                let path = prefix.broadcast_path();
                 if self.state.media == MediaState::Idle
-                    && let Some(origin) = self.relay.publish_origin(&self.state.relay, connection)
+                    && let Some(origin) =
+                        self.relay
+                            .publish_origin(&mut self.state.relay, connection, &path)
                 {
-                    let path = prefix.broadcast_path();
                     self.state.route = MediaRoute::Publishing {
                         connection,
                         path: path.clone(),
@@ -925,7 +941,7 @@ impl Supervisor {
         }
         while let Ok(event) = self.service_rx.try_recv() {
             if let service::EventKind::Inbound(request) = event.kind {
-                let _ = request.reject(moq_tokio::server::Reject::App(503)).await;
+                request.reject(moq_net::SessionError::App(503));
             }
         }
         self.remote_screens.clear();
@@ -1032,27 +1048,24 @@ impl Supervisor {
         let Some(resources) = self.mesh.outbound.get_mut(peer_id) else {
             return;
         };
-        let Some((previous, deadline)) = resources.attempt.as_ref() else {
+        let (Some(previous), Some(dial)) = (&resources.advertisement, &resources.connecting) else {
             return;
         };
-        if resources.session.is_some()
-            || resources
-                .connecting
-                .as_ref()
-                .is_none_or(|connection| connection.connected())
-            || previous.has_node
-            || record.has_node
-            || previous.credential != record.credential
-            || previous.fingerprint != record.fingerprint
+        let deadline = dial.deadline;
+        if matches!(
+            dial.connection.monitor().state().phase,
+            moq_tokio::connection::Phase::Connected { .. }
+                | moq_tokio::connection::Phase::Migrating { .. }
+        ) || previous.has_node
+            || !previous.same_advertisement(record)
             || !record
                 .addrs
                 .iter()
                 .any(|addr| !previous.addrs.contains(addr))
-            || tokio::time::Instant::now() >= *deadline
+            || tokio::time::Instant::now() >= deadline
         {
             return;
         }
-        let deadline = *deadline;
         tracing::debug!(
             stage = "transport",
             generation = resources.generation,
@@ -1129,18 +1142,20 @@ impl Supervisor {
         } else {
             peer::dial(&record, &publish_origin, receive_origin).map_err(|error| error.to_string())
         };
-        peer_resources.connecting = dial.as_ref().ok().cloned();
-        peer_resources.attempt = Some((record, deadline));
+        peer_resources.connecting = dial.as_ref().ok().cloned().map(|connection| PendingDial {
+            connection,
+            deadline,
+        });
+        peer_resources.advertisement = Some(record);
         peer_resources.pending = Some(tokio::spawn(async move {
             let result = match dial {
                 Ok(connection) => {
-                    match tokio::time::timeout_at(deadline, connection.clone().established()).await
-                    {
+                    match tokio::time::timeout_at(deadline, connection.clone()).await {
                         Ok(result) => result
                             .map(PeerSession::Outbound)
                             .map_err(|error| error.to_string()),
                         Err(_) => {
-                            connection.abort(moq_net::Error::Cancel);
+                            connection.abort(moq_net::SessionError::Cancel.into());
                             Err("peer connection setup budget exhausted".to_owned())
                         }
                     }
@@ -1400,16 +1415,27 @@ impl Supervisor {
                     return LoopAction::Unchanged;
                 };
                 let update = peers.found(record);
+                // A record added after Lost can belong to a different listener
+                // even though the old outbound session is still healthy.
+                let replaced = update == PeerUpdate::Added
+                    && self
+                        .mesh
+                        .outbound
+                        .get(&peer_id)
+                        .and_then(|resources| resources.advertisement.as_ref())
+                        .is_some_and(|previous| {
+                            !previous
+                                .same_advertisement(peers.get(&peer_id).expect("newly added peer"))
+                        });
                 self.project_peer(&peer_id, should_dial);
                 if should_dial {
                     let active = self.mesh.outbound.get(&peer_id).is_some_and(|resources| {
                         resources.session.is_some() || resources.pending.is_some()
                     });
-                    let reset = reset_outbound_for(update, active);
-                    if !reset && active && update == PeerUpdate::CandidatesMerged {
+                    if replaced || reset_outbound_for(update, active) {
+                        self.ensure_outbound(&peer_id, true);
+                    } else if matches!(update, PeerUpdate::Added | PeerUpdate::CandidatesMerged) {
                         self.refresh_outbound(&peer_id).await;
-                    } else if reset || update == PeerUpdate::Added {
-                        self.ensure_outbound(&peer_id, reset);
                     }
                 } else {
                     self.accept_inbound_role(&peer_id);
@@ -1453,7 +1479,7 @@ impl Supervisor {
             service::EventKind::ListenerStopped => {
                 self.recover_discovery("The LAN peer listener stopped unexpectedly.")
             }
-            service::EventKind::Inbound(request) => self.accept_inbound(request).await,
+            service::EventKind::Inbound(request) => self.accept_inbound(*request).await,
         }
     }
 
@@ -1473,18 +1499,12 @@ impl Supervisor {
                 stage = "discovery",
                 "rejecting inbound peer while LAN services are unavailable"
             );
-            request
-                .reject(moq_tokio::server::Reject::App(503))
-                .await
-                .ok();
+            request.reject(moq_net::SessionError::App(503));
             return LoopAction::Unchanged;
         };
         if !server::authorized_request(&request, &credential) {
             tracing::warn!(stage = "auth", "rejecting unauthorized inbound peer");
-            request
-                .reject(moq_tokio::server::Reject::Forbidden)
-                .await
-                .ok();
+            request.reject(moq_net::SessionError::Unauthorized);
             return LoopAction::Unchanged;
         }
 
@@ -1570,14 +1590,20 @@ impl Supervisor {
                 peer_id,
                 generation,
             } => {
-                if self
+                let Some(resources) = self
                     .mesh
                     .outbound
-                    .get(&peer_id)
-                    .is_none_or(|resources| resources.generation != generation)
-                {
+                    .get_mut(&peer_id)
+                    .filter(|resources| resources.generation == generation)
+                else {
                     return LoopAction::Unchanged;
+                };
+                // The timer is spent even if Lost removed the address needed
+                // for this retry. Leave that slot available for the next Found.
+                if let Some(timer) = resources.pending.take() {
+                    resources.retired.push(timer);
                 }
+                resources.advertisement = None;
                 self.ensure_outbound(&peer_id, false);
                 LoopAction::Changed
             }
@@ -1593,7 +1619,8 @@ impl Supervisor {
             } => self.session_closed(key, generation, error),
             OperationEvent::ScreenAnnouncement {
                 path,
-                epoch,
+                identity,
+                restart,
                 broadcast,
             } => {
                 let available = broadcast.is_some();
@@ -1604,17 +1631,15 @@ impl Supervisor {
                     return LoopAction::Unchanged;
                 }
                 let current = self.remote_screens.get(&path);
-                let same_epoch = current.is_some_and(|previous| previous.info().epoch == epoch);
-                if !available && !same_epoch {
+                let same_stream =
+                    current.is_some_and(|old| old.info().identity.as_ref() == Some(&identity));
+                if !available && !same_stream && !restart {
                     return LoopAction::Unchanged;
                 }
-                let replaced = available && current.is_some() && !same_epoch;
-                let new_broadcast = current.zip(broadcast.as_ref()).is_some_and(|(old, new)| {
-                    !old.is_clone(new) && (epoch.is_none() || !same_epoch)
-                });
+                let replaced = available && current.is_some() && !same_stream;
                 let changed =
                     self.state
-                        .update_remote_announcement(path.clone(), available, new_broadcast);
+                        .update_remote_announcement(path.clone(), available, replaced);
                 if let Some(broadcast) = broadcast {
                     self.remote_screens.insert(path.clone(), broadcast);
                 } else {
@@ -1785,17 +1810,13 @@ impl Supervisor {
             }
             return LoopAction::Unchanged;
         };
-        resources.attempt = None;
         if let Some(task) = resources.pending.take() {
             resources.retired.push(task);
         }
-        if let Some(connection) = resources.connecting.take()
+        if let Some(dial) = resources.connecting.take()
             && result.is_err()
         {
-            connection.abort(moq_net::Error::Cancel);
-            resources.retired.push(tokio::spawn(async move {
-                let _ = connection.closed().await;
-            }));
+            resources.retired.push(retire_connecting(dial.connection));
         }
 
         match result {
@@ -1918,6 +1939,7 @@ impl Supervisor {
             return;
         };
         let Some(retry) = resources.retry_budget.next(resources.generation) else {
+            resources.advertisement = None;
             tracing::warn!(
                 stage = "transport",
                 peer_id,
@@ -2084,24 +2106,28 @@ fn watch_announcements(
     events: mpsc::Sender<OperationEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut announcements = receive_origin.consume().announced();
-        while let Some(update) = announcements.next().await {
-            let (update, active) = match update {
-                moq_net::announce::Event::Start(update)
-                | moq_net::announce::Event::Update(update) => (update, true),
-                moq_net::announce::Event::End(update) => (update, false),
+        use moq_net::origin::RouteKind;
+        let consumer = receive_origin.consume();
+        let mut routes = consumer.routes();
+        while let Some(event) = routes.next().await {
+            let path = event.announce.prefix.to_string();
+            if crate::screen_path::peer_id(&path).is_none() {
+                continue;
+            }
+            let identity = event.announce.route.identity().clone();
+            let active = match event.kind {
+                RouteKind::Start | RouteKind::Update | RouteKind::Restart => {
+                    event.announce.route.available()
+                }
+                RouteKind::End | RouteKind::Offline => false,
+                _ => continue,
             };
-            let path = update.prefix.to_string();
             let broadcast = if active {
-                match receive_origin
-                    .consume()
-                    .request_broadcast(path.as_str(), update.route.epoch.clone())
-                    .await
-                {
+                match consumer.request(path.as_str(), identity.clone()).await {
                     Ok(broadcast) => Some(broadcast),
                     Err(error) => {
                         tracing::warn!(%error, "remote screen announcement could not resolve");
-                        continue;
+                        None
                     }
                 }
             } else {
@@ -2109,7 +2135,8 @@ fn watch_announcements(
             };
             if events
                 .send(OperationEvent::ScreenAnnouncement {
-                    epoch: update.route.epoch,
+                    identity,
+                    restart: event.kind == RouteKind::Restart,
                     path,
                     broadcast,
                 })
@@ -2332,18 +2359,138 @@ mod tests {
     fn peer_record(id: &str) -> crate::network::discovery::PeerRecord {
         crate::network::discovery::PeerRecord::for_test(
             id,
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4443),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4443),
             "proof",
         )
     }
 
+    fn assert_closed(connection: &moq_tokio::Connecting) {
+        assert!(
+            matches!(
+                connection.monitor().state().phase,
+                moq_tokio::connection::Phase::Closed { .. }
+            ),
+            "owner returned before its connection loop closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_pending_watch_is_owned_by_one_connection_across_lan_stop_and_reconnect() {
+        use crate::relay::{self, Command, Config, Phase, Selection, Update};
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (addr, pin, server) = relay::test_server::listen().await;
+            let config = Config::parse(&format!("https://{addr}/"), &pin).unwrap();
+            let mut source = relay::Owner::start(config.clone()).unwrap();
+            assert!(matches!(source.recv().await, relay::Event::Connected));
+            let path = "test/owner";
+            let route = source
+                .publish_origin(path)
+                .unwrap()
+                .route(path, Default::default())
+                .unwrap();
+            let mut owner = supervisor();
+            let mut old = None;
+            for _ in 0..2 {
+                owner.relay_command(Command::Connect(config.clone())).await;
+                while !owner.state.relay.entries.contains_key(path) {
+                    let event = owner.relay.next(&mut owner.state.relay).await;
+                    assert!(matches!(event, Update::Directory));
+                    owner.relay_event(event).await;
+                }
+                let generation = owner.state.relay.lifecycle.generation();
+                let selected = Selection {
+                    generation,
+                    path: path.into(),
+                    revision: owner.state.relay.entries[path],
+                };
+                owner.relay_command(Command::Watch(selected)).await;
+                assert!(matches!(
+                    owner.state.media,
+                    MediaState::PreparingView { .. }
+                ));
+                let active = owner.state.route.clone();
+                if let Some((connection, previous)) = old.take() {
+                    assert_ne!(generation, connection);
+                    owner.relay_command(Command::Stop(previous)).await;
+                    owner.relay_command(Command::Disconnect(connection)).await;
+                } else {
+                    owner.stop_lan().await;
+                }
+                assert_eq!(owner.state.relay.lifecycle.phase(), Phase::Connected);
+                assert_eq!(owner.state.route, active);
+                assert!(matches!(
+                    owner.state.media,
+                    MediaState::PreparingView { .. }
+                ));
+                owner.relay_command(Command::Disconnect(generation)).await;
+                assert_eq!(owner.state.media, MediaState::Idle);
+                assert!(owner.state.relay.entries.is_empty());
+                assert_eq!(owner.state.relay.lifecycle.phase(), Phase::Disconnected);
+                old = Some((generation, active));
+            }
+            drop(route);
+            source.close().await.unwrap();
+            server.abort();
+        })
+        .await
+        .expect("bounded manual connection and pending watch cleanup");
+    }
+
+    #[tokio::test]
+    async fn nearby_directory_keeps_replacement_when_old_withdrawal_arrives() {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut owner = supervisor();
+            owner.state.start_discovery();
+            owner.state.local_peer_id = Some("local".into());
+            let path = "moqcast.screen/peer";
+            let receive = owner.origins.as_ref().unwrap().receive.clone();
+            let first = receive.route(path, Default::default()).unwrap();
+            let start = owner.operation_rx.recv().await.unwrap();
+            owner.handle_operation_event(start).await;
+            let revision = owner.state.remote_screens[path].revision;
+
+            first.set_cost(1u64).unwrap();
+            let changed = owner.operation_rx.recv().await.unwrap();
+            owner.handle_operation_event(changed).await;
+            assert_eq!(revision, owner.state.remote_screens[path].revision);
+
+            let second = receive.route(path, Default::default()).unwrap();
+            let restart = owner.operation_rx.recv().await.unwrap();
+            owner.handle_operation_event(restart).await;
+            let next = owner.state.remote_screens[path].revision;
+            assert_ne!(revision, next);
+            let stale = OperationEvent::ScreenAnnouncement {
+                identity: first.identity(),
+                restart: false,
+                path: path.into(),
+                broadcast: None,
+            };
+            assert!(matches!(
+                owner.handle_operation_event(stale).await,
+                super::LoopAction::Unchanged
+            ));
+            assert_eq!(owner.state.remote_screens[path].revision, next);
+            assert_eq!(
+                owner.remote_screens[path].info().identity.as_ref(),
+                Some(&second.identity())
+            );
+            first.withdraw();
+            second.withdraw();
+            let end = owner.operation_rx.recv().await.unwrap();
+            owner.handle_operation_event(end).await;
+            assert!(!owner.remote_screens.contains_key(path));
+            drop((first, second, receive));
+            owner.stop_lan().await;
+            assert!(owner.state.remote_screens.is_empty());
+        })
+        .await
+        .expect("bounded Nearby directory lifecycle");
+    }
+
     #[tokio::test]
     async fn shutdown_waits_for_connection_still_being_established() {
-        use std::{
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let (mut supervisor, mut advert) = discovered_outbound();
         advert.fingerprint = Some("00".repeat(32));
         advert.addrs = vec!["127.0.0.1:9".parse().unwrap()];
@@ -2359,15 +2506,10 @@ mod tests {
             .connecting
             .as_ref()
             .unwrap()
+            .connection
             .clone();
         supervisor.stop_lan().await;
-        let mut closed = std::pin::pin!(connection.closed());
-        assert!(matches!(
-            closed
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop())),
-            Poll::Ready(_)
-        ));
+        assert_closed(&connection);
     }
 
     #[tokio::test]
@@ -2447,14 +2589,20 @@ mod tests {
             future::Future,
             task::{Context, Poll, Waker},
         };
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         for late in [false, true] {
             let (frames, _) = watch::channel(None);
             let mut supervisor = Supervisor::new(frames, Default::default());
-            let client = moq_tokio::connect::Config::default()
-                .init(Default::default())
+            let (addr, pin, server) = crate::relay::test_server::listen().await;
+            let mut config = moq_tokio::connect::Config::default();
+            config.tls.fingerprint = vec![pin];
+            let client = config.init(Default::default()).unwrap();
+            let dial = client.connect(format!("moqt://{addr}/").parse::<url::Url>().unwrap());
+            let connection = tokio::time::timeout(crate::network::peer::RECONNECT_BUDGET, dial)
+                .await
+                .unwrap()
                 .unwrap();
-            let connection = client.connect("moqt://127.0.0.1:9".parse::<url::Url>().unwrap());
+            assert!(connection.connected());
             let observed = connection.clone();
             if late {
                 supervisor
@@ -2482,6 +2630,7 @@ mod tests {
                     .poll(&mut Context::from_waker(Waker::noop())),
                 Poll::Ready(_)
             ));
+            server.abort();
         }
     }
 
@@ -2751,11 +2900,15 @@ mod tests {
         let mut supervisor = supervisor();
         supervisor.state.start_discovery();
         let old = supervisor.discovery.generation;
-        let broadcast = super::moq_net::broadcast::Producer::new(Default::default());
+        let mut info = moq_net::broadcast::Info::new();
+        let identity = moq_net::Identity::random();
+        info.identity = Some(identity.clone());
+        let broadcast = info.produce();
         supervisor
             .operation_tx
             .try_send(OperationEvent::ScreenAnnouncement {
-                epoch: None,
+                identity,
+                restart: false,
                 path: "moqcast.screen/old".into(),
                 broadcast: Some(broadcast.consume()),
             })
@@ -3152,9 +3305,18 @@ mod tests {
             .await;
     }
 
+    async fn lose_peer(supervisor: &mut Supervisor, id: &str) {
+        supervisor
+            .handle_service_event(service::Event {
+                generation: supervisor.discovery.generation,
+                kind: service::EventKind::Lost(id.to_owned()),
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn late_reachable_candidate_connects_and_a_completed_handshake_is_not_replaced() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let server = crate::network::server::build().unwrap();
         let addr: std::net::SocketAddr =
             format!("127.0.0.1:{}", server.local_addr().unwrap().port())
@@ -3189,10 +3351,10 @@ mod tests {
             .found(advert.clone());
         supervisor.ensure_outbound(&advert.id, true);
         let deadline = supervisor.mesh.outbound[&advert.id]
-            .attempt
+            .connecting
             .as_ref()
             .unwrap()
-            .1;
+            .deadline;
         tokio::time::timeout_at(deadline, silent.recv(&mut [0; 2048]))
             .await
             .unwrap()
@@ -3204,8 +3366,9 @@ mod tests {
             .connecting
             .as_ref()
             .unwrap()
+            .connection
             .clone();
-        let _established = tokio::time::timeout_at(deadline, connection.clone().established())
+        let established = tokio::time::timeout_at(deadline, connection.clone())
             .await
             .unwrap()
             .unwrap();
@@ -3216,21 +3379,56 @@ mod tests {
         assert_eq!(supervisor.mesh.outbound[&advert.id].generation, generation);
         assert_eq!(
             supervisor.mesh.outbound[&advert.id]
-                .attempt
+                .connecting
                 .as_ref()
                 .unwrap()
-                .1,
+                .deadline,
             deadline
         );
-        assert!(connection.connected());
+        assert!(established.connected());
+        let ready = tokio::time::timeout_at(deadline, supervisor.operation_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        supervisor.handle_operation_event(ready).await;
+        assert_eq!(
+            supervisor.state.peers[&advert.id].transport,
+            TransportState::Connected
+        );
+        let previous = supervisor.state.peers[&advert.id].bandwidth.clone();
+        assert_ne!(previous, Default::default());
+
+        // Lost only removes the discovery record. The authenticated session can
+        // survive, so a new Found must still check its listener identity.
+        lose_peer(&mut supervisor, &advert.id).await;
+        rediscover(&mut supervisor, advert.clone()).await;
+        assert_eq!(supervisor.mesh.outbound[&advert.id].generation, generation);
+        assert_eq!(supervisor.state.peers[&advert.id].bandwidth, previous);
+        lose_peer(&mut supervisor, &advert.id).await;
+        advert.credential = "rotated".into();
+        rediscover(&mut supervisor, advert.clone()).await;
+        assert!(
+            supervisor.mesh.outbound[&advert.id].generation > generation,
+            "a rotated listener retained the old connection after Lost"
+        );
+        supervisor.session_closed(SessionKey::Outbound(advert.id.clone()), generation, None);
+        assert_eq!(
+            supervisor.state.peers[&advert.id].transport,
+            TransportState::Connecting
+        );
+        assert_eq!(
+            supervisor.state.peers[&advert.id].bandwidth,
+            Default::default()
+        );
         supervisor.stop_lan().await;
-        session.abort(moq_tokio::moq_net::Error::Cancel);
+        assert_eq!(previous.sample(), Default::default());
+        session.abort(moq_net::SessionError::Cancel.into());
         listener.close().await;
     }
 
     #[tokio::test]
     async fn late_candidates_refresh_the_actual_pending_dial() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let (mut supervisor, mut advert) = discovered_outbound();
         let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let second = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -3246,14 +3444,15 @@ mod tests {
         supervisor.ensure_outbound(&advert.id, true);
         let before = supervisor.mesh.outbound[&advert.id].generation;
         let deadline = supervisor.mesh.outbound[&advert.id]
-            .attempt
+            .connecting
             .as_ref()
             .unwrap()
-            .1;
+            .deadline;
         let old = supervisor.mesh.outbound[&advert.id]
             .connecting
             .as_ref()
             .unwrap()
+            .connection
             .clone();
         tokio::time::timeout(
             std::time::Duration::from_secs(3),
@@ -3262,6 +3461,13 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        lose_peer(&mut supervisor, &advert.id).await;
+        rediscover(&mut supervisor, advert.clone()).await;
+        assert_eq!(
+            supervisor.mesh.outbound[&advert.id].generation, before,
+            "Lost and Found restarted the same pending attempt"
+        );
+        lose_peer(&mut supervisor, &advert.id).await;
         advert.addrs.push(second.local_addr().unwrap());
         rediscover(&mut supervisor, advert.clone()).await;
         assert!(
@@ -3271,10 +3477,10 @@ mod tests {
         let refreshed = supervisor.mesh.outbound[&advert.id].generation;
         assert_eq!(
             supervisor.mesh.outbound[&advert.id]
-                .attempt
+                .connecting
                 .as_ref()
                 .unwrap()
-                .1,
+                .deadline,
             deadline
         );
         tokio::time::timeout_at(deadline, second.recv(&mut [0; 2048]))
@@ -3297,10 +3503,10 @@ mod tests {
         assert_eq!(supervisor.mesh.outbound[&advert.id].generation, refreshed);
         assert_eq!(
             supervisor.mesh.outbound[&advert.id]
-                .attempt
+                .connecting
                 .as_ref()
                 .unwrap()
-                .1,
+                .deadline,
             deadline
         );
         let expired = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
@@ -3309,10 +3515,10 @@ mod tests {
             .outbound
             .get_mut(&advert.id)
             .unwrap()
-            .attempt
+            .connecting
             .as_mut()
             .unwrap()
-            .1 = expired;
+            .deadline = expired;
         advert.addrs.push("127.0.0.1:9".parse().unwrap());
         rediscover(&mut supervisor, advert.clone()).await;
         assert_eq!(supervisor.mesh.outbound[&advert.id].generation, refreshed);
@@ -3320,22 +3526,11 @@ mod tests {
             .connecting
             .as_ref()
             .unwrap()
+            .connection
             .clone();
         supervisor.stop_lan().await;
-        for connection in [&old, &current] {
-            use std::{
-                future::Future,
-                task::{Context, Poll, Waker},
-            };
-            let mut closed = std::pin::pin!(connection.closed());
-            assert!(matches!(
-                closed
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(_)
-            ));
-        }
-        let _ = old.closed().await;
+        assert_closed(&old);
+        assert_closed(&current);
     }
 
     #[tokio::test]
@@ -3355,8 +3550,8 @@ mod tests {
             .set_transport(&advert.id, TransportState::Connecting);
 
         rediscover(&mut supervisor, advert.clone()).await;
-        advert.addrs.push("192.0.2.2:4443".parse().unwrap());
-        advert.urls.push("moqt://192.0.2.2:4443".parse().unwrap());
+        advert.addrs.push("127.0.0.1:4444".parse().unwrap());
+        advert.urls.push("moqt://127.0.0.1:4444".parse().unwrap());
         rediscover(&mut supervisor, advert.clone()).await;
         tokio::task::yield_now().await;
 
@@ -3451,14 +3646,10 @@ mod tests {
                 .entry(advert.id.clone())
                 .or_default();
             resources.generation = 7;
+            resources.advertisement = Some(advert.clone());
             resources.pending = Some(task);
             if lost {
-                supervisor
-                    .handle_service_event(service::Event {
-                        generation: supervisor.discovery.generation,
-                        kind: service::EventKind::Lost(advert.id.clone()),
-                    })
-                    .await;
+                lose_peer(&mut supervisor, &advert.id).await;
             }
             advert.credential = "replacement-proof".into();
 
@@ -3493,6 +3684,38 @@ mod tests {
             tokio::task::yield_now().await;
             assert!(dial.is_finished());
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rediscovery_after_retry_expired_while_lost_starts_a_new_attempt() {
+        let (mut supervisor, mut peer) = discovered_outbound();
+        // No pin means this attempt fails before opening a socket.
+        peer.fingerprint = None;
+        rediscover(&mut supervisor, peer.clone()).await;
+        let failed = supervisor.operation_rx.recv().await.unwrap();
+        assert!(matches!(
+            failed,
+            OperationEvent::SessionReady { result: Err(_), .. }
+        ));
+        supervisor.handle_operation_event(failed).await;
+        let generation = supervisor.mesh.outbound[&peer.id].generation;
+        lose_peer(&mut supervisor, &peer.id).await;
+        tokio::task::yield_now().await;
+        tokio::time::advance(super::PEER_RETRY_MAX_DELAY).await;
+        let retry = supervisor.operation_rx.recv().await.unwrap();
+        assert!(matches!(retry, OperationEvent::RetryOutbound { .. }));
+        supervisor.handle_operation_event(retry).await;
+        assert!(
+            supervisor.mesh.outbound[&peer.id].pending.is_none(),
+            "the consumed retry timer still occupies the dial slot"
+        );
+        rediscover(&mut supervisor, peer.clone()).await;
+        assert!(supervisor.mesh.outbound[&peer.id].generation > generation);
+        assert_eq!(
+            supervisor.state.peers[&peer.id].transport,
+            TransportState::Connecting
+        );
+        supervisor.stop_lan().await;
     }
 
     #[tokio::test]

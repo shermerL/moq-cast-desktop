@@ -53,7 +53,7 @@ enum RuntimeEvent {
 
 struct Outbound {
     bandwidth: moqcast_lan_state::bandwidth::View,
-    connection: moq_tokio::Connection,
+    connection: moq_tokio::Connecting,
     task: JoinHandle<()>,
     record: PeerRecord,
     deadline: tokio::time::Instant,
@@ -67,8 +67,8 @@ struct Replacement {
 
 #[derive(Clone)]
 struct SessionOrigins {
-    publish: moq_tokio::moq_net::origin::Producer,
-    receive: moq_tokio::moq_net::origin::Producer,
+    publish: moq_net::origin::Producer,
+    receive: moq_net::origin::Producer,
 }
 
 struct OriginDrivers {
@@ -94,12 +94,18 @@ impl SessionFoundation {
         server::bind(bind)
     }
 
-    pub(crate) fn receive_origin(&self) -> moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn receive_origin(&self) -> moq_net::origin::Producer {
         self.origins.receive.clone()
     }
 
-    pub(crate) fn publish_origin(&self) -> moq_tokio::moq_net::origin::Producer {
+    pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
         self.origins.publish.clone()
+    }
+
+    pub(super) fn replaces_listener(&self, peer: &PeerRecord) -> bool {
+        self.outbound
+            .get(&peer.id)
+            .is_some_and(|outbound| !outbound.record.same_advertisement(peer))
     }
 
     pub(crate) async fn connect(
@@ -115,12 +121,13 @@ impl SessionFoundation {
             if let (Some(outbound), Some(state)) =
                 (self.outbound.get(peer_id), self.states.get(peer_id))
             {
-                let same_identity = outbound.record.credential == record.credential
-                    && outbound.record.fingerprint == record.fingerprint
-                    && outbound.record.has_node == record.has_node;
+                let same_identity = outbound.record.same_advertisement(record);
                 if same_identity
-                    && (outbound.connection.connected()
-                        || state.phase() == TransportPhase::Connected)
+                    && (matches!(
+                        outbound.connection.monitor().state().phase,
+                        moq_tokio::connection::Phase::Connected { .. }
+                            | moq_tokio::connection::Phase::Migrating { .. }
+                    ) || state.phase() == TransportPhase::Connected)
                 {
                     return Ok(TransportUpdate {
                         bandwidth: outbound.bandwidth.clone(),
@@ -133,9 +140,6 @@ impl SessionFoundation {
                     // Repeated answers must not restart its clock or cross authentication identities.
                     let previous = &outbound.record;
                     if previous.has_node
-                        || record.has_node
-                        || previous.credential != record.credential
-                        || previous.fingerprint != record.fingerprint
                         || !record
                             .addrs
                             .iter()
@@ -218,7 +222,7 @@ impl SessionFoundation {
         let observation = moqcast_lan_state::bandwidth::Observation::default();
         let bandwidth = observation.view();
         let task = tokio::spawn(async move {
-            match tokio::time::timeout_at(deadline, observed.clone().established()).await {
+            match tokio::time::timeout_at(deadline, observed.clone()).await {
                 Ok(Ok(connection)) => {
                     tracing::debug!(
                         stage = "transport",
@@ -260,7 +264,7 @@ impl SessionFoundation {
                         "outbound connection setup failed"
                     );
                     if result.is_err() {
-                        observed.abort(moq_tokio::moq_net::Error::Cancel);
+                        observed.abort(moq_net::SessionError::Cancel.into());
                         tracing::warn!("peer connection exhausted its original setup budget");
                     }
                     let _ = events
@@ -415,22 +419,26 @@ impl BoundServer {
 }
 
 async fn close_outbound(outbound: Outbound) -> Result<(), String> {
-    outbound.connection.abort(moq_tokio::moq_net::Error::Cancel);
+    outbound
+        .connection
+        .abort(moq_net::SessionError::Cancel.into());
     outbound.task.abort();
     let mut errors = crate::cleanup::Errors::default();
     errors.join("observer", outbound.task.await, true);
-    // Abort requests shutdown; closed observes the connection loop actually exiting.
-    let _ = outbound.connection.closed().await;
+    // Awaiting a stopped dial fails only if no session was established.
+    // A handshake that won the race still needs its connection loop joined.
+    if let Ok(connection) = outbound.connection.await {
+        let _ = connection.closed().await;
+    }
     errors.finish()
 }
 
-fn spawn_origin() -> (moq_tokio::moq_net::origin::Producer, JoinHandle<()>) {
-    let (origin, driver) =
-        moq_tokio::moq_net::origin::Producer::new(moq_tokio::moq_net::origin::Config::default());
+fn spawn_origin() -> (moq_net::origin::Producer, JoinHandle<()>) {
+    let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
     (
         origin,
         tokio::spawn(async move {
-            let _ = moq_tokio::moq_net::time::run(driver).await;
+            let _ = moq_net::clock::run(driver).await;
         }),
     )
 }
@@ -445,18 +453,11 @@ mod tests {
     };
     use crate::network::discovery::PeerRecord;
 
-    fn assert_closed(connection: &moq_tokio::Connection) {
-        use std::{
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        let mut closed = std::pin::pin!(connection.closed());
+    fn assert_closed(connection: &moq_tokio::Connecting) {
         assert!(
             matches!(
-                closed
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(_)
+                connection.monitor().state().phase,
+                moq_tokio::connection::Phase::Closed { .. }
             ),
             "owner returned before its connection loop closed"
         );
@@ -468,7 +469,7 @@ mod tests {
         tokio::net::UdpSocket,
         std::net::SocketAddr,
     ) {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let bound = SessionFoundation::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let reachable = bound.advertisement().addr;
         let fingerprint = bound.advertisement().fingerprint.clone();
@@ -505,7 +506,7 @@ mod tests {
         assert_eq!(foundation.outbound["remote"].deadline, deadline);
         assert_closed(&old_connection);
         let current = foundation.outbound["remote"].connection.clone();
-        let _established = tokio::time::timeout_at(deadline, current.clone().established())
+        let established = tokio::time::timeout_at(deadline, current.clone())
             .await
             .unwrap()
             .unwrap();
@@ -515,7 +516,7 @@ mod tests {
         let kept = foundation.connect(&record).await.unwrap();
         assert_eq!(kept.state.generation(), refreshed.state.generation());
         assert_eq!(kept.bandwidth, refreshed.bandwidth);
-        assert!(current.connected());
+        assert!(established.connected());
         foundation
             .events
             .send(super::RuntimeEvent::Outbound {
@@ -721,10 +722,14 @@ mod tests {
         assert_eq!(foundation.connect(&record).await.unwrap(), first);
         assert_eq!(foundation.outbound["remote"].deadline, deadline);
         // Identity replacement is an existing explicit operation, not an address refresh.
+        assert!(!foundation.replaces_listener(&record));
         record.credential = "replacement".into();
+        assert!(foundation.replaces_listener(&record));
         record.addrs.push(reachable);
         let replaced = foundation.connect(&record).await.unwrap();
         assert!(replaced.state.generation() > first.state.generation());
+        assert_eq!(first.bandwidth.sample(), Default::default());
+        assert!(!foundation.replaces_listener(&record));
         assert_eq!(
             foundation.outbound["remote"].record.credential,
             "replacement"
@@ -761,7 +766,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_outbound_releases_its_local_udp_socket() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let mut foundation = SessionFoundation::bind("127.0.0.1:0".parse().unwrap())
             .unwrap()
             .start("proof".into())
@@ -804,7 +809,7 @@ mod tests {
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let mut foundation = SessionFoundation::bind("127.0.0.1:0".parse().unwrap())
             .unwrap()
             .start("proof".into())
@@ -847,11 +852,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_waits_for_connection_loop_exit() {
-        use std::{
-            future::Future,
-            task::{Context, Poll, Waker},
-        };
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let mut foundation = SessionFoundation::bind("127.0.0.1:0".parse().unwrap())
             .unwrap()
             .start("proof".into())
@@ -886,22 +887,13 @@ mod tests {
             },
         );
         foundation.stop_outbound("test").await;
-        let mut closed = std::pin::pin!(observed.closed());
-        assert!(
-            matches!(
-                closed
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(_)
-            ),
-            "stop returned before the connection loop exited"
-        );
+        assert_closed(&observed);
         foundation.shutdown().await.unwrap();
     }
 
     #[tokio::test]
     async fn disconnect_closes_current_generation() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let bound = SessionFoundation::bind("127.0.0.1:0".parse().expect("bind")).expect("bound");
         let advertised = bound.advertisement().clone();
         let mut foundation = bound.start("proof".to_owned()).await.expect("started");
@@ -943,7 +935,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_releases_the_listener_socket() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let bound = SessionFoundation::bind("127.0.0.1:0".parse().expect("bind")).expect("bound");
         let addr = bound.advertisement().addr;
         let foundation = bound.start("proof".to_owned()).await.expect("started");
@@ -962,7 +954,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_completes_when_the_event_queue_is_full() {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let bound = SessionFoundation::bind("127.0.0.1:0".parse().expect("bind")).expect("bound");
         let foundation = bound.start("proof".to_owned()).await.expect("started");
         for _ in 0..EVENT_CAPACITY {

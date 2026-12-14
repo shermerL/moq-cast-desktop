@@ -222,10 +222,8 @@ mod tests {
     fn decoded_i420_uses_the_vendor_rgba_conversion() {
         let size = moq_video::Size::new(2, 2);
         let pixels = moq_video::I420::new(size, vec![16, 16, 16, 16, 128, 128]).unwrap();
-        let frame = moq_video::Frame::new(
-            moq_video::Surface::I420(pixels),
-            moq_tokio::moq_net::Timestamp::ZERO,
-        );
+        let frame =
+            moq_video::Frame::new(moq_net::Timestamp::ZERO, moq_video::Surface::I420(pixels));
         let identity = PlaybackFrameIdentity {
             view_generation: 1,
             decoder_generation: 1,

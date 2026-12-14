@@ -156,7 +156,9 @@ pub(crate) async fn prepare(
             // this grant across demand-driven reopens, while the next Start reselects.
             moq_video::capture::Source::Portal(Selection::new(kind))
         }
-        CaptureSource::Display { id, .. } => moq_video::capture::Source::Display(Some(id)),
+        CaptureSource::Display { id, .. } => {
+            moq_video::capture::Source::Display(moq_video::capture::DisplaySelection::new(id))
+        }
     })
 }
 

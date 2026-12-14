@@ -131,7 +131,6 @@ fn watch_reopen_resets_sampling_and_exports_its_own_outcome() {
 #[ignore = "runs in the isolated process started by watch_reopen_resets_sampling_and_exports_its_own_outcome"]
 async fn exercise_watch_reopen() {
     use super::OperationEvent;
-    use moq_tokio::moq_net;
     use moqcast_playback_stats::PlaybackStats;
 
     let root = PathBuf::from(std::env::var_os("MOQCAST_TEST_PUBLICATION_DIR").unwrap());

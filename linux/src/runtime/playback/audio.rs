@@ -1,7 +1,7 @@
 //! Remote audio selection, decode, and default-output ownership.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::{
     sync::{OnceCell, mpsc, watch},
@@ -17,12 +17,11 @@ pub(super) use crate::runtime::playback_audio_continuity::OwnerTeardownReason;
 use crate::runtime::playback_audio_continuity::{
     FrameTiming, TeardownControl, TeardownReason, Tracker as ContinuityTracker, pacing_delay,
 };
-use crate::runtime::playback_sync::{self, AudioLease, MediaClock};
+use crate::runtime::playback_sync::{AudioLease, MediaClock};
 
 #[derive(Clone, Debug, PartialEq)]
-struct Identity {
+pub(super) struct Identity {
     track: String,
-    broadcast: Option<moq_tokio::moq_net::path::RelativeOwned>,
     codec: hang::catalog::AudioCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -60,6 +59,7 @@ impl PartialEq for Selection {
 
 impl Selection {
     pub(super) fn from_catalog(mut audio: hang::catalog::Audio, preferred: Option<&str>) -> Self {
+        audio.renditions.retain(|_, config| config.enabled);
         if audio.renditions.is_empty() {
             return Self::NotPublished;
         }
@@ -79,8 +79,7 @@ impl Selection {
             });
         selected.map_or(Self::Unsupported, |(name, config)| {
             let identity = Identity {
-                track: name.clone(),
-                broadcast: config.broadcast.clone(),
+                track: hang::catalog::Reference::track(&config, &name).to_owned(),
                 codec: config.codec.clone(),
                 description: config.description.as_deref().map(<[u8]>::to_vec),
                 container: config.container.clone(),
@@ -128,9 +127,35 @@ pub(super) struct Update {
     pub(super) snapshot: RemoteAudioSnapshot,
 }
 
+// A declared pause can still be followed by the stopped encoder's drain.
+// A partial sink write independently invalidates timing until its queue drains.
+#[derive(Default)]
+struct OutputTimeline {
+    silent_after: Option<Duration>,
+    awaiting_drain: bool,
+}
+
+impl OutputTimeline {
+    fn declare_end(&mut self, at: Duration) -> bool {
+        self.silent_after.replace(at).is_none()
+    }
+
+    fn resume_before_frame(&mut self, start: Duration, buffered: Duration) -> bool {
+        if buffered.is_zero() {
+            self.awaiting_drain = false;
+        }
+        self.silent_after.take_if(|end| start >= *end).is_some()
+    }
+
+    fn can_anchor(&self) -> bool {
+        self.silent_after.is_none() && !self.awaiting_drain
+    }
+}
+
 struct Playback {
     consumer: moq_audio::decode::Consumer,
     sink: moq_audio::playback::Sink,
+    timeline: OutputTimeline,
 }
 
 struct VolumeListener {
@@ -161,7 +186,7 @@ fn volume_scalar(percent: u8) -> f32 {
 
 impl Playback {
     async fn open(
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         name: &str,
         config: &hang::catalog::AudioConfig,
         engine: &OnceCell<moq_audio::playback::Engine>,
@@ -172,10 +197,48 @@ impl Playback {
             .get_or_try_init(|| moq_audio::playback::Engine::open(Default::default()))
             .await?;
         let mut input = moq_audio::playback::Input::default();
+        input.format = moq_audio::Format::F32;
         input.sample_rate = consumer.sample_rate();
         input.layout = consumer.layout();
         let sink = engine.sink(input)?;
-        Ok(Self { consumer, sink })
+        Ok(Self {
+            consumer,
+            sink,
+            timeline: OutputTimeline::default(),
+        })
+    }
+
+    async fn read(
+        &mut self,
+        clock: &AudioLease,
+    ) -> Result<Option<(moq_audio::Frame, Duration)>, moq_audio::Error> {
+        use moq_audio::decode::Read;
+
+        loop {
+            match self.consumer.read().await? {
+                Some(Read::Frame(frame)) => {
+                    let start = Duration::try_from(frame.timestamp)?;
+                    if self
+                        .timeline
+                        .resume_before_frame(start, self.sink.buffered())
+                    {
+                        self.sink.resume();
+                    }
+                    return Ok(Some((frame, start)));
+                }
+                Some(Read::End { end, .. }) => {
+                    if self.timeline.declare_end(Duration::try_from(end)?) {
+                        self.sink.silence();
+                    }
+                    clock.invalidate();
+                }
+                Some(Read::Gap { .. }) => {
+                    clock.invalidate();
+                }
+                Some(_) => continue,
+                None => return Ok(None),
+            }
+        }
     }
 
     fn snapshot(&self, phase: RemoteAudioPhase, track: &str, codec: &str) -> RemoteAudioSnapshot {
@@ -202,7 +265,7 @@ impl Task {
     pub(super) fn spawn(
         generation: u64,
         path: &str,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         selection: &Selection,
         updates: &mpsc::Sender<Update>,
         engine: &Arc<OnceCell<moq_audio::playback::Engine>>,
@@ -270,7 +333,7 @@ impl Drop for Task {
 }
 
 async fn run(
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     selection: Selection,
     events: Events,
     engine: Arc<OnceCell<moq_audio::playback::Engine>>,
@@ -387,9 +450,8 @@ async fn run(
     let stride = channels as usize * size_of::<f32>();
     // A PCM frame may exceed the sink capacity, so pace one aligned second at a time.
     let chunk = (sample_rate as usize * stride).max(stride);
-    let mut awaiting_sink_drain = false;
     loop {
-        let frame = match playback.consumer.read().await {
+        let (frame, start) = match playback.read(&clock).await {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 events
@@ -424,12 +486,7 @@ async fn run(
             }
         };
 
-        let timing = FrameTiming::new(
-            playback_sync::timestamp(frame.timestamp),
-            frame.data.len(),
-            sample_rate,
-            channels,
-        );
+        let timing = FrameTiming::new(start, frame.data.len(), sample_rate, channels);
         let _ = continuity.observe_frame(timing, Instant::now);
 
         if !decoded {
@@ -439,10 +496,6 @@ async fn run(
                 .await;
         }
         let end = timing.end();
-        if awaiting_sink_drain && playback.sink.buffered().is_zero() {
-            awaiting_sink_drain = false;
-        }
-        let mut frame_fully_accepted = true;
         for part in frame.data.chunks(chunk) {
             let buffered = playback.sink.buffered();
             continuity.observe_buffered(buffered);
@@ -488,8 +541,7 @@ async fn run(
                 Instant::now,
             );
             if accepted < part.len() / stride {
-                frame_fully_accepted = false;
-                awaiting_sink_drain = true;
+                playback.timeline.awaiting_drain = true;
                 clock.invalidate();
             }
             if accepted > 0 && !submitted {
@@ -502,7 +554,7 @@ async fn run(
         let buffered = playback.sink.buffered();
         continuity.observe_buffered(buffered);
         let frame_end_now = Instant::now();
-        if frame_fully_accepted && !awaiting_sink_drain && submitted {
+        if playback.timeline.can_anchor() && submitted {
             clock.anchor(end, buffered, frame_end_now);
         }
         continuity.maybe_log_summary(frame_end_now);
@@ -544,6 +596,26 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
+
+    #[test]
+    fn encoder_tail_cannot_resume_or_anchor_a_paused_output() {
+        let mut timeline = OutputTimeline::default();
+        let end = Duration::from_millis(40);
+        assert!(timeline.declare_end(end));
+        assert!(!timeline.resume_before_frame(Duration::from_millis(30), Duration::ZERO));
+        assert!(!timeline.can_anchor());
+        assert!(timeline.resume_before_frame(end, Duration::from_millis(5)));
+        assert!(timeline.can_anchor());
+        assert!(!timeline.resume_before_frame(end, Duration::ZERO));
+
+        // Resuming a new encoder does not make dropped PCM a reliable clock.
+        timeline.awaiting_drain = true;
+        assert!(timeline.declare_end(end));
+        assert!(timeline.resume_before_frame(Duration::from_secs(1), Duration::from_millis(5)));
+        assert!(!timeline.can_anchor());
+        assert!(!timeline.resume_before_frame(Duration::from_secs(2), Duration::ZERO));
+        assert!(timeline.can_anchor());
+    }
 
     #[test]
     fn playback_volume_percent_maps_to_the_sink_gain_range() {
@@ -599,7 +671,7 @@ mod tests {
     fn rejects_supported_codec_in_an_external_broadcast() {
         let mut config =
             hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
-        config.broadcast = Some(moq_tokio::moq_net::path::Relative::new("./audio").into_owned());
+        config.broadcast = Some(moq_net::path::Relative::new("./audio").unwrap());
         let mut audio = hang::catalog::Audio::default();
         audio.renditions.insert("audio".into(), config);
 
@@ -621,6 +693,29 @@ mod tests {
         let updated = Selection::from_catalog(audio, Some("audio"));
 
         assert_eq!(current, updated);
+    }
+
+    #[test]
+    fn audio_identity_follows_the_effective_track_reference() {
+        let mut audio = hang::catalog::Audio::default();
+        let mut config =
+            hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+        audio.renditions.insert("audio".into(), config.clone());
+        let implicit = Selection::from_catalog(audio.clone(), None);
+        config.track = Some("audio".into());
+        audio.renditions.insert("audio".into(), config.clone());
+        let explicit = Selection::from_catalog(audio.clone(), implicit.name());
+        assert_eq!(implicit, explicit);
+
+        config.track = Some("audio/1".into());
+        audio.renditions.insert("audio".into(), config);
+        let moved = Selection::from_catalog(audio, explicit.name());
+        assert_eq!(moved.name(), Some("audio"));
+        assert_ne!(moved, explicit);
+        assert_eq!(
+            transition_teardown_reason(&explicit, &moved),
+            OwnerTeardownReason::Replacement
+        );
     }
 
     #[test]

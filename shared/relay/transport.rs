@@ -1,4 +1,4 @@
-use moq_tokio::{Client, Connection, moq_net};
+use moq_tokio::{Client, Connecting, Connection};
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,11 +29,15 @@ impl PublishPrefix {
             segment.is_empty()
                 || segment.starts_with('.')
                 || segment.chars().any(|c| {
-                    c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '%')
+                    c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\' | '%' | '*')
                 })
         }) {
             return None;
         }
+        // Reserve the final component for the publication UUID.
+        let path = moq_net::Path::new(prefix).ok()?;
+        path.join(&moq_net::Path::new(&uuid::Uuid::nil().to_string()).ok()?)
+            .ok()?;
         Some(Self(prefix.to_owned()))
     }
 
@@ -151,7 +155,7 @@ impl Config {
     }
 
     fn client(&self, receive: moq_net::origin::Producer) -> Result<Client, String> {
-        let _ = moq_tokio::rustls::crypto::aws_lc_rs::default_provider().install_default();
+        moq_tokio::crypto::install_default();
         let mut config = moq_tokio::client::Config::default();
         if let Some(pin) = &self.fingerprint {
             config.connect.tls.fingerprint = vec![pin.clone()];
@@ -165,29 +169,34 @@ impl Config {
 
 pub(crate) enum Event {
     Connected,
-    Announcement(moq_net::announce::Event),
+    Announcement(moq_net::origin::RouteEvent),
     Closed(String),
 }
 
 pub(crate) type Request =
     Pin<Box<dyn Future<Output = Result<moq_net::broadcast::Consumer, moq_net::Error>> + Send>>;
 
+enum RelayConnection {
+    Connecting(Connecting),
+    Connected(Connection),
+}
+
 pub(crate) struct Owner {
     driver: tokio::task::JoinHandle<()>,
     client: Client,
-    connection: Connection,
+    connection: RelayConnection,
     origin: moq_net::origin::Producer,
     publish: moq_net::origin::Producer,
-    announcements: moq_net::announce::Consumer,
-    connected: bool,
-    routes: BTreeMap<String, (u64, moq_net::origin::Route)>,
+    announcements: moq_net::origin::Routes,
+    routes: BTreeMap<String, (u64, moq_net::Identity)>,
     revision: u64,
 }
 
 impl Owner {
     pub(crate) fn start(config: Config) -> Result<Self, String> {
         let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
-        let announcements = origin.consume().announced();
+        // Presence alone misses replacement of a stream at the same prefix.
+        let announcements = origin.consume().routes();
         // Only this origin is exported. Remote announcements never flow back to the relay.
         let (publish, publish_driver) = moq_net::origin::Producer::new(Default::default());
         let client = config
@@ -195,11 +204,11 @@ impl Owner {
             .with_publisher(publish.consume());
         let driver = tokio::spawn(async move {
             let _ = tokio::join!(
-                moq_net::time::run(driver),
-                moq_net::time::run(publish_driver)
+                moq_net::clock::run(driver),
+                moq_net::clock::run(publish_driver)
             );
         });
-        let connection = client.connect(config.url);
+        let connection = RelayConnection::Connecting(client.connect(config.url));
         Ok(Self {
             driver,
             client,
@@ -207,24 +216,28 @@ impl Owner {
             origin,
             publish,
             announcements,
-            connected: false,
             routes: BTreeMap::new(),
             revision: 0,
         })
     }
 
     pub(crate) async fn recv(&mut self) -> Event {
-        if !self.connected {
-            return match self.connection.clone().established().await {
-                Ok(_) => {
-                    self.connected = true;
-                    Event::Connected
-                }
-                Err(error) => Event::Closed(connection_error(&error)),
-            };
-        }
+        let connection = match &self.connection {
+            RelayConnection::Connecting(pending) => {
+                // Dropping recv in a select must leave the same dial available to close.
+                return match pending.clone().await {
+                    Ok(connection) => {
+                        tracing::info!(transport = ?connection.transport(), version = ?connection.version(), "relay connected");
+                        self.connection = RelayConnection::Connected(connection);
+                        Event::Connected
+                    }
+                    Err(error) => Event::Closed(connection_error(&error)),
+                };
+            }
+            RelayConnection::Connected(connection) => connection,
+        };
         tokio::select! {
-            result = self.connection.closed() => Event::Closed(match result {
+            result = connection.closed() => Event::Closed(match result {
                 Ok(()) => "Relay disconnected".into(),
                 Err(error) => connection_error(&error),
             }),
@@ -235,57 +248,98 @@ impl Owner {
         }
     }
 
-    pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
-        self.publish.clone()
+    pub(crate) fn publish_origin(
+        &self,
+        path: &str,
+    ) -> Result<moq_net::origin::Producer, &'static str> {
+        let RelayConnection::Connected(connection) = &self.connection else {
+            return Err("Relay is not connected.");
+        };
+        // Lite-07 closes the entire session for an announcement outside the
+        // grant. Older versions without AUTH leave that check to the relay.
+        if let Some(grant) = connection.auth().grant().peek() {
+            if !grant.publish.matches(path) {
+                return Err("Relay does not allow publishing to this prefix.");
+            }
+        } else if connection
+            .version()
+            .is_some_and(|v| v.as_str() == "moq-lite-07")
+        {
+            return Err("Relay has not confirmed publishing permissions yet.");
+        }
+        Ok(self.publish.clone())
+    }
+
+    pub(crate) fn start_publish(
+        &self,
+        state: &mut Snapshot,
+        path: &str,
+    ) -> Option<moq_net::origin::Producer> {
+        match self.publish_origin(path) {
+            Ok(origin) => {
+                state.error = None;
+                Some(origin)
+            }
+            Err(message) => {
+                state.error = Some(message.into());
+                None
+            }
+        }
     }
 
     pub(crate) fn version(&self) -> Option<String> {
-        self.connection.version().map(|v| v.to_string())
+        match &self.connection {
+            RelayConnection::Connecting(_) => None,
+            RelayConnection::Connected(connection) => connection.version().map(|v| v.to_string()),
+        }
     }
 
-    pub(crate) fn apply(&mut self, snapshot: &mut Snapshot, event: moq_net::announce::Event) {
-        use moq_net::announce::Event;
-        match event {
-            Event::Start(announce) | Event::Update(announce) => {
-                let path = announce.prefix.to_string();
-                let revision = match self.routes.get(&path) {
-                    Some((revision, route)) if route.epoch == announce.route.epoch => *revision,
-                    _ => {
-                        self.revision = self
-                            .revision
-                            .checked_add(1)
-                            .expect("relay revision exhausted");
-                        self.revision
-                    }
-                };
-                self.routes.insert(path.clone(), (revision, announce.route));
-                snapshot.entries.insert(path, revision);
+    pub(crate) fn apply(&mut self, snapshot: &mut Snapshot, event: moq_net::origin::RouteEvent) {
+        use moq_net::origin::RouteKind;
+        let path = event.announce.prefix.to_string();
+        let identity = event.announce.route.identity();
+        let current = self.routes.get(&path).filter(|(_, old)| old == identity);
+        let available = match event.kind {
+            RouteKind::Start | RouteKind::Update | RouteKind::Restart => {
+                event.announce.route.available()
             }
-            Event::End(announce) => {
-                let path = announce.prefix.to_string();
-                if self
-                    .routes
-                    .get(&path)
-                    .is_some_and(|(_, route)| route.epoch == announce.route.epoch)
-                {
-                    self.routes.remove(&path);
-                    snapshot.entries.remove(&path);
-                }
+            RouteKind::End | RouteKind::Offline => false,
+            _ => return,
+        };
+        if !available {
+            // An unavailable replacement supersedes its predecessor. A late End
+            // or Offline belongs only to the stream it names.
+            if current.is_some() || event.kind == RouteKind::Restart {
+                self.routes.remove(&path);
+                snapshot.entries.remove(&path);
             }
+            return;
         }
+        let revision = match current {
+            Some((revision, _)) => *revision,
+            None => {
+                self.revision = self
+                    .revision
+                    .checked_add(1)
+                    .expect("relay revision exhausted");
+                self.routes
+                    .insert(path.clone(), (self.revision, identity.clone()));
+                self.revision
+            }
+        };
+        snapshot.entries.insert(path, revision);
     }
 
     pub(crate) fn request(&self, selection: &Selection) -> Option<Request> {
-        let (revision, route) = self.routes.get(&selection.path)?;
+        let (revision, identity) = self.routes.get(&selection.path)?;
         if *revision != selection.revision {
             return None;
         }
-        let origin = self.origin.consume();
-        let path = selection.path.clone();
-        let epoch = route.epoch.clone();
-        Some(Box::pin(async move {
-            origin.request_broadcast(&path, epoch).await
-        }))
+        let request = self
+            .origin
+            .consume()
+            .request(selection.path.as_str(), identity.clone());
+        Some(Box::pin(request))
     }
 
     pub(crate) async fn close(self) -> Result<(), String> {
@@ -299,10 +353,11 @@ impl Owner {
             ..
         } = self;
         drop(announcements);
-        let result = connection
-            .close()
-            .await
-            .map_err(|_| "Relay connection cleanup failed".to_owned());
+        let result = match connection {
+            RelayConnection::Connecting(pending) => pending.close().await,
+            RelayConnection::Connected(connection) => connection.close().await,
+        }
+        .map_err(|_| "Relay connection cleanup failed".to_owned());
         client.close().await;
         drop(origin);
         drop(publish);
@@ -359,6 +414,21 @@ mod tests {
     }
 
     #[test]
+    fn prefix_must_fit_a_literal_publication_path_with_its_id() {
+        for invalid in ["test/*", "test/**", "a*b", "a/../b", "a//b", "a\\b"] {
+            assert!(PublishPrefix::parse(invalid).is_none(), "{invalid}");
+        }
+        let prefix = vec!["a"; moq_net::Path::MAX_PARTS].join("/");
+        assert!(PublishPrefix::parse(&prefix).is_none());
+        let max = "a".repeat(moq_net::Path::MAX_BYTES - 37);
+        assert_eq!(
+            PublishPrefix::parse(&max).unwrap().broadcast_path().len(),
+            moq_net::Path::MAX_BYTES
+        );
+        assert!(PublishPrefix::parse(&format!("{max}a")).is_none());
+    }
+
+    #[test]
     fn explicit_trust_and_private_url_boundaries() {
         for url in [
             "http://localhost/",
@@ -398,4 +468,10 @@ mod tests {
         snapshot.lifecycle.begin(Phase::Connected);
         assert!(!snapshot.contains(&selection));
     }
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+    include!("network_tests.rs");
 }

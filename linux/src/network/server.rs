@@ -1,6 +1,5 @@
 //! QUIC listener construction and inbound peer authorization.
 
-use moq_tokio::moq_net;
 use thiserror::Error;
 
 use super::security::authorized;
@@ -14,6 +13,7 @@ pub(crate) enum AcceptError {
 }
 
 pub(crate) fn build() -> Result<moq_tokio::Server, moq_tokio::Error> {
+    moq_tokio::crypto::install_default();
     let mut config = moq_tokio::listen::Config::default();
     config.bind = Some(moq_tokio::listen::Bind::Addr(
         "[::]:0".parse().expect("valid listener bind"),
@@ -33,7 +33,7 @@ pub(crate) async fn accept(
     receive_origin: moq_net::origin::Producer,
 ) -> Result<moq_net::Session, AcceptError> {
     if !authorized_request(&request, credential) {
-        request.reject(moq_tokio::server::Reject::Forbidden).await?;
+        request.reject(moq_net::SessionError::Unauthorized);
         return Err(AcceptError::Unauthorized);
     }
 

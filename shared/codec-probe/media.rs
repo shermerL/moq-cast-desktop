@@ -10,7 +10,7 @@ pub(crate) use device::current_device;
 mod metal;
 use crate::video_format::VideoFormat;
 use anyhow::{Result, ensure};
-use moq_tokio::moq_net::Timestamp;
+use moq_net::Timestamp;
 use moq_video::{Frame, I420, Size, Surface, decode, encode};
 use std::time::Instant;
 #[path = "vectors.rs"]
@@ -23,17 +23,17 @@ const ENCODE_FRAMES: usize = 30;
 const DECODE_FRAMES: usize = 8;
 
 impl Execution {
-    fn encoder(self) -> encode::Kind {
+    fn encoder(self) -> encode::Backend {
         match self {
-            Self::Hardware => encode::Kind::Hardware,
-            Self::Software => encode::Kind::Software,
+            Self::Hardware => encode::Backend::Hardware,
+            Self::Software => encode::Backend::Software,
         }
     }
 
-    fn decoder(self) -> decode::Kind {
+    fn decoder(self) -> decode::Backend {
         match self {
-            Self::Hardware => decode::Kind::Hardware,
-            Self::Software => decode::Kind::Software,
+            Self::Hardware => decode::Backend::Hardware,
+            Self::Software => decode::Backend::Software,
         }
     }
 }
@@ -70,11 +70,15 @@ fn timestamp(index: usize) -> Result<Timestamp> {
     Ok(Timestamp::from_micros(index as u64 * 1_000_000 / FPS)?)
 }
 
-fn encode_motion(format: VideoFormat, kind: encode::Kind) -> Result<Measurement> {
+fn encode_motion(format: VideoFormat, kind: encode::Backend) -> Result<Measurement> {
     let config = {
-        let mut c = encode::Config::new(WIDTH as u32, HEIGHT as u32, moq_video::Rate::new(30, 1)?);
+        let mut c = encode::Config::new(
+            WIDTH as u32,
+            HEIGHT as u32,
+            moq_video::FrameRate::new(30, 1)?,
+        );
         c.codec = format.sdk_codec();
-        c.kind = kind;
+        c.backend = kind;
         c
     };
     let mut encoder = encode::Encoder::new(&config)?;
@@ -90,12 +94,18 @@ fn encode_motion(format: VideoFormat, kind: encode::Kind) -> Result<Measurement>
         for y in 460..620 {
             plane[y * WIDTH + x..y * WIDTH + x + 160].fill(212);
         }
-        let frame = Frame::new(Surface::I420(I420::new(size, plane)?), timestamp(i)?);
-        packets.extend(encoder.encode(&frame)?);
+        let frame = Frame::new(timestamp(i)?, Surface::I420(I420::new(size, plane)?));
+        encoder.encode(&frame)?;
+        while let Some(packet) = encoder.receive()? {
+            packets.push(packet);
+        }
     }
     let execution = encoder.execution();
     let adapter = encoder.adapter_id();
-    packets.extend(encoder.finish()?);
+    encoder.flush()?;
+    while let Some(packet) = encoder.receive()? {
+        packets.push(packet);
+    }
     let elapsed = clock.elapsed();
     ensure!(
         packets.len() == ENCODE_FRAMES && packets[0].keyframe,
@@ -131,13 +141,13 @@ fn encode_motion(format: VideoFormat, kind: encode::Kind) -> Result<Measurement>
     Ok(m)
 }
 
-fn decode_vector(format: VideoFormat, kind: decode::Kind) -> Result<Measurement> {
+fn decode_vector(format: VideoFormat, kind: decode::Backend) -> Result<Measurement> {
     let (data, packets, codec) = vectors::vector(format);
     let mut catalog = hang::catalog::VideoConfig::new(codec.parse::<hang::catalog::VideoCodec>()?);
     catalog.coded_width = Some(WIDTH as u32);
     catalog.coded_height = Some(HEIGHT as u32);
     let mut options = decode::Config::new();
-    options.kind = kind;
+    options.backend = kind;
     let mut decoder = decode::Decoder::new(&catalog, &options)?;
     #[cfg(target_os = "macos")]
     let mut presenter = metal::Readback::new()?;
@@ -162,13 +172,15 @@ fn decode_vector(format: VideoFormat, kind: decode::Kind) -> Result<Measurement>
     };
     for (i, &(start, len)) in packets.iter().enumerate() {
         let packet = data[start..start + len].to_vec().into();
-        for frame in decoder.decode(&packet, timestamp(i)?, i == 0)? {
+        decoder.decode(&packet, timestamp(i)?, i == 0)?;
+        while let Some(frame) = decoder.receive()? {
             verify(frame)?;
         }
     }
     let execution = decoder.execution();
     let adapter = decoder.adapter_id();
-    for frame in decoder.flush()? {
+    decoder.flush()?;
+    while let Some(frame) = decoder.receive()? {
         verify(frame)?;
     }
     ensure!(

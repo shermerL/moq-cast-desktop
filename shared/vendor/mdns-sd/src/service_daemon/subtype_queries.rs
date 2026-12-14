@@ -23,8 +23,8 @@ fn packet_daemon() -> Zeroconf {
         max_packet_size_v4: MAX_PKT_DEFAULT,
         max_packet_size_v6: MAX_PKT_DEFAULT,
     };
-    // This unused loopback signal socket is part of the daemon's normal state.
-    let signal_sock = MioUdpSocket::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+    let poller = Poll::new().unwrap();
+    let waker = Arc::new(Waker::new(poller.registry(), Token(WAKER_EVENT_KEY)).unwrap());
     Zeroconf {
         port: MDNS_PORT,
         my_intfs: HashMap::from([(INDEX, intf)]),
@@ -38,16 +38,21 @@ fn packet_daemon() -> Zeroconf {
         retransmissions: Vec::new(),
         delayed_responses: Vec::new(),
         counters: HashMap::new(),
-        poller: Poll::new().unwrap(),
+        poller,
         monitors: Vec::new(),
         service_name_len_max: SERVICE_NAME_LEN_MAX_DEFAULT,
         ip_check_interval: 0,
+        next_ip_check: None,
         max_packet_sizes: Vec::new(),
         if_selections: Vec::new(),
-        signal_addr: signal_sock.local_addr().unwrap(),
-        signal_sock,
         timers: BinaryHeap::new(),
-        status: DaemonStatus::Running,
+        ipv4_socket_state: SocketState {
+            bind_error: Some("no socket in packet fixture".to_owned()),
+        },
+        ipv6_socket_state: SocketState {
+            bind_error: Some("no socket in packet fixture".to_owned()),
+        },
+        join_failures: HashMap::new(),
         pending_resolves: HashSet::new(),
         resolved: HashSet::new(),
         multicast_loop_v4: false,
@@ -55,6 +60,7 @@ fn packet_daemon() -> Zeroconf {
         accept_unsolicited: false,
         include_apple_p2p: false,
         cmd_sender: flume::unbounded().0,
+        waker,
         test_down_interfaces: HashSet::new(),
     }
 }
@@ -84,10 +90,13 @@ fn response(questions: &[&str], known: Option<(&str, &str, u32)>) -> Option<DnsI
         query.add_question(question, RRType::PTR);
     }
     if let Some((owner, alias, ttl)) = known {
-        query.add_answer_at_time(
-            DnsPointer::new(owner, RRType::PTR, CLASS_IN, ttl, alias.into()),
-            0,
-        );
+        query.add_answer_record(DnsPointer::new(
+            owner,
+            RRType::PTR,
+            CLASS_IN,
+            ttl,
+            alias.into(),
+        ));
     }
     let query = decode(query, &publisher.my_intfs[&INDEX]);
     publisher.handle_query(

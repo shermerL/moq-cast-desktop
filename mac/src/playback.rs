@@ -117,12 +117,12 @@ pub(crate) struct Owner {
 pub(crate) struct WatchBroadcast {
     pub source: WatchSource,
     pub path: String,
-    pub consumer: moq_tokio::moq_net::broadcast::Consumer,
+    pub consumer: moq_net::broadcast::Consumer,
 }
 
 struct PlaybackRun {
     path: String,
-    broadcast: moq_tokio::moq_net::broadcast::Consumer,
+    broadcast: moq_net::broadcast::Consumer,
     cancel: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<Event>,
     frames: watch::Sender<Option<Arc<Frame>>>,
@@ -245,7 +245,7 @@ impl Drop for Owner {
 #[derive(Clone, Debug, PartialEq)]
 struct VideoIdentity {
     track: String,
-    broadcast: Option<moq_tokio::moq_net::path::RelativeOwned>,
+    broadcast: Option<moq_net::path::Relative>,
     codec: hang::catalog::VideoCodec,
     description: Option<Vec<u8>>,
     container: hang::catalog::Container,
@@ -286,7 +286,7 @@ impl VideoSelection {
             (display.width > 0 && display.height > 0).then_some((display.width, display.height))
         });
         let identity = VideoIdentity {
-            track: name.clone(),
+            track: hang::catalog::Reference::track(&config, &name).to_owned(),
             broadcast: config.broadcast.clone(),
             codec: config.codec.clone(),
             description: config.description.as_deref().map(<[u8]>::to_vec),
@@ -307,14 +307,14 @@ impl VideoSelection {
     async fn decoder(
         &mut self,
         session: &moqcast_diagnostics::media::Session,
-        broadcast: &moq_tokio::moq_net::broadcast::Consumer,
+        broadcast: &moq_net::broadcast::Consumer,
         max_age: std::time::Duration,
         video: &hang::catalog::Video,
         excluded: &mut video_tracks::Exclusions,
     ) -> anyhow::Result<Option<moq_video::decode::Consumer>> {
         let mut options = moq_video::decode::Options::new();
         options.start = moq_video::decode::Start::Latest;
-        options.max_delay = max_age;
+        options.delay.max = Some(max_age);
         let Some((name, decoder)) =
             video_tracks::open(video, &self.name, excluded, broadcast, session, options).await?
         else {
@@ -334,11 +334,24 @@ struct Selection {
 }
 
 impl Selection {
+    fn has_playable_audio(&self) -> bool {
+        matches!(self.audio, audio::Selection::Playable { .. })
+    }
+
+    fn video_fallback_ceiling(&self) -> Duration {
+        // An audio clock can be temporarily absent during startup or recovery.
+        if self.has_playable_audio() {
+            sync::AV_FALLBACK_CEILING
+        } else {
+            sync::VIDEO_ONLY_CEILING
+        }
+    }
+
     fn video_max_age(&self) -> Duration {
-        if matches!(self.audio, audio::Selection::Playable { .. }) {
+        if self.has_playable_audio() {
             audio::LIVE_EDGE_BUDGET
         } else {
-            Duration::ZERO
+            crate::watch_session::VIDEO_ONLY_MAX_DELAY
         }
     }
 
@@ -413,6 +426,7 @@ impl FrameSequence {
 
 enum VideoEvent {
     Frame(moq_video::Frame),
+    Discontinuity,
     Ended,
     DecoderRejected { error: String, recoverable: bool },
     Failed(String),
@@ -420,6 +434,7 @@ enum VideoEvent {
 
 enum VideoEventDisposition {
     Frame(moq_video::Frame),
+    Discontinuity,
     WaitForCatalog,
     TryAlternative { error: String, recoverable: bool },
     FailOwner(String),
@@ -428,6 +443,7 @@ enum VideoEventDisposition {
 fn video_event_disposition(event: VideoEvent) -> VideoEventDisposition {
     match event {
         VideoEvent::Frame(frame) => VideoEventDisposition::Frame(frame),
+        VideoEvent::Discontinuity => VideoEventDisposition::Discontinuity,
         VideoEvent::Ended => VideoEventDisposition::WaitForCatalog,
         VideoEvent::DecoderRejected { error, recoverable } => {
             VideoEventDisposition::TryAlternative { error, recoverable }
@@ -446,6 +462,7 @@ fn accept_audio_update(current_generation: u64, update: audio::Update) -> Option
 }
 
 struct VideoTask {
+    max_delay: watch::Sender<Duration>,
     task: Option<JoinHandle<()>>,
     failure: watch::Receiver<Option<String>>,
 }
@@ -459,15 +476,34 @@ impl VideoTask {
     ) -> Self {
         let updates = updates.clone();
         let (failed, failure) = watch::channel(None);
+        let (max_delay, mut delay) = watch::channel(decoder.max_delay());
         let task = tokio::spawn(async move {
             let mut decoded_any = false;
             loop {
-                let event = match decoder.read().await {
-                    Ok(Some(frame)) => {
+                // The SDK keeps an in-flight decode across cancelled reads.
+                let read = tokio::select! {
+                    biased;
+                    changed = delay.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        decoder.set_max_delay(*delay.borrow_and_update());
+                        continue;
+                    }
+                    read = decoder.read() => read,
+                };
+                let event = match read {
+                    Ok(Some(moq_video::decode::Read::Frame(frame))) => {
                         decoded_any = true;
                         counter.decoded();
                         VideoEvent::Frame(frame)
                     }
+                    Ok(Some(moq_video::decode::Read::End { .. })) => {
+                        decoded_any = false;
+                        VideoEvent::Discontinuity
+                    }
+                    Ok(Some(moq_video::decode::Read::Gap { .. })) => VideoEvent::Discontinuity,
+                    Ok(Some(_)) => VideoEvent::Failed("Unknown video decoder event".into()),
                     Ok(None) => VideoEvent::Ended,
                     Err(error) => {
                         let rejected = !decoded_any && video_tracks::decoder_rejected(&error);
@@ -482,7 +518,7 @@ impl VideoTask {
                         }
                     }
                 };
-                let terminal = !matches!(&event, VideoEvent::Frame(_));
+                let terminal = !matches!(&event, VideoEvent::Frame(_) | VideoEvent::Discontinuity);
                 if updates
                     .send(VideoUpdate { generation, event })
                     .await
@@ -494,6 +530,7 @@ impl VideoTask {
             }
         });
         Self {
+            max_delay,
             task: Some(task),
             failure,
         }
@@ -619,13 +656,30 @@ async fn run_inner(
     let mut latest = first;
     let mut excluded_tracks = video_tracks::Exclusions::new();
     let mut reselect = false;
-    let mut selection = Selection::from_catalog(latest.clone(), None)?;
-    if selection.video.is_none()
-        && let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks)
-    {
-        anyhow::bail!(reason);
-    }
-    let video_max_age = selection.video_max_age();
+    // Start::Latest can wait for a keyframe. Keep following the catalog if the
+    // publisher replaces an empty track or ends before sending its first frame.
+    let (mut selection, first_decoder) = loop {
+        let mut selection = Selection::from_catalog(latest.clone(), None)?;
+        let video_max_age = selection.video_max_age();
+        let Some(video) = &mut selection.video else {
+            if let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks) {
+                anyhow::bail!(reason);
+            }
+            break (selection, None);
+        };
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel) => return Ok(PlaybackExit::Interrupted),
+            result = video.decoder(session, &broadcast, video_max_age, &latest.video, &mut excluded_tracks) => {
+                break (selection, result?);
+            }
+            update = catalog.next() => {
+                let update = update?.ok_or_else(|| anyhow::anyhow!("remote screen catalog ended before the first playable video frame"))?;
+                video_tracks::refresh(&mut excluded_tracks, &latest.video, &update.video);
+                latest = update;
+            }
+        }
+    };
     let mut sequence = FrameSequence::new(generation);
     let (video_tx, mut video_rx) = mpsc::channel(1);
     let mut decoder_name = None;
@@ -641,12 +695,7 @@ async fn run_inner(
 
     if let Some(video) = &mut selection.video {
         sequence.replace_decoder();
-        let decoder = tokio::select! {
-            biased;
-            _ = wait_for_cancel(&mut cancel) => return Ok(PlaybackExit::Interrupted),
-            result = video.decoder(session, &broadcast, video_max_age, &latest.video, &mut excluded_tracks) => result?,
-        };
-        if let Some(decoder) = decoder {
+        if let Some(decoder) = first_decoder {
             decoder_name = Some(decoder.name().to_owned());
             tracing::info!(
                 broadcast = path,
@@ -830,6 +879,12 @@ async fn run_inner(
                             volume: volume.clone(),
                         });
                     }
+                    let video_max_age = next.video_max_age();
+                    if !changes.video && video_max_age != selection.video_max_age()
+                        && let Some(task) = &video_task
+                    {
+                        task.max_delay.send_replace(video_max_age);
+                    }
                     if changes.video {
                         stats.clear_decoder();
                         frames.send_replace(None);
@@ -871,6 +926,17 @@ async fn run_inner(
                                     break Err(anyhow::anyhow!("video presentation failed: {error}"));
                                 }
                                 result = video.decoder(session, &broadcast, video_max_age, &latest.video, &mut excluded_tracks) => result?,
+                                update = catalog.next() => {
+                                    let Some(update) = update? else {
+                                        anyhow::ensure!(sequence.started, "remote screen catalog ended before the first playable video frame");
+                                        break Ok(PlaybackExit::CatalogEnded);
+                                    };
+                                    video_tracks::refresh(&mut excluded_tracks, &latest.video, &update.video);
+                                    latest = update;
+                                    selection = next;
+                                    reselect = true;
+                                    continue;
+                                }
                             }) else {
                                 next.video = None;
                                 selection = next;
@@ -923,7 +989,7 @@ async fn run_inner(
                     match video_event_disposition(update.event) {
                         VideoEventDisposition::Frame(_) if selection.video.is_none() => continue,
                         VideoEventDisposition::Frame(decoded) => {
-                            let pts = sync::timestamp(decoded.timestamp);
+                            let pts = Duration::try_from(decoded.timestamp)?;
                             if let Some(previous) = last_video_pts
                                 && !video_discontinuity_reported
                             {
@@ -949,7 +1015,8 @@ async fn run_inner(
                                 }
                             }
                             last_video_pts = Some(pts);
-                            let pushed = video_scheduler.push(pts, decoded, Instant::now());
+                            let fallback_ceiling = selection.video_fallback_ceiling();
+                            let pushed = video_scheduler.push(pts, decoded, Instant::now(), fallback_ceiling);
                             if pushed.fallback_reanchored {
                                 fallback_reanchors = fallback_reanchors.saturating_add(1);
                                 if fallback_reanchors == 1 {
@@ -958,8 +1025,7 @@ async fn run_inner(
                                         view_generation = generation,
                                         decoder_generation = sequence.decoder_generation,
                                         frame_pts_us = pts.as_micros() as u64,
-                                        latency_ceiling_ms = sync::VIDEO_FALLBACK_LATENCY_CEILING
-                                            .as_millis() as u64,
+                                        latency_ceiling_ms = fallback_ceiling.as_millis() as u64,
                                         "remote video fallback clock re-anchored to the live edge"
                                     );
                                 }
@@ -977,6 +1043,12 @@ async fn run_inner(
                                     );
                                 }
                             }
+                        }
+                        VideoEventDisposition::Discontinuity => {
+                            // Keep drained pictures. Only subscription EOF retires the track.
+                            video_scheduler.reset_fallback();
+                            last_video_pts = None;
+                            video_discontinuity_reported = false;
                         }
                         VideoEventDisposition::WaitForCatalog => {
                             // An already-announced alternative requires no further catalog update.
@@ -1246,7 +1318,7 @@ mod tests {
     async fn nearby_audit_cancel_unblocks_queued_playback_end() {
         use std::future::Future;
         use std::task::Poll;
-        let producer = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
+        let producer = moq_net::broadcast::Producer::new(Default::default());
         let broadcast = producer.consume();
         producer.close();
         let (events, _receiver) = mpsc::channel(1);
@@ -1288,9 +1360,15 @@ mod tests {
     async fn reader_returns_observed_track_failure_even_with_a_full_frame_queue()
     -> anyhow::Result<()> {
         tokio::time::timeout(Duration::from_secs(5), async {
-            let broadcast = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
-            let track = broadcast.create_track("screen", None)?;
-            let demand = track.demand();
+            let broadcast = moq_net::broadcast::Producer::new(Default::default());
+            let track = broadcast
+                .create_track("screen", None)
+                .ok_or(moq_net::Error::Duplicate)?;
+            let mut demand = track.demand();
+            let partial = track.append_frame(moq_net::frame::Info {
+                size: 10,
+                timestamp: moq_net::Timestamp::unscaled(0),
+            })?;
             let session = crate::watch_session::WatchSession::new(
                 32,
                 WatchSource::Nearby,
@@ -1317,8 +1395,8 @@ mod tests {
                 })
                 .unwrap();
             let mut reader = VideoTask::spawn(1, decoder, session.stats.decoder(1), &updates);
-            demand.used().await?;
-            track.abort(moq_tokio::moq_net::Error::Dropped)?;
+            while !demand.wanted_changed().await? {}
+            drop((partial, track));
             let failure = reader
                 .failure
                 .wait_for(Option::is_some)
@@ -1336,7 +1414,7 @@ mod tests {
 
     fn h264() -> hang::catalog::VideoConfig {
         hang::catalog::VideoConfig::new(hang::catalog::H264 {
-            inline: true,
+            in_band: true,
             profile: 0x42,
             constraints: 0xc0,
             level: 0x1f,
@@ -1345,7 +1423,7 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_preferred_hevc_backend_opens_the_other_rendition() {
-        let producer = moq_tokio::moq_net::broadcast::Producer::new(Default::default());
+        let producer = moq_net::broadcast::Producer::new(Default::default());
         let _track = producer.create_track("screen", None).unwrap();
         let mut video = hang::catalog::Video::default();
         video.renditions.insert("screen".into(), h264());
@@ -1359,7 +1437,7 @@ mod tests {
         );
         let session = moqcast_diagnostics::media::Session::watch(701, WatchSource::Nearby);
         let mut options = moq_video::decode::Options::new();
-        options.decoder.kind = moq_video::decode::Kind::Software;
+        options.decoder.backend = moq_video::decode::Backend::Software;
         let mut excluded = Default::default();
         let (name, decoder) = video_tracks::open(
             &video,
@@ -1474,8 +1552,133 @@ mod tests {
                 audio: true,
             }
         );
-        assert_eq!(current.video_max_age(), Duration::ZERO);
+        assert_eq!(current.video_max_age(), Duration::from_millis(33));
+        assert_eq!(current.video_fallback_ceiling(), Duration::from_millis(16));
         assert_eq!(next.video_max_age(), Duration::from_millis(80));
+        assert_eq!(next.video_fallback_ceiling(), Duration::from_millis(33));
+    }
+
+    #[test]
+    fn playable_audio_keeps_its_fallback_ceiling_across_clock_loss() {
+        let mut catalog = moq_mux::catalog::hang::Catalog::<()>::default();
+        catalog.video.renditions.insert("screen".into(), h264());
+        catalog.audio.renditions.insert(
+            "audio".into(),
+            hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2),
+        );
+        let selection = Selection::from_catalog(catalog, None).unwrap();
+        let ceiling = selection.video_fallback_ceiling();
+        let media = Arc::new(sync::MediaClock::default());
+        let mut video = sync::VideoScheduler::default();
+        let wall = Instant::now();
+        let ms = Duration::from_millis;
+
+        video.push(ms(0), 0, wall, ceiling);
+        assert_eq!(video.advance(media.audio_anchor(), wall).due, Some(0));
+        video.push(ms(60), 1, wall, ceiling);
+        assert_eq!(
+            video.advance(media.audio_anchor(), wall).deadline,
+            Some(wall + ms(33))
+        );
+
+        let audio = media.audio(1);
+        assert!(audio.anchor(ms(60), Duration::ZERO, wall));
+        assert_eq!(video.advance(media.audio_anchor(), wall).due, Some(1));
+        assert!(!video.push(ms(160), 2, wall, ceiling).fallback_reanchored);
+        assert_eq!(
+            video.advance(media.audio_anchor(), wall).deadline,
+            Some(wall + ms(100))
+        );
+
+        drop(audio);
+        assert_eq!(video.advance(media.audio_anchor(), wall).due, Some(2));
+        video.push(ms(220), 3, wall, ceiling);
+        assert_eq!(
+            video.advance(media.audio_anchor(), wall).deadline,
+            Some(wall + ms(33))
+        );
+
+        let recovered = media.audio(2);
+        assert!(recovered.anchor(ms(220), Duration::ZERO, wall));
+        assert_eq!(video.advance(media.audio_anchor(), wall).due, Some(3));
+    }
+
+    #[test]
+    fn unsupported_audio_uses_video_only_timing() {
+        let mut catalog = moq_mux::catalog::hang::Catalog::<()>::default();
+        catalog.video.renditions.insert("screen".into(), h264());
+        catalog.audio.renditions.insert(
+            "audio".into(),
+            hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Pcm, 48_000, 2),
+        );
+        let selection = Selection::from_catalog(catalog, None).unwrap();
+        assert_eq!(selection.audio, audio::Selection::Unsupported);
+        assert_eq!(selection.video_max_age(), Duration::from_millis(33));
+        assert_eq!(
+            selection.video_fallback_ceiling(),
+            Duration::from_millis(16)
+        );
+    }
+
+    #[test]
+    fn disabled_audio_keeps_the_video_only_budget() {
+        let mut catalog = moq_mux::catalog::hang::Catalog::<()>::default();
+        catalog.video.renditions.insert("screen".into(), h264());
+        let mut opus = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+        opus.enabled = false;
+        catalog
+            .audio
+            .renditions
+            .insert("audio".into(), opus.clone());
+        let silent = Selection::from_catalog(catalog.clone(), None).unwrap();
+        assert_eq!(silent.audio, audio::Selection::NotPublished);
+        assert_eq!(silent.video_max_age(), Duration::from_millis(33));
+        assert_eq!(silent.video_fallback_ceiling(), Duration::from_millis(16));
+
+        opus.enabled = true;
+        catalog
+            .audio
+            .renditions
+            .insert("audio".into(), opus.clone());
+        let playing = Selection::from_catalog(catalog.clone(), Some(&silent)).unwrap();
+        assert_eq!(playing.video_max_age(), audio::LIVE_EDGE_BUDGET);
+        assert_eq!(playing.video_fallback_ceiling(), Duration::from_millis(33));
+        catalog.audio.renditions.get_mut("audio").unwrap().enabled = false;
+        catalog.audio.renditions.insert("alternate".into(), opus);
+        let alternate = Selection::from_catalog(catalog, Some(&playing)).unwrap();
+        assert_eq!(alternate.audio.name(), Some("alternate"));
+    }
+
+    #[test]
+    fn changing_the_referenced_track_restarts_only_audio() {
+        let mut catalog = moq_mux::catalog::hang::Catalog::<()>::default();
+        catalog.video.renditions.insert("screen".into(), h264());
+        let mut opus = hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+        catalog
+            .audio
+            .renditions
+            .insert("audio".into(), opus.clone());
+        let current = Selection::from_catalog(catalog.clone(), None).unwrap();
+
+        opus.track = Some("audio".into());
+        catalog
+            .audio
+            .renditions
+            .insert("audio".into(), opus.clone());
+        let same = Selection::from_catalog(catalog.clone(), Some(&current)).unwrap();
+        assert_eq!(current, same);
+
+        opus.track = Some("audio/1".into());
+        catalog.audio.renditions.insert("audio".into(), opus);
+        let next = Selection::from_catalog(catalog, Some(&same)).unwrap();
+        assert_eq!(next.audio.name(), Some("audio"));
+        assert_eq!(
+            media_changes(&same, &next, true),
+            MediaChanges {
+                video: false,
+                audio: true,
+            }
+        );
     }
 
     #[test]
@@ -1524,9 +1727,9 @@ mod color_tests {
             decoder_generation: 3,
             sequence: 19,
         };
-        let timestamp = moq_tokio::moq_net::Timestamp::from_micros(123_456).unwrap();
+        let timestamp = moq_net::Timestamp::from_micros(123_456).unwrap();
         let result = Frame::from_video(
-            moq_video::Frame::new(Surface::I420(surface), timestamp),
+            moq_video::Frame::new(timestamp, Surface::I420(surface)),
             identity,
             Some((640, 360)),
             turns,
@@ -1561,7 +1764,16 @@ mod color_tests {
     #[test]
     fn full_range_preserves_dark_and_light_gray() {
         let size = Size::new(2, 2);
-        for color in [Color::Bt601Full, Color::Bt709Full] {
+        for color in [
+            Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT601
+            },
+            Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT709
+            },
+        ] {
             for y in [16, 235] {
                 let result = converted(size, uniform(size, y, 128, 128), Some(color), 0, false);
                 assert_pixel(&result, [y, y, y, 255]);
@@ -1573,10 +1785,26 @@ mod color_tests {
     fn explicit_matrix_controls_saturated_red() {
         let size = Size::new(2, 2);
         for (color, y, u, v) in [
-            (Color::Bt601Limited, 81, 90, 240),
-            (Color::Bt709Limited, 63, 102, 240),
-            (Color::Bt601Full, 76, 85, 255),
-            (Color::Bt709Full, 54, 99, 255),
+            (Color::BT601, 81, 90, 240),
+            (Color::BT709, 63, 102, 240),
+            (
+                Color {
+                    range: moq_video::color::Range::Full,
+                    ..Color::BT601
+                },
+                76,
+                85,
+                255,
+            ),
+            (
+                Color {
+                    range: moq_video::color::Range::Full,
+                    ..Color::BT709
+                },
+                54,
+                99,
+                255,
+            ),
         ] {
             let result = converted(size, uniform(size, y, u, v), Some(color), 0, false);
             assert_pixel(&result, [255, 0, 0, 255]);
@@ -1586,7 +1814,7 @@ mod color_tests {
     #[test]
     fn limited_range_preserves_black_and_white() {
         let size = Size::new(2, 2);
-        for color in [Color::Bt601Limited, Color::Bt709Limited] {
+        for color in [Color::BT601, Color::BT709] {
             for (y, expected) in [(16, 0), (235, 255)] {
                 let result = converted(size, uniform(size, y, 128, 128), Some(color), 0, false);
                 assert_pixel(&result, [expected, expected, expected, 255]);
@@ -1610,7 +1838,16 @@ mod color_tests {
         let size = Size::new(2, 4);
         let mut data = vec![32, 64, 96, 128, 160, 192, 208, 224];
         data.extend([128; 4]);
-        let plain = converted(size, data.clone(), Some(Color::Bt601Full), 0, false);
+        let plain = converted(
+            size,
+            data.clone(),
+            Some(Color {
+                range: moq_video::color::Range::Full,
+                ..Color::BT601
+            }),
+            0,
+            false,
+        );
         // Fixed asymmetric landmarks check all rotations and the existing platform flip order.
         let expected = [
             [[0, 1, 2, 3, 4, 5, 6, 7], [1, 0, 3, 2, 5, 4, 7, 6]],
@@ -1623,7 +1860,10 @@ mod color_tests {
                 let result = converted(
                     size,
                     data.clone(),
-                    Some(Color::Bt601Full),
+                    Some(Color {
+                        range: moq_video::color::Range::Full,
+                        ..Color::BT601
+                    }),
                     turns as u8,
                     flip != 0,
                 );
@@ -1657,7 +1897,7 @@ mod hevc_reference;
 #[tokio::test]
 #[ignore = "requires a working native HEVC decoder"]
 async fn watch_external_hevc_reference() -> anyhow::Result<()> {
-    let source = moq_tokio::moq_net::broadcast::Info::new().produce();
+    let source = moq_net::broadcast::Info::new().produce();
     let consumer = source.consume();
     let feed = hevc_reference::feed(source)?;
     let (events, mut inbox) = mpsc::channel(8);
@@ -1690,7 +1930,7 @@ async fn watch_external_hevc_reference() -> anyhow::Result<()> {
                     let Some(frame) = decoded.borrow_and_update().clone() else { continue; };
                     anyhow::ensure!((frame.display_width,frame.display_height) == (160,96));
                     let surface = frame.video.surface.to_i420()?;
-                    let pts = frame.video.timestamp.as_micros();
+                    let pts = frame.video.timestamp.as_micros()?;
                     let y = surface.y()[0];
                     let expected: u8 = if (pts / 100_000) % 2 == 0 { 16 } else { 235 };
                     anyhow::ensure!(y.abs_diff(expected) < 8, "PTS {pts}: luma {y} expected {expected}");

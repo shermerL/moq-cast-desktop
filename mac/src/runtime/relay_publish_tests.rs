@@ -65,7 +65,7 @@ async fn observe_frames(owner: &RuntimeOwner, label: &str) -> anyhow::Result<u12
             let mean =
                 surface.y().iter().map(|&y| u64::from(y)).sum::<u64>() / surface.y().len() as u64;
             levels.insert(mean);
-            let sample = (frame.identity.sequence, frame.video.timestamp.as_micros());
+            let sample = (frame.identity.sequence, frame.video.timestamp.as_micros()?);
             if let Some(&(sequence, pts)) = observations.last() {
                 anyhow::ensure!(
                     sample.0 > sequence && sample.1 > pts,
@@ -160,7 +160,7 @@ fn native_relay_window_publish_watch_stop_and_restart() -> anyhow::Result<()> {
                 assert_eq!(joined.media_video_codec.as_deref(), Some(codec));
                 let joined_frame = late.playback_frame().expect("late viewer frame");
                 eprintln!("late viewer format={codec} decoded={}x{} pts={:?} first-viewer pts={:?}",joined_frame.display_width,joined_frame.display_height,joined_frame.video.timestamp,frame.video.timestamp);
-                eprintln!("early witness before join pts_us={witness} late sample pts_us={}", joined_frame.video.timestamp.as_micros());
+                eprintln!("early witness before join pts_us={witness} late sample pts_us={}", joined_frame.video.timestamp.as_micros()?);
                 observe_frames(&late, format.label()).await?;
                 anyhow::ensure!(publisher.stop_sharing(sharing.media.generation()));
                 wait_for(&late, |s| !s.relay.entries.contains_key(path) && (matches!(s.media.phase(), MediaPhase::WatchEnded(_)) || s.media_owner.is_none())).await?;

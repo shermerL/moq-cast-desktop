@@ -6,7 +6,6 @@ mod local_video;
 
 use super::source::CaptureSource;
 
-use moq_tokio::moq_net;
 use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
@@ -61,11 +60,9 @@ pub(crate) struct Options {
 /// A prepared screen publication whose future owns capture and encoding.
 pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
-    broadcast: moq_net::broadcast::Producer,
+    route: moq_net::origin::Route,
     #[cfg(target_os = "linux")]
     catalog: moq_mux::catalog::Producer,
-    #[cfg(target_os = "linux")]
-    clock: moq_mux::Clock,
     #[cfg(target_os = "linux")]
     format: crate::video_format::VideoFormat,
     #[cfg(target_os = "linux")]
@@ -83,17 +80,17 @@ impl Publication {
     ) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            let mut broadcast = origin.create_broadcast(path)?;
+            let route = origin.route(path, moq_net::origin::RouteOptions::hidden())?;
+            let mut broadcast = route.broadcast().clone();
             let clock = moq_mux::Clock::new();
             let catalog = moq_mux::catalog::Producer::new(
                 &mut broadcast,
                 moq_mux::catalog::Config::default().with_clock(clock),
             )?;
-            broadcast.announce(moq_net::origin::Route::default())?;
+            route.announce()?;
             Ok(Self {
-                broadcast,
+                route,
                 catalog,
-                clock,
                 system_audio: options.system_audio,
                 format: options.format,
                 source: options.source,
@@ -120,8 +117,7 @@ impl Publication {
         audio_failed: impl AsyncFnOnce(String),
     ) -> V::Output {
         local_video::with_audio(video, self.system_audio, || async {
-            let result =
-                audio::publish(self.broadcast.clone(), self.catalog.clone(), self.clock).await;
+            let result = audio::publish(self.route.broadcast().clone(), self.catalog.clone()).await;
             let message = match result {
                 Err(error) => format!("{error:#}"),
                 Ok(()) => "System audio capture ended.".to_owned(),
@@ -151,12 +147,13 @@ impl Publication {
             };
             let mut capture = moq_video::capture::Config::default();
             capture.source = source;
-            capture.framerate = Some(moq_video::Rate::new(30, 1).expect("valid frame rate"));
+            capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
             let cleanup = moq_video::capture::cleanup::Owner::default();
             capture.cleanup = Some(cleanup.handle());
 
-            let mut encode = moq_video::encode::Options::default();
-            encode.codec = match self.format {
+            let mut options = moq_video::encode::Capture::default();
+            options.capture = capture;
+            options.codec = match self.format {
                 crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
                 crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
                 #[cfg(feature = "software-codecs")]
@@ -166,29 +163,18 @@ impl Publication {
                 #[cfg(feature = "software-codecs")]
                 crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
             };
-            encode.kind = moq_video::encode::Kind::Auto;
-            encode.max_size = Some(moq_video::Size::new(1920, 1080));
+            options.backend = moq_video::encode::Backend::Auto;
+            options.on_demand = true;
+            options.max_size = Some(moq_video::Size::new(1920, 1080));
             let result = async {
-                let mut options = moq_video::encode::Capture::default();
-                options.capture = capture;
-                options.encode = encode;
-                let (control, driver) = moq_video::encode::Control::new(
-                    self.broadcast.clone(),
+                let (_publication, driver) = moq_video::encode::publish_capture(
+                    self.route.broadcast().clone(),
                     self.catalog.clone(),
                     options,
                 )?;
-                let video = async {
-                    let run = driver.run();
-                    tokio::pin!(run);
-                    tokio::select! {
-                        biased;
-                        result = &mut run => result,
-                        _ = cancelled.changed() => {
-                            drop(control);
-                            run.await
-                        }
-                    }
-                };
+                let video = driver.run_until(async {
+                    let _ = cancelled.changed().await;
+                });
                 let video = local_video::run(video, &self.catalog, ready);
                 self.run_tracks(video, audio_failed).await?;
                 self.catalog.finish()?;
@@ -218,7 +204,8 @@ impl Publication {
 #[cfg(target_os = "linux")]
 impl Drop for Publication {
     fn drop(&mut self) {
-        self.broadcast.close();
+        self.route.withdraw();
+        self.route.broadcast().close();
     }
 }
 

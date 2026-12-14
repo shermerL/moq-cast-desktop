@@ -18,11 +18,11 @@ use windows::{
         Media::{
             Audio::{
                 AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-                AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-                AUDCLNT_STREAMFLAGS_NOPERSIST, IAudioCaptureClient, IAudioClient, IMMDevice,
-                IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
-                WAVEFORMATEXTENSIBLE, eMultimedia, eRender,
+                AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED,
+                AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_NOPERSIST, IAudioCaptureClient,
+                IAudioClient, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
+                WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eMultimedia, eRender,
             },
             KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE},
             Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT},
@@ -136,7 +136,7 @@ fn run(
         let wait = unsafe { WaitForSingleObject(stream.event.0, EVENT_TIMEOUT_MS) };
         match wait {
             WAIT_OBJECT_0 => {
-                for mut packet in stream.drain(&mut timeline, clock)? {
+                for mut packet in stream.drain(&mut timeline, &clock)? {
                     packet.discontinuity |= dropped_packet;
                     match sender.try_send(CaptureEvent::Packet(packet)) {
                         Ok(()) => dropped_packet = false,
@@ -285,7 +285,7 @@ impl WasapiStream {
     fn drain(
         &mut self,
         timeline: &mut Timeline,
-        clock: moq_mux::Clock,
+        clock: &moq_mux::Clock,
     ) -> Result<Vec<CapturedPacket>, Failure> {
         let mut packets = Vec::new();
         loop {
@@ -316,10 +316,11 @@ impl WasapiStream {
 
             let discontinuity = flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32 != 0;
             let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
+            let valid_qpc = flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32 == 0;
             let packet = self.packet(
                 data,
                 read_frames,
-                qpc_position,
+                valid_qpc.then_some(qpc_position),
                 silent,
                 discontinuity,
                 timeline,
@@ -339,11 +340,11 @@ impl WasapiStream {
         &self,
         data: *mut u8,
         frames: u32,
-        qpc_position: u64,
+        qpc_position: Option<u64>,
         silent: bool,
         discontinuity: bool,
         timeline: &mut Timeline,
-        clock: moq_mux::Clock,
+        clock: &moq_mux::Clock,
     ) -> Result<CapturedPacket, Failure> {
         let sample_count = usize::try_from(frames)
             .ok()
@@ -368,8 +369,14 @@ impl WasapiStream {
                 .map_err(|error| Failure::backend("decode WASAPI PCM", error))?
         };
 
+        let now = clock
+            .now()
+            .as_micros()
+            .map_err(|error| Failure::backend("WASAPI media clock", error))?;
+        let now =
+            u64::try_from(now).map_err(|error| Failure::backend("WASAPI media clock", error))?;
         Ok(CapturedPacket {
-            timestamp_us: timeline.timestamp(qpc_position, clock, discontinuity),
+            timestamp_us: timeline.timestamp(qpc_position, now, discontinuity),
             samples,
             silent,
             discontinuity,
@@ -389,22 +396,45 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn timestamp(
-        &mut self,
-        qpc_position_100ns: u64,
-        clock: moq_mux::Clock,
-        discontinuity: bool,
-    ) -> u64 {
-        let now = clock.now().as_micros() as u64;
-        if discontinuity || qpc_position_100ns == 0 {
+    fn timestamp(&mut self, qpc_100ns: Option<u64>, now_us: u64, discontinuity: bool) -> u64 {
+        let Some(qpc) = qpc_100ns.filter(|position| *position != 0) else {
+            // Zero or a timestamp-error packet has no usable QPC origin. The
+            // next valid position must not add the entire system uptime.
             self.qpc_anchor = None;
+            return now_us;
+        };
+        if !discontinuity
+            && let Some((anchor, start_us)) = self.qpc_anchor
+            && let Some(delta) = qpc.checked_sub(anchor)
+        {
+            return start_us.saturating_add(delta / 10);
         }
-        let (anchor_qpc, anchor_us) = *self.qpc_anchor.get_or_insert((qpc_position_100ns, now));
-        qpc_position_100ns
-            .checked_sub(anchor_qpc)
-            .map(|delta| anchor_us.saturating_add(delta / 10))
-            .unwrap_or(now)
+        self.qpc_anchor = Some((qpc, now_us));
+        now_us
     }
+}
+
+#[test]
+fn unusable_qpc_reanchors_to_the_catalog_clock_on_the_next_valid_packet() {
+    let mut timeline = Timeline::default();
+    let qpc = 864_000_000_000;
+    assert_eq!(timeline.timestamp(Some(qpc), 2_000, false), 2_000);
+    assert_eq!(
+        timeline.timestamp(Some(qpc + 100_000), 13_000, false),
+        12_000
+    );
+    assert_eq!(timeline.timestamp(None, 22_000, false), 22_000);
+    assert_eq!(
+        timeline.timestamp(Some(qpc + 300_000), 32_000, false),
+        32_000
+    );
+    assert_eq!(
+        timeline.timestamp(Some(qpc + 400_000), 51_000, true),
+        51_000
+    );
+    assert_eq!(timeline.timestamp(Some(500), 61_000, false), 61_000);
+    assert_eq!(timeline.timestamp(Some(0), 71_000, false), 71_000);
+    assert_eq!(timeline.timestamp(Some(qpc), 81_000, false), 81_000);
 }
 
 fn default_device(enumerator: &IMMDeviceEnumerator) -> Result<IMMDevice, Failure> {

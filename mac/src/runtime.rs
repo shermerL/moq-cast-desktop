@@ -1236,16 +1236,18 @@ async fn run(
                     .publish_request
                     .checked_add(1)
                     .expect("relay request sequence exhausted");
+                let path = prefix.broadcast_path();
                 if snapshot.relay.lifecycle.generation() == connection
                     && snapshot.relay.lifecycle.phase() == relay::Phase::Connected
                     && let Some(owner) = &relay_owner
+                    && let Some(origin) = owner.start_publish(&mut snapshot.relay, &path)
                     && let Some(start) = snapshot.begin_share()
                 {
                     snapshot.media_source = MediaSource::RelayShare(connection);
                     publication.start(
                         start.generation.value(),
-                        owner.publish_origin(),
-                        publication::Destination::Relay(prefix),
+                        origin,
+                        publication::Destination::Relay(path),
                         start.selection,
                         format,
                         start.system_audio,
@@ -1486,7 +1488,7 @@ async fn complete_network_turn_off<F, Fut>(
 enum RuntimeInput {
     Started(Result<Box<network::Services>, NearbyIssue>),
     Relay(relay::Event),
-    RelayBroadcast(Result<moq_tokio::moq_net::broadcast::Consumer, moq_tokio::moq_net::Error>),
+    RelayBroadcast(Result<moq_net::broadcast::Consumer, moq_net::Error>),
     Command(Option<RuntimeCommand>),
     System(SystemEvent),
     Network(Option<NetworkEvent>),
@@ -1827,6 +1829,13 @@ fn apply_network_event(
                 );
             let peer_id = update.view.peer_id.clone();
             let available = update.view.availability == ScreenAvailability::Available;
+            tracing::debug!(
+                available,
+                revision = update.view.revision,
+                replaced = update.replaced,
+                media_idle = snapshot.media.phase() == MediaPhase::Idle,
+                "Nearby screen update applied to runtime snapshot"
+            );
             snapshot.remote_screens.insert(update.path, update.view);
             if available && !snapshot.peers.contains_key(&peer_id) {
                 // Route availability is independent of mDNS presence and inbound attribution.
@@ -2591,12 +2600,12 @@ mod tests {
                     display_width: 2,
                     display_height: 2,
                     video: moq_video::Frame::new(
+                        moq_net::Timestamp::ZERO,
                         moq_video::Surface::rgba(
                             &[0, 0, 0, 255].repeat(4),
                             moq_video::Size::new(2, 2),
                         )
                         .unwrap(),
-                        moq_tokio::moq_net::Timestamp::ZERO,
                     ),
                     quarter_turns: 0,
                     flip: false,
@@ -3391,6 +3400,62 @@ mod tests {
         assert!(!snapshot.share_system_audio);
         assert_eq!(snapshot.share_audio, ShareAudioPhase::Off);
         assert!(snapshot.share_audio_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn nearby_watch_is_available_when_the_peer_starts_after_local_stop() {
+        let mut snapshot = AppSnapshot::default();
+        let discovery = snapshot.discovery.begin(DiscoveryPhase::Scanning);
+        let session = snapshot.session.begin(SessionPhase::Listening);
+        snapshot.peers.insert(
+            "peer".into(),
+            PeerSnapshot {
+                bandwidth: Default::default(),
+                ordinal: 1,
+                discovered: true,
+                session: PeerSession::Connected,
+            },
+        );
+        assert!(snapshot.select_share_source(display_selection()));
+        for _ in 0..3 {
+            let start = snapshot.begin_share().unwrap();
+            assert!(snapshot.publication_announced(
+                start.generation,
+                crate::contract::screen_path("local"),
+                publication::AudioStatus::Included,
+            ));
+            let stop = snapshot.begin_stop_share().unwrap();
+            assert!(snapshot.finish_stop_media(stop));
+        }
+
+        let path = crate::contract::screen_path("peer");
+        let origin = moq_tokio::origin::spawn();
+        let mut directory = crate::remote::Directory::start(origin.clone(), "local".into());
+        let route = origin.route(path.as_str(), Default::default()).unwrap();
+        let (tx, rx) = watch::channel(Arc::new(snapshot.clone()));
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        assert!(!rx.borrow().can_watch("peer", &path));
+        for available in [true, false] {
+            if !available {
+                route.withdraw();
+            }
+            let update = tokio::time::timeout(Duration::from_secs(3), directory.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!apply_network_event(
+                &mut snapshot,
+                discovery,
+                session,
+                NetworkEvent::Screen(update),
+            ));
+            publish_snapshot(&tx, &snapshot, &wake);
+            let view = rx.borrow();
+            assert_eq!(view.can_watch("peer", &path), available);
+            assert_eq!(view.peers.len(), 1);
+            assert_eq!(view.session.generation(), session);
+        }
+        directory.stop().await.unwrap();
     }
 
     #[test]

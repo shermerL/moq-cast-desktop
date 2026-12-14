@@ -1,50 +1,50 @@
 use super::*;
-use moq_video::encode::{Config as EncoderConfig, Encoder, Kind, Producer};
+use moq_video::encode::{Backend, Config as EncoderConfig, Options, Producer};
 use std::{fs::File, path::PathBuf, time::Duration};
 
 const SCREEN: &str = "moqcast.screen/test-peer";
 
-async fn announced(owner: &mut Supervisor, broadcast: Option<moq_net::broadcast::Consumer>) {
+async fn set_announced(
+    owner: &mut Supervisor,
+    source: &moq_net::broadcast::Producer,
+    available: bool,
+) {
+    // A late withdrawal still names the source even after discovery removed it.
+    let identity = source.info().identity.clone().expect("screen identity");
     owner
         .handle_operation_event(OperationEvent::ScreenAnnouncement {
             path: SCREEN.into(),
-            epoch: broadcast
-                .as_ref()
-                .and_then(|current| current.info().epoch.clone()),
-            broadcast,
+            identity,
+            restart: false,
+            broadcast: available.then(|| source.consume()),
         })
         .await;
 }
 
 async fn track(
     name: &str,
-    broadcast: &mut moq_net::broadcast::Producer,
+    broadcast: &moq_net::broadcast::Producer,
     catalog: &moq_mux::catalog::Producer<()>,
     config: &EncoderConfig,
 ) -> Producer {
-    let track = broadcast
-        .create_track(name, catalog.track_info(hang::catalog::PRIORITY.video))
-        .unwrap();
-    Producer::with_track(track, catalog.clone(), config.probe().await.unwrap()).unwrap()
+    let mut options = Options::new(config.clone());
+    options.track = Some(name.to_owned());
+    Producer::new(broadcast, catalog.clone(), options)
+        .await
+        .unwrap()
 }
 
-async fn present(
-    owner: &mut Supervisor,
-    video: &mut Producer,
-    config: &EncoderConfig,
-    previous_decoder: u64,
-) -> u64 {
-    video.demand().used().await.unwrap();
-    let mut encoder = Encoder::new(config).unwrap();
+async fn present(owner: &mut Supervisor, video: &mut Producer, previous_decoder: u64) -> u64 {
+    let mut demand = video.demand();
+    while !demand.wanted_changed().await.unwrap() {}
     for index in 0..4 {
         let rgba = vec![128; 160 * 96 * 4];
         let frame = moq_video::Frame::new(
-            moq_video::Surface::rgba(&rgba, moq_video::Size::new(160, 96)).unwrap(),
             moq_net::Timestamp::from_micros(index * 100_000).unwrap(),
+            moq_video::Surface::rgba(&rgba, moq_video::Size::new(160, 96)).unwrap(),
         );
-        video.publish(&encoder.encode(&frame).unwrap()).unwrap();
+        video.write(frame).await.unwrap();
     }
-    video.publish(&encoder.finish().unwrap()).unwrap();
     loop {
         let event = owner.operation_rx.recv().await.unwrap();
         owner.handle_operation_event(event).await;
@@ -69,9 +69,9 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
             let mut broadcast = moq_net::broadcast::Info::new().produce();
             let mut catalog =
                 moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-            let mut config = EncoderConfig::new(160, 96, moq_video::Rate::new(10, 1).unwrap());
-            config.kind = Kind::Software;
-            let mut a = track("a", &mut broadcast, &catalog, &config).await;
+            let mut config = EncoderConfig::new(160, 96, moq_video::FrameRate::new(10, 1).unwrap());
+            config.backend = Backend::Software;
+            let mut a = track("a", &broadcast, &catalog, &config).await;
             let relay_generation = owner.state.relay.lifecycle.begin(relay::Phase::Connected);
             let selection = relay::Selection {
                 generation: relay_generation,
@@ -91,21 +91,24 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
             owner
                 .relay_event(relay::Update::Broadcast(Ok(broadcast.consume())))
                 .await;
-            let first = present(&mut owner, &mut a, &config, 0).await;
+            let first = present(&mut owner, &mut a, 0).await;
             // The disabled track sorts before b and must never be opened.
             let mut disabled = config.probe().await.unwrap();
             disabled.enabled = false;
             catalog
-                .mutate(|next| {
-                    next.video.renditions.insert("0-disabled".into(), disabled);
-                })
+                .mutate(
+                    |next| {
+                        next.video.renditions.insert("0-disabled".into(), disabled);
+                    },
+                    None,
+                )
                 .unwrap();
             let b = if already_announced {
-                Some(track("b", &mut broadcast, &catalog, &config).await)
+                Some(track("b", &broadcast, &catalog, &config).await)
             } else {
                 None
             };
-            a.finish().unwrap();
+            let _finished_a = a.finish().await.unwrap();
             if !already_announced {
                 // Wait for the active reader to consume track EOF and clear its frame.
                 while owner.playback_tx.borrow().is_some()
@@ -117,11 +120,11 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
             }
             let mut b = match b {
                 Some(b) => b,
-                None => track("b", &mut broadcast, &catalog, &config).await,
+                None => track("b", &broadcast, &catalog, &config).await,
             };
-            assert!(present(&mut owner, &mut b, &config, first).await > first);
+            assert!(present(&mut owner, &mut b, first).await > first);
             assert_eq!(owner.state.view_generation, generation);
-            b.finish().unwrap();
+            let _finished_b = b.finish().await.unwrap();
             catalog.finish().unwrap();
             while !matches!(owner.state.media, MediaState::EndedView { .. }) {
                 let event = owner.operation_rx.recv().await.unwrap();
@@ -134,6 +137,70 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
         .await
         .expect("two renditions decoded in one accepted watch");
     }
+}
+
+#[tokio::test]
+async fn nearby_follows_the_same_catalog_id_while_an_h264_live_join_is_pending() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut owner = Supervisor::new(watch::channel(None).0, Default::default());
+        owner.state.start_discovery();
+        owner.state.local_peer_id = Some("local".into());
+        let mut info = moq_net::broadcast::Info::new();
+        info.identity = Some(moq_net::Identity::random());
+        let mut broadcast = info.produce();
+        let mut catalog =
+            moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
+        let mut config = EncoderConfig::new(160, 96, moq_video::FrameRate::new(10, 1).unwrap());
+        config.backend = Backend::Software;
+        let empty = track("a", &broadcast, &catalog, &config).await;
+        let mut first = track("b", &broadcast, &catalog, &config).await;
+        let mut next = track("c", &broadcast, &catalog, &config).await;
+        let mut remap = |name: &str| {
+            catalog
+                .mutate(
+                    |entry| {
+                        entry.video.renditions.get_mut("a").unwrap().track = Some(name.to_owned());
+                    },
+                    None,
+                )
+                .unwrap();
+        };
+        set_announced(&mut owner, &broadcast, true).await;
+        owner
+            .handle_command(UserCommand::StartWatching {
+                revision: owner.state.remote_screens[SCREEN].revision,
+                path: SCREEN.into(),
+            })
+            .await;
+        let generation = owner.state.view_generation;
+
+        // Keep a alive and empty. Both the initial join and a replacement must
+        // follow another update without waiting for a's first group or EOF.
+        let mut idle = empty.demand();
+        while !idle.wanted_changed().await.unwrap() {}
+        remap("b");
+        let decoder = present(&mut owner, &mut first, 0).await;
+        assert!(!idle.wanted_changed().await.unwrap());
+        remap("a");
+        while !idle.wanted_changed().await.unwrap() {}
+        assert!(owner.playback_tx.borrow().is_none());
+        remap("c");
+        assert!(present(&mut owner, &mut next, decoder).await > decoder);
+        assert!(!idle.wanted_changed().await.unwrap());
+        assert!(!first.demand().wanted());
+        assert_eq!(owner.state.view_generation, generation);
+
+        remap("a");
+        while !idle.wanted_changed().await.unwrap() {}
+        owner
+            .handle_command(UserCommand::StopWatching { generation })
+            .await;
+        assert!(!idle.wanted());
+        assert_eq!(owner.state.media, MediaState::Idle);
+        assert!(owner.view.task.is_none() && owner.view.volume.is_none());
+    })
+    .await
+    .expect("pending live join followed the catalog and released its subscription");
 }
 
 #[test]
@@ -183,8 +250,8 @@ async fn exercise_view_endings() {
     owner.state.start_discovery();
     owner.state.local_peer_id = Some("local".into());
     let mut previous = None;
-    let mut config = EncoderConfig::new(160, 96, moq_video::Rate::new(10, 1).unwrap());
-    config.kind = Kind::Software;
+    let mut config = EncoderConfig::new(160, 96, moq_video::FrameRate::new(10, 1).unwrap());
+    config.backend = Backend::Software;
     for scenario in [
         "catalog-eof",
         "track-then-catalog",
@@ -196,11 +263,13 @@ async fn exercise_view_endings() {
         "connection-lost",
     ] {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut broadcast = moq_net::broadcast::Info::new().produce();
+            let mut info = moq_net::broadcast::Info::new();
+            info.identity = Some(moq_net::Identity::random());
+            let mut broadcast = info.produce();
             let mut catalog =
                 moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
-            let mut video = track("a", &mut broadcast, &catalog, &config).await;
-            announced(&mut owner, Some(broadcast.consume())).await;
+            let mut video = track("a", &broadcast, &catalog, &config).await;
+            set_announced(&mut owner, &broadcast, true).await;
             owner
                 .handle_command(UserCommand::StartWatching {
                     revision: owner.state.remote_screens[SCREEN].revision,
@@ -224,16 +293,17 @@ async fn exercise_view_endings() {
                 MediaState::PreparingView { .. }
             ));
             if scenario == "startup-eof" {
-                video.demand().used().await.unwrap();
+                let mut demand = video.demand();
+                while !demand.wanted_changed().await.unwrap() {}
             } else {
-                present(&mut owner, &mut video, &config, 0).await;
+                present(&mut owner, &mut video, 0).await;
             }
             if scenario == "user" {
                 owner
                     .handle_command(UserCommand::StopWatching { generation })
                     .await;
             } else if scenario == "withdrawn" {
-                announced(&mut owner, None).await;
+                set_announced(&mut owner, &broadcast, false).await;
                 catalog.finish().unwrap();
             } else if scenario == "connection-lost" {
                 // The real Closed handler releases the owner even while the media is healthy.
@@ -257,11 +327,11 @@ async fn exercise_view_endings() {
                     scenario,
                     "aborted-reader" | "known-failure-before-withdrawal"
                 ) {
-                    // Abort consumes the producer and removes its rendition from the catalog.
-                    video.abort(moq_net::Error::Transport("test track failure".into()));
+                    // Dropping an unfinished producer removes its rendition and faults the reader.
+                    drop(video);
                 } else {
                     if scenario == "track-then-catalog" {
-                        video.finish().unwrap();
+                        let _finished = video.finish().await.unwrap();
                         while matches!(owner.state.media, MediaState::Viewing { .. }) {
                             let event = owner.operation_rx.recv().await.unwrap();
                             owner.handle_operation_event(event).await;
@@ -275,14 +345,14 @@ async fn exercise_view_endings() {
                     let ended = matches!(event, OperationEvent::ViewEnded { .. });
                     if ended && scenario == "known-failure-before-withdrawal" {
                         // The decoder failure was reported, but discovery wins the supervisor dispatch.
-                        announced(&mut owner, None).await;
+                        set_announced(&mut owner, &broadcast, false).await;
                     }
                     owner.handle_operation_event(event).await;
                     if ended {
                         break;
                     }
                 }
-                announced(&mut owner, None).await;
+                set_announced(&mut owner, &broadcast, false).await;
             }
             match scenario {
                 "user" | "connection-lost" => assert_eq!(owner.state.media, MediaState::Idle),
@@ -314,7 +384,7 @@ async fn exercise_view_endings() {
             .unwrap();
             if owner.state.media != MediaState::Idle {
                 // Re-announcement is discoverable but never starts the next watch.
-                announced(&mut owner, Some(broadcast.consume())).await;
+                set_announced(&mut owner, &broadcast, true).await;
                 assert!(owner.view.task.is_none() && !owner.state.access().media_idle);
                 owner
                     .handle_command(UserCommand::StopWatching { generation })
@@ -335,11 +405,11 @@ async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
     owner.state.local_peer_id = Some("local".into());
     let source = || {
         let mut info = moq_net::broadcast::Info::new();
-        info.epoch = Some(moq_net::Epoch::mint());
+        info.identity = Some(moq_net::Identity::random());
         info.produce()
     };
     let a = source();
-    announced(&mut owner, Some(a.consume())).await;
+    set_announced(&mut owner, &a, true).await;
     owner
         .handle_command(UserCommand::StartWatching {
             revision: owner.state.remote_screens[SCREEN].revision,
@@ -349,7 +419,7 @@ async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
     let old = owner.state.view_generation;
     let old_revision = owner.state.remote_screens[SCREEN].revision;
     let b = source();
-    announced(&mut owner, Some(b.consume())).await;
+    set_announced(&mut owner, &b, true).await;
     assert_eq!(
         owner.state.media,
         MediaState::EndedView {
@@ -378,12 +448,16 @@ async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
     owner
         .handle_operation_event(OperationEvent::ScreenAnnouncement {
             path: SCREEN.into(),
-            epoch: a.info().epoch.clone(),
+            identity: a.info().identity.clone().unwrap(),
+            restart: false,
             broadcast: None,
         })
         .await;
     assert_ne!(current, old);
-    assert_eq!(owner.remote_screens[SCREEN].info().epoch, b.info().epoch);
+    assert_eq!(
+        owner.remote_screens[SCREEN].info().identity,
+        b.info().identity
+    );
     assert!(matches!(
         owner.state.media,
         MediaState::PreparingView { .. }

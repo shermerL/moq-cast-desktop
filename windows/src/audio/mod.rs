@@ -345,12 +345,12 @@ impl Normalizer {
 #[cfg(target_os = "windows")]
 fn anchor_epoch(
     producer: &mut moq_audio::encode::Producer,
-    timestamp: moq_tokio::moq_net::Timestamp,
+    timestamp: moq_net::Timestamp,
     needs_anchor: &mut bool,
 ) -> Result<(), moq_audio::Error> {
     if *needs_anchor {
         // The producer fixes its epoch on the first write, even when resampling buffers the PCM.
-        producer.write(&moq_audio::Frame::new(Vec::new().into(), timestamp))?;
+        producer.write(&moq_audio::Frame::new(timestamp, Default::default()))?;
         *needs_anchor = false;
     }
     Ok(())
@@ -358,23 +358,19 @@ fn anchor_epoch(
 
 #[cfg(target_os = "windows")]
 pub(crate) async fn publish(
-    mut broadcast: moq_tokio::moq_net::broadcast::Producer,
+    broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
-    clock: moq_mux::Clock,
     generation: u64,
     updates: tokio::sync::watch::Sender<Option<StatusUpdate>>,
     stop: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), moq_audio::Error> {
     let mut options = moq_audio::encode::Options::default();
     options.track = Some("0.opus".to_owned());
-    options.settings.codec = moq_audio::encode::Codec::Opus;
-    options.settings.sample_rate = OUTPUT_SAMPLE_RATE;
-    options.settings.layout = moq_audio::Layout::Stereo;
-    options.settings.dtx = true;
-
     let input = moq_audio::encode::Input::new(OUTPUT_SAMPLE_RATE, moq_audio::Layout::Stereo);
-    let producer = match moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options)
-    {
+    // SDK 0.22 ties DTX to speech tuning. Loopback carries mixed system audio.
+    options.config = moq_audio::encode::Config::from_input(moq_audio::encode::Codec::Opus, &input);
+    let clock = catalog.clock();
+    let producer = match moq_audio::encode::Producer::new(&broadcast, catalog, input, &options) {
         Ok(producer) => producer,
         Err(error) => {
             tracing::warn!(stage = "audio-encode", %error, "could not create Opus audio track");
@@ -410,7 +406,7 @@ pub(crate) async fn finish_on_stop(
         }
         () = capture(&mut producer) => return Ok(()),
     }
-    producer.finish()
+    producer.finish().map(drop)
 }
 
 #[cfg(target_os = "windows")]
@@ -424,7 +420,7 @@ async fn capture_packets(
 
     let mut restarting = false;
     loop {
-        let mut capture = match wasapi::Capture::start(clock, generation) {
+        let mut capture = match wasapi::Capture::start(clock.clone(), generation) {
             Ok(capture) => capture,
             Err(error) => {
                 tracing::warn!(stage = "audio-capture-thread", %error, "could not start WASAPI loopback thread");
@@ -479,15 +475,13 @@ async fn capture_packets(
                             );
                             return;
                         }
-                        producer.reset_epoch();
+                        // discontinuity() also re-anchors the next packet.
                         normalizer.reset();
                         needs_anchor = true;
                         gap = false;
                     }
 
-                    let timestamp = match moq_tokio::moq_net::Timestamp::from_micros(
-                        packet.timestamp_us,
-                    ) {
+                    let timestamp = match moq_net::Timestamp::from_micros(packet.timestamp_us) {
                         Ok(timestamp) => timestamp,
                         Err(error) => {
                             tracing::warn!(stage = "audio-clock", %error, "invalid audio timestamp");
@@ -527,7 +521,7 @@ async fn capture_packets(
                             data.extend_from_slice(&sample.to_le_bytes());
                         }
                         if let Err(error) =
-                            producer.write(&moq_audio::Frame::new(data.into(), timestamp))
+                            producer.write(&moq_audio::Frame::new(timestamp, data.into()))
                         {
                             tracing::warn!(stage = "audio-publish", %error, "could not publish Opus audio");
                             emit(
@@ -648,7 +642,7 @@ mod tests {
     async fn resampled_audio_pts_anchors_to_first_packet_after_each_discontinuity() {
         use std::time::Duration;
 
-        let mut broadcast = moq_tokio::moq_net::broadcast::Info::new().produce();
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
         let catalog =
             moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default())
                 .unwrap();
@@ -657,14 +651,13 @@ mod tests {
         options.track = Some("0.opus".to_owned());
         let input = moq_audio::encode::Input::new(OUTPUT_SAMPLE_RATE, moq_audio::Layout::Stereo);
         let mut producer =
-            moq_audio::encode::Producer::new(&mut broadcast, catalog, input, &options).unwrap();
+            moq_audio::encode::Producer::new(&broadcast, catalog, input, &options).unwrap();
         let track = consumer
             .track("0.opus")
             .unwrap()
-            .subscribe(
-                moq_tokio::moq_net::track::Subscription::default()
-                    .with_max_delay(Duration::from_secs(1)),
-            )
+            .subscribe(moq_net::track::Subscription::from(
+                moq_net::track::Range::ALL,
+            ))
             .await
             .unwrap();
         let mut reader = moq_mux::container::Consumer::new(
@@ -683,18 +676,17 @@ mod tests {
         for epoch_us in [1_000_000, 5_000_000] {
             if epoch_us != 1_000_000 {
                 producer.discontinuity().unwrap();
-                producer.reset_epoch();
                 normalizer.reset();
                 needs_anchor = true;
             }
 
-            let first = moq_tokio::moq_net::Timestamp::from_micros(epoch_us).unwrap();
+            let first = moq_net::Timestamp::from_micros(epoch_us).unwrap();
             anchor_epoch(&mut producer, first, &mut needs_anchor).unwrap();
             assert!(normalizer.normalize(&[0.25; 100]).unwrap().is_empty());
 
             for packet in 1..=3 {
                 let timestamp =
-                    moq_tokio::moq_net::Timestamp::from_micros(epoch_us + packet * 10_000).unwrap();
+                    moq_net::Timestamp::from_micros(epoch_us + packet * 10_000).unwrap();
                 anchor_epoch(&mut producer, timestamp, &mut needs_anchor).unwrap();
                 let samples = normalizer.normalize(&vec![0.25; 441 * 2]).unwrap();
                 if !samples.is_empty() {
@@ -703,17 +695,26 @@ mod tests {
                         .flat_map(|sample| sample.to_le_bytes())
                         .collect();
                     producer
-                        .write(&moq_audio::Frame::new(data.into(), timestamp))
+                        .write(&moq_audio::Frame::new(timestamp, data.into()))
                         .unwrap();
                 }
             }
 
-            let frame = tokio::time::timeout(Duration::from_secs(1), reader.read())
-                .await
-                .expect("audio packet")
-                .unwrap()
-                .expect("published frame");
-            assert_eq!(frame.timestamp.as_micros(), u128::from(epoch_us));
+            let frame = tokio::time::timeout(Duration::from_secs(1), async {
+                use moq_mux::container::Read;
+                let mut boundary = epoch_us == 1_000_000;
+                loop {
+                    match reader.read().await.unwrap().expect("published audio") {
+                        Read::End { .. } => boundary = true,
+                        Read::Frame { frame, .. } if boundary => break frame,
+                        Read::Frame { .. } => continue, // Previous epoch's remaining packets.
+                        event => panic!("unexpected audio event: {event:?}"),
+                    }
+                }
+            })
+            .await
+            .expect("first audio packet of this epoch");
+            assert_eq!(frame.timestamp, first);
         }
     }
 

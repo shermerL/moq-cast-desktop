@@ -6,6 +6,7 @@ on:
       - main
       - dev
     paths:
+      - ".github/scripts/check-ci-moq-source.py"
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
       - "shared/vendor/mdns-sd/**"
@@ -27,6 +28,7 @@ on:
       - ".github/workflows/linux-appimage.yml"
   pull_request:
     paths:
+      - ".github/scripts/check-ci-moq-source.py"
       - ".github/scripts/prepare-ci-moq-source.py"
       - "linux/**"
       - "shared/vendor/mdns-sd/**"
@@ -61,6 +63,8 @@ jobs:
         with:
           toolchain: 1.95.0
           components: clippy,rustfmt
+      - name: Check nested MoQ workspace source resolution
+        run: python3 .github/scripts/check-ci-moq-source.py
       - name: Verify shared LAN state policy
         shell: bash
         working-directory: shared/lan-state
@@ -181,66 +185,57 @@ jobs:
         working-directory: linux
         run: cargo test --locked --features codec-check --bin moqcast-codec-check
 
-      - name: Test Linux capture source policy
+      - name: Test vendored video capture and software codecs
         working-directory: linux
+        shell: bash
         run: |
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::tests::linux_application_capture_is_refused_without_opening_a_backend -- --exact --list |
-            grep -Fq 'capture::tests::linux_application_capture_is_refused_without_opening_a_backend: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::tests::linux_application_capture_is_refused_without_opening_a_backend -- --exact
+          set -eo pipefail
+          # libtest exits successfully even when a filter matches nothing.
+          video_tests() {
+            local required=$1
+            shift
+            cargo test --locked -p moq-video --lib "${features[@]}" -- --color never --format pretty "$@" |
+              tee "$RUNNER_TEMP/video-tests.log"
+            grep -Fx "test $required ... ok" "$RUNNER_TEMP/video-tests.log"
+          }
 
-      - name: Verify software encoder catalog profiles
-        working-directory: linux
-        run: |
-          test_name=encode::producer::tests::software_formats_publish_the_probed_rendition
-          cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact --list |
-            grep -Fx "$test_name: test"
-          cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact
-          cargo test --locked -p moq-video --features software-codecs --lib software::tests
-          cargo test --locked -p moq-video --features software-codecs --lib decode::backend::vpx::tests
-          test_name=decode::decoder::tests::av1_software_decoder_matches_build_features
-          cargo test --locked -p moq-video --features software-codecs --lib "$test_name" -- --exact
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib "$test_name" -- --exact
-      - name: Test vendored video capture lifecycle and sizing
-        working-directory: linux
-        run: |
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::cleanup::tests -- --list |
-            grep -Fq 'capture::cleanup::tests::source_loss_remains_terminal_when_demand_idle_wins: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::cleanup::tests
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::pipewire::tests -- --list |
-            grep -Fq 'capture::pipewire::tests::negotiated_nv12_color_overrides_size_inference: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::pipewire::tests
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib encode::producer::tests -- --list |
-            grep -Fq 'encode::producer::tests::recoverable_capture_end_reopens_but_source_error_is_terminal: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib encode::producer::tests -- --list |
-            grep -Fq 'encode::producer::tests::maximum_output_size_preserves_source_geometry: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib encode::producer::tests -- --list |
-            grep -Fq 'encode::producer::tests::sticky_capture_failure_prevents_reopen_after_demand_idle: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib encode::producer::tests
+          exact() {
+            video_tests "$1" --exact "$1"
+          }
 
-      - name: Test vendored X11 capture state and pixels
-        working-directory: linux
-        run: |
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::x11::tests -- --list |
-            grep -Fq 'capture::x11::tests::rgb_reuses_storage_and_overwrites_the_previous_frame: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::x11::tests
+          av1=decode::decoder::tests::av1_software_decoder_matches_build_features
+          features=(--features software-codecs)
+          exact encode::publisher::tests::software_formats_publish_the_probed_rendition
+          video_tests software::tests::av1_uses_declared_matrix_and_range software::tests
+          video_tests decode::backend::vpx::tests::every_picture_matches_the_reference decode::backend::vpx::tests
+          exact "$av1"
+
+          features=(--no-default-features --features capture,nvidia,openh264,pipewire)
+          exact "$av1"
+          exact capture::tests::linux_application_capture_is_refused_without_opening_a_backend
+          video_tests capture::cleanup::tests::source_loss_remains_terminal_when_demand_idle_wins capture::cleanup::tests
+          video_tests capture::pipewire::tests::negotiated_nv12_color_overrides_size_inference capture::pipewire::tests
+          video_tests encode::producer::tests::a_discontinuity_marks_the_break_once encode::producer::tests
+          exact encode::capture::tests::a_single_track_is_bounded_without_upscaling
+          video_tests encode::publisher::tests::h264_roundtrip_publishes_avc3 encode::publisher::tests
+          video_tests encode::capture::tests::clock::a_device_clock_restart_continues_forward encode::capture::tests::clock
+          exact encode::capture::tests::publish::a_read_error_ends_capture_without_reopening
+          exact encode::capture::tests::publish::sticky_capture_failure_prevents_reopen_after_demand_idle
+          exact encode::capture::tests::publish::an_unwatched_capture_keeps_its_past
+          video_tests capture::x11::tests::rgb_reuses_storage_and_overwrites_the_previous_frame capture::x11::tests
+          video_tests capture::channel::tests::native_timestamps_reanchor_when_the_device_clock_restarts capture::channel::tests
+          exact capture::pipewire::camera::tests::listing_puts_pipewire_first_and_hides_the_v4l2_paths_it_fronts
+          exact capture::v4l2::tests::only_devices_offering_a_converted_format_are_cameras
 
       - name: Measure X11 RGB buffer reuse
         if: matrix.variant == 'linux-x86_64-ubuntu24.04-glibc2.39'
         working-directory: linux
-        run: cargo test --locked --release -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::x11::tests::x11_rgb_workload -- --exact --ignored --nocapture
-
-      - name: Test vendored capture clocks and camera enumeration
-        working-directory: linux
+        shell: bash
         run: |
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::channel::tests -- --list |
-            grep -Fq 'capture::channel::tests::native_timestamps_reanchor_when_the_device_clock_restarts: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::channel::tests
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::pipewire::camera::tests::listing_hides_only_v4l2_paths_already_enumerated -- --exact --list |
-            grep -Fq 'capture::pipewire::camera::tests::listing_hides_only_v4l2_paths_already_enumerated: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::pipewire::camera::tests::listing_hides_only_v4l2_paths_already_enumerated -- --exact
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::v4l2::tests::only_devices_offering_a_converted_format_are_cameras -- --exact --list |
-            grep -Fq 'capture::v4l2::tests::only_devices_offering_a_converted_format_are_cameras: test'
-          cargo test --locked -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::v4l2::tests::only_devices_offering_a_converted_format_are_cameras -- --exact
+          set -eo pipefail
+          cargo test --locked --release -p moq-video --no-default-features --features capture,nvidia,openh264,pipewire --lib capture::x11::tests::x11_rgb_workload -- --exact --ignored --nocapture --color never |
+            tee "$RUNNER_TEMP/x11-rgb.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/x11-rgb.log"
 
       - name: Build AppImage
         working-directory: linux

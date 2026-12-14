@@ -116,6 +116,44 @@ impl RateConverter {
 mod tests {
     use super::RateConverter;
 
+    fn stereo_signal(frames: usize, rate: u32) -> Vec<f32> {
+        (0..frames)
+            .flat_map(|frame| {
+                let phase = std::f32::consts::TAU * 440.0 * frame as f32 / rate as f32;
+                [0.25 * phase.sin(), 0.0]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn packet_boundaries_do_not_change_samples_or_repeat_delay_trimming() {
+        for rate in [44_100, 96_000] {
+            let chunk = rate as usize / 100;
+            let input = stereo_signal(chunk * 12 + chunk / 2, rate);
+            let mut batched = RateConverter::new(rate, 48_000, 2, chunk).unwrap();
+            let expected = batched.process(&input).unwrap();
+            let mut fragmented = RateConverter::new(rate, 48_000, 2, chunk).unwrap();
+            let mut actual = Vec::new();
+            for packet in input.chunks(74) {
+                actual.extend(fragmented.process(packet).unwrap());
+            }
+            assert_eq!(actual, expected, "rate={rate}");
+            assert_eq!(fragmented.pending, batched.pending);
+            assert_eq!(fragmented.skip, 0);
+        }
+    }
+
+    #[test]
+    fn stereo_levels_are_not_swapped_or_remixed() {
+        let mut converter = RateConverter::new(44_100, 48_000, 2, 441).unwrap();
+        let input: Vec<_> = (0..441 * 12).flat_map(|_| [0.25, -0.5]).collect();
+        let output = converter.process(&input).unwrap();
+        for frame in output[output.len() - 960..].chunks_exact(2) {
+            assert!((frame[0] - 0.25).abs() < 0.001);
+            assert!((frame[1] + 0.5).abs() < 0.001);
+        }
+    }
+
     #[test]
     fn converts_44100_stereo_and_resets_without_old_samples() {
         let mut converter = RateConverter::new(44_100, 48_000, 2, 441).unwrap();

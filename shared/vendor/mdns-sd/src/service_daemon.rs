@@ -31,7 +31,6 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, error, trace};
 use crate::{
-    current_time_millis,
     dns_cache::{DnsCache, IpType},
     dns_parser::{
         ip_address_rr_type, max_pkt_absolute, DnsAddress, DnsEntryExt, DnsIncoming, DnsNSec,
@@ -48,16 +47,18 @@ use crate::{
 };
 use flume::{bounded, Sender, TrySendError};
 use if_addrs::{IfAddr, Interface};
-use mio::{event::Source, net::UdpSocket as MioUdpSocket, Interest, Poll, Registry, Token};
+use mio::{event::Source, net::UdpSocket as MioUdpSocket, Interest, Poll, Registry, Token, Waker};
 use socket2::Domain;
 use socket_pktinfo::PktInfoUdpSocket;
 use std::{
     cmp::{self, Reverse},
-    collections::{hash_map::Entry, BinaryHeap, HashMap, HashSet},
+    collections::{BTreeMap, BinaryHeap, HashMap, HashSet},
     fmt, io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket},
-    str, thread,
-    time::Duration,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
+    str,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant, SystemTime},
     vec,
 };
 
@@ -81,7 +82,11 @@ pub const MDNS_PORT: u16 = 5353;
 
 const GROUP_ADDR_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const GROUP_ADDR_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
-const LOOPBACK_V4: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 1);
+/// Capacity of event channels returned by `browse`, `browse_cache`, and `resolve_hostname`.
+///
+/// flume does not preallocate, so unused capacity has no cost. If a receiver falls too far
+/// behind and the channel fills, the subscription is closed (see those APIs).
+const EVENT_CHANNEL_CAPACITY: usize = 1000;
 
 /// The first fast-path follow-up resolve query fires this soon after an
 /// instance is found via PTR. Subsequent tries back off exponentially
@@ -133,6 +138,11 @@ const SHARED_RESPONSE_DELAY_MAX_MILLIS: u64 = 50;
 const INITIAL_QUERY_DELAY_MIN_MILLIS: u64 = 10;
 const INITIAL_QUERY_DELAY_MAX_MILLIS: u64 = 50;
 
+/// The smallest gap between the wall clock and `Instant` that is taken as the
+/// system having slept. Smaller gaps are left alone: they are within the
+/// drift between the two clocks, and too short to matter for record TTLs.
+const SLEEP_DETECTION_THRESHOLD: Duration = Duration::from_secs(2);
+
 /// Response status code for the service `unregister` call.
 #[derive(Debug)]
 pub enum UnregisterStatus {
@@ -146,11 +156,150 @@ pub enum UnregisterStatus {
 #[derive(Debug, PartialEq, Clone, Eq)]
 #[non_exhaustive]
 pub enum DaemonStatus {
-    /// The daemon is running as normal.
-    Running,
+    /// The daemon is running, with at least one of its IPv4 and IPv6 sockets bound.
+    Running(RunningState),
 
     /// The daemon has been shutdown.
     Shutdown,
+}
+
+/// A snapshot of the local setup of a running daemon: its multicast sockets
+/// and the interfaces it uses.
+///
+/// It only covers the daemon's own setup, as of when the daemon handled the
+/// [`status`](ServiceDaemon::status) request. It does not tell whether packets
+/// get delivered, or whether any service can be found or resolved.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[non_exhaustive]
+pub struct RunningState {
+    ipv4_socket: SocketState,
+    ipv6_socket: SocketState,
+    enabled_intfs: Vec<EnabledIntf>,
+}
+
+impl RunningState {
+    /// The state of the IPv4 multicast socket.
+    pub fn ipv4_socket(&self) -> &SocketState {
+        &self.ipv4_socket
+    }
+
+    /// The state of the IPv6 multicast socket.
+    pub fn ipv6_socket(&self) -> &SocketState {
+        &self.ipv6_socket
+    }
+
+    /// The enabled interfaces the daemon uses, ordered by interface index.
+    ///
+    /// An interface is listed once the daemon has tried to join the multicast
+    /// group on it for at least one IP version, whether or not that worked.
+    /// Interfaces disabled with [`disable_interface`](ServiceDaemon::disable_interface)
+    /// are not listed, nor are addresses of an IP version whose socket is not
+    /// bound.
+    ///
+    /// Interfaces are checked periodically (see
+    /// [`set_ip_check_interval`](ServiceDaemon::set_ip_check_interval)), so a
+    /// newly added address may only show up after the next check.
+    pub fn enabled_intfs(&self) -> &[EnabledIntf] {
+        &self.enabled_intfs
+    }
+}
+
+/// The state of the multicast socket of one IP version.
+///
+/// Sockets are only set up when the daemon starts, so this does not change
+/// while it runs.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[non_exhaustive]
+pub struct SocketState {
+    bind_error: Option<String>,
+}
+
+impl SocketState {
+    fn new(sock: &Result<MyUdpSocket>) -> Self {
+        Self {
+            bind_error: sock.as_ref().err().map(|e| e.to_string()),
+        }
+    }
+
+    /// Whether the multicast socket was bound successfully.
+    pub fn is_bound(&self) -> bool {
+        self.bind_error.is_none()
+    }
+
+    /// The error from setting up the multicast socket, if it failed.
+    pub fn bind_error(&self) -> Option<&str> {
+        self.bind_error.as_deref()
+    }
+}
+
+/// A network interface enabled in the daemon.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[non_exhaustive]
+pub struct EnabledIntf {
+    name: String,
+    index: u32,
+    ipv4: Option<Membership>,
+    ipv6: Option<Membership>,
+}
+
+impl EnabledIntf {
+    /// The name of the interface.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The index of the interface assigned by the OS.
+    pub fn index(&self) -> u32 {
+        self.index
+    }
+
+    /// The IPv4 multicast membership on this interface, or `None` if the
+    /// daemon has no IPv4 address on it.
+    pub fn ipv4(&self) -> Option<&Membership> {
+        self.ipv4.as_ref()
+    }
+
+    /// The IPv6 multicast membership on this interface, or `None` if the
+    /// daemon has no IPv6 address on it.
+    pub fn ipv6(&self) -> Option<&Membership> {
+        self.ipv6.as_ref()
+    }
+}
+
+/// The multicast group membership of one IP version on an interface.
+///
+/// The membership is per interface and IP version: all addresses of that
+/// version on the interface share it.
+#[derive(Debug, PartialEq, Clone, Eq)]
+#[non_exhaustive]
+pub struct Membership {
+    addrs: Vec<IpAddr>,
+    join_error: Option<String>,
+}
+
+impl Membership {
+    /// The addresses of this IP version on the interface, sorted by their
+    /// numeric value, not in any order of preference.
+    pub fn addrs(&self) -> &[IpAddr] {
+        &self.addrs
+    }
+
+    /// Whether the interface has joined the mDNS multicast group.
+    pub fn is_joined(&self) -> bool {
+        self.join_error.is_none()
+    }
+
+    /// The error from the last attempt to join the multicast group, if it
+    /// failed.
+    ///
+    /// The daemon retries at its next IP check (see
+    /// [`set_ip_check_interval`](ServiceDaemon::set_ip_check_interval)). With IP
+    /// checks disabled, it only retries when
+    /// [`enable_interface`](ServiceDaemon::enable_interface) or
+    /// [`disable_interface`](ServiceDaemon::disable_interface) is called.
+    pub fn join_error(&self) -> Option<&str> {
+        self.join_error.as_deref()
+    }
 }
 
 /// Different counters included in the metrics.
@@ -279,7 +428,9 @@ pub type Metrics = HashMap<String, i64>;
 
 const IPV4_SOCK_EVENT_KEY: usize = 4; // Pick a key just to indicate IPv4.
 const IPV6_SOCK_EVENT_KEY: usize = 6; // Pick a key just to indicate IPv6.
-const SIGNAL_SOCK_EVENT_KEY: usize = usize::MAX - 1; // avoid to overlap with zc.poll_ids
+/// Token for the single `mio::Waker` registered with the daemon `Poll`.
+/// Distinct from the IPv4 and IPv6 socket tokens.
+const WAKER_EVENT_KEY: usize = usize::MAX - 1;
 
 /// A daemon thread for mDNS
 ///
@@ -289,12 +440,31 @@ pub struct ServiceDaemon {
     /// Sender handle of the channel to the daemon.
     sender: Sender<Command>,
 
-    /// Send to this addr to signal that a `Command` is coming.
+    /// Wakes the daemon `Poll` after a command is queued.
     ///
-    /// The daemon listens on this addr together with other mDNS sockets,
-    /// to avoid busy polling the flume channel. If there is a way to poll
-    /// the channel and mDNS sockets together, then this can be removed.
-    signal_addr: SocketAddr,
+    /// Cloned handles share this one `Waker`. mio allows only one `Waker`
+    /// per `Poll`, and the daemon thread keeps its own `Arc` clone so the
+    /// registration stays alive for the life of the event loop.
+    waker: Arc<Waker>,
+}
+
+/// Enqueue `cmd`, then wake the poller.
+///
+/// The wake is not a command count: mio may coalesce many `wake` calls into
+/// one event. A failed enqueue does not wake. If `wake` fails after a
+/// successful enqueue, the command stays queued and this returns the wake
+/// error rather than pretending the command was never accepted.
+fn enqueue_and_wake(sender: &Sender<Command>, waker: &Waker, cmd: Command) -> Result<()> {
+    sender.try_send(cmd).map_err(|e| match e {
+        TrySendError::Full(_) => Error::Again,
+        TrySendError::Disconnected(_) => Error::DaemonShutdown,
+    })?;
+
+    waker
+        .wake()
+        .map_err(|e| e_fmt!("failed to wake daemon: {e}"))?;
+
+    Ok(())
 }
 
 impl ServiceDaemon {
@@ -309,10 +479,11 @@ impl ServiceDaemon {
     /// Returns [`Error::Msg`] if the daemon cannot be initialized. This wraps an
     /// underlying OS-level failure.
     ///
-    /// Note that this constructor does not open the mDNS multicast sockets — those
-    /// are opened lazily by the daemon thread once it starts, so platform issues
-    /// such as "multicast not permitted" are surfaced later via [`DaemonEvent`] from
-    /// [`monitor`](Self::monitor) rather than here.
+    /// This includes failing to set up both the IPv4 and the IPv6 multicast
+    /// sockets, e.g. when the port is held by another process without
+    /// `SO_REUSEADDR`. If only one of them fails, e.g. on a host without IPv6,
+    /// the daemon still runs, and [`status`](Self::status) tells which one
+    /// is bound.
     pub fn new() -> Result<Self> {
         Self::new_with_port(MDNS_PORT)
     }
@@ -343,76 +514,50 @@ impl ServiceDaemon {
     /// # Errors
     ///
     /// See [`new`](Self::new) for the set of OS-level failures that may surface
-    /// here. Note that `port` is *not* validated against the kernel until the
-    /// daemon thread tries to bind the mDNS sockets, so an unusable `port`
-    /// (e.g., already in use, requires elevated privileges) will not be
-    /// reported by this constructor — listen for such failures via
-    /// [`monitor`](Self::monitor).
+    /// here, including failing to bind both multicast sockets to `port`.
     pub fn new_with_port(port: u16) -> Result<Self> {
-        // Use port 0 to allow the system assign a random available port,
-        // no need for a pre-defined port number.
-        let signal_addr = SocketAddrV4::new(LOOPBACK_V4, 0);
-
-        let signal_sock = UdpSocket::bind(signal_addr)
-            .map_err(|e| e_fmt!("failed to create signal_sock for daemon: {}", e))?;
-
-        // Get the socket with the OS chosen port
-        let signal_addr = signal_sock
-            .local_addr()
-            .map_err(|e| e_fmt!("failed to get signal sock addr: {}", e))?;
-
-        // Must be nonblocking so we can listen to it together with mDNS sockets.
-        signal_sock
-            .set_nonblocking(true)
-            .map_err(|e| e_fmt!("failed to set nonblocking for signal socket: {}", e))?;
-
         let poller = Poll::new().map_err(|e| e_fmt!("failed to create mio Poll: {e}"))?;
+        // Created before the thread starts so a registration failure is
+        // reported here, and so a command queued during startup is already
+        // visible to the first `poll`.
+        let waker = Arc::new(
+            Waker::new(poller.registry(), Token(WAKER_EVENT_KEY))
+                .map_err(|e| e_fmt!("failed to create mio Waker: {e}"))?,
+        );
 
         let (sender, receiver) = bounded(100);
 
-        // Spawn the daemon thread
-        let mio_sock = MioUdpSocket::from_std(signal_sock);
+        // Created and registered here rather than in the daemon thread, so that
+        // a daemon without any multicast socket is reported to the caller.
+        let mut sockets = MulticastSockets::new(port);
+        if let (Err(e4), Err(e6)) = (&sockets.ipv4, &sockets.ipv6) {
+            return Err(e_fmt!(
+                "no mDNS socket on port {port}: IPv4: {e4}; IPv6: {e6}"
+            ));
+        }
+        sockets.register(poller.registry())?;
+
         let cmd_sender = sender.clone();
+        let thread_waker = waker.clone();
         thread::Builder::new()
             .name("mDNS_daemon".to_string())
             .spawn(move || {
-                Self::daemon_thread(mio_sock, poller, receiver, port, cmd_sender, signal_addr)
+                let zc = Zeroconf::new(thread_waker, poller, sockets, port, cmd_sender);
+                Self::daemon_thread(zc, receiver)
             })
             .map_err(|e| e_fmt!("thread builder failed to spawn: {}", e))?;
 
-        Ok(Self {
-            sender,
-            signal_addr,
-        })
+        Ok(Self { sender, waker })
     }
 
-    /// Sends `cmd` to the daemon via its channel, and sends a signal
-    /// to its sock addr to notify.
+    /// Enqueues `cmd`, then wakes the daemon poller.
+    ///
+    /// Wakeups are coalesced, so the command queue is what gets processed.
+    /// `wake` runs only after a successful enqueue. A later `wake` error does
+    /// not mean the command was rejected: it is already queued and can still
+    /// run on the next poll.
     fn send_cmd(&self, cmd: Command) -> Result<()> {
-        let cmd_name = cmd.to_string();
-
-        // First, send to the flume channel.
-        self.sender.try_send(cmd).map_err(|e| match e {
-            TrySendError::Full(_) => Error::Again,
-            TrySendError::Disconnected(_) => Error::DaemonShutdown,
-        })?;
-
-        // Second, send a signal to notify the daemon.
-        let addr = SocketAddrV4::new(LOOPBACK_V4, 0);
-        let socket = UdpSocket::bind(addr)
-            .map_err(|e| e_fmt!("Failed to create socket to send signal: {}", e))?;
-        socket
-            .send_to(cmd_name.as_bytes(), self.signal_addr)
-            .map_err(|e| {
-                e_fmt!(
-                    "signal socket send_to {} ({}) failed: {}",
-                    self.signal_addr,
-                    cmd_name,
-                    e
-                )
-            })?;
-
-        Ok(())
+        enqueue_and_wake(&self.sender, &self.waker, cmd)
     }
 
     /// Starts browsing for a specific service type.
@@ -426,6 +571,9 @@ impl ServiceDaemon {
     /// When a new instance is found, the daemon automatically tries to resolve, i.e.
     /// finding more details, i.e. SRV records and TXT records.
     ///
+    /// The subscription ends if the event channel is full (e.g. the receiver
+    /// falls too far behind).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Msg`] if `service_type` does not end with
@@ -437,7 +585,7 @@ impl ServiceDaemon {
     pub fn browse(&self, service_type: &str) -> Result<Receiver<ServiceEvent>> {
         check_domain_suffix(service_type)?;
 
-        let (resp_s, resp_r) = bounded(10);
+        let (resp_s, resp_r) = bounded(EVENT_CHANNEL_CAPACITY);
         self.send_cmd(Command::Browse(service_type.to_string(), 1, false, resp_s))?;
         Ok(resp_r)
     }
@@ -451,13 +599,16 @@ impl ServiceDaemon {
     ///
     /// See [accept_unsolicited](Self::accept_unsolicited) if you want to do cache-only browsing.
     ///
+    /// The subscription ends if the event channel is full (e.g. the receiver
+    /// falls too far behind).
+    ///
     /// # Errors
     ///
     /// Same error conditions as [`browse`](Self::browse).
     pub fn browse_cache(&self, service_type: &str) -> Result<Receiver<ServiceEvent>> {
         check_domain_suffix(service_type)?;
 
-        let (resp_s, resp_r) = bounded(10);
+        let (resp_s, resp_r) = bounded(EVENT_CHANNEL_CAPACITY);
         self.send_cmd(Command::Browse(service_type.to_string(), 1, true, resp_s))?;
         Ok(resp_r)
     }
@@ -481,6 +632,9 @@ impl ServiceDaemon {
     ///
     /// The `timeout` is specified in milliseconds.
     ///
+    /// The subscription ends if the event channel is full (e.g. the receiver
+    /// falls too far behind).
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Msg`] if:
@@ -498,7 +652,7 @@ impl ServiceDaemon {
         timeout: Option<u64>,
     ) -> Result<Receiver<HostnameResolutionEvent>> {
         check_hostname(hostname)?;
-        let (resp_s, resp_r) = bounded(10);
+        let (resp_s, resp_r) = bounded(EVENT_CHANNEL_CAPACITY);
         self.send_cmd(Command::ResolveHostname(
             hostname.to_string(),
             1,
@@ -588,6 +742,11 @@ impl ServiceDaemon {
     }
 
     /// Returns the status of the daemon.
+    ///
+    /// The status is a snapshot, as of when the daemon handled the request.
+    /// While running, it tells which of the IPv4 and IPv6 multicast sockets
+    /// are bound, and which interfaces have joined the multicast group, see
+    /// [`RunningState`].
     ///
     /// # Errors
     ///
@@ -828,16 +987,7 @@ impl ServiceDaemon {
         self.send_cmd(Command::Verify(instance_fullname, timeout))
     }
 
-    fn daemon_thread(
-        signal_sock: MioUdpSocket,
-        poller: Poll,
-        receiver: Receiver<Command>,
-        port: u16,
-        cmd_sender: Sender<Command>,
-        signal_addr: SocketAddr,
-    ) {
-        let mut zc = Zeroconf::new(signal_sock, poller, port, cmd_sender, signal_addr);
-
+    fn daemon_thread(mut zc: Zeroconf, receiver: Receiver<Command>) {
         if let Some(cmd) = zc.run(receiver) {
             match cmd {
                 Command::Exit(resp_s) => {
@@ -947,21 +1097,20 @@ fn new_socket(addr: SocketAddr, non_block: bool) -> Result<PktInfoUdpSocket> {
     fd.bind(&addr.into())
         .map_err(|e| e_fmt!("socket bind to {} failed: {}", &addr, e))?;
 
-    trace!("new socket bind to {}", &addr);
+    trace!("new socket bind to {}", addr);
     Ok(fd)
 }
 
-/// Specify a UNIX timestamp in millis to run `command` for the next time.
+/// Specify when to run `command` for the next time.
 struct ReRun {
-    /// UNIX timestamp in millis.
-    next_time: u64,
+    next_time: Instant,
     command: Command,
 }
 
 /// A query response deferred per RFC 6762 §6 (shared response).
 struct DelayedResponse {
-    /// UNIX timestamp in millis at which to send `out`.
-    next_time: u64,
+    /// When to send `out`.
+    next_time: Instant,
     out: DnsOutgoing,
     if_index: u32,
     is_ipv4: bool,
@@ -1152,7 +1301,7 @@ struct Zeroconf {
     ///
     /// The timestamps are set at the future timestamp when the command should timeout.
     /// `hostname` is case-insensitive and stored in lowercase.
-    hostname_resolvers: HashMap<String, (Sender<HostnameResolutionEvent>, Option<u64>)>, // <hostname, (channel::sender, UNIX timestamp in millis)>
+    hostname_resolvers: HashMap<String, (Sender<HostnameResolutionEvent>, Option<Instant>)>, // <hostname, (channel::sender, timeout)>
 
     /// All repeating transmissions.
     retransmissions: Vec<ReRun>,
@@ -1174,6 +1323,9 @@ struct Zeroconf {
     /// Interval in millis to check IP address changes.
     ip_check_interval: u64,
 
+    /// When to run the next IP check. `None` when IP checks are disabled.
+    next_ip_check: Option<Instant>,
+
     /// All max packet size selections called to the daemon, in call order.
     /// For an interface matched by more than one, the last one wins.
     max_packet_sizes: Vec<MaxPacketSizeSelection>,
@@ -1181,17 +1333,22 @@ struct Zeroconf {
     /// All interface selections called to the daemon.
     if_selections: Vec<IfSelection>,
 
-    /// Socket for signaling.
-    signal_sock: MioUdpSocket,
-
     /// Timestamps marking where we need another iteration of the run loop,
     /// to react to events like retransmissions, cache refreshes, interface IP address changes, etc.
     ///
     /// When the run loop goes through a single iteration, it will
     /// set its timeout to the earliest timer in this list.
-    timers: BinaryHeap<Reverse<u64>>,
+    timers: BinaryHeap<Reverse<Instant>>,
 
-    status: DaemonStatus,
+    /// Outcome of setting up the IPv4 multicast socket.
+    ipv4_socket_state: SocketState,
+
+    /// Outcome of setting up the IPv6 multicast socket.
+    ipv6_socket_state: SocketState,
+
+    /// Interface addresses not recorded in `my_intfs` because joining the
+    /// multicast group failed. Retried at the next IP check.
+    join_failures: JoinFailures,
 
     /// Service instances that are pending for resolving SRV and TXT.
     pending_resolves: HashSet<String>,
@@ -1209,10 +1366,28 @@ struct Zeroconf {
 
     cmd_sender: Sender<Command>,
 
-    signal_addr: SocketAddr,
+    /// Same `Waker` the public handles use. Kept here so it outlives those
+    /// handles and stays registered for the whole event loop.
+    waker: Arc<Waker>,
 
     #[cfg(test)]
     test_down_interfaces: HashSet<String>,
+}
+
+/// Joins the IPv4 mDNS group on the interface that has `ip`.
+///
+/// The kernel picks the interface by address, so interfaces sharing an address
+/// (e.g. the `bridge1NN` and `vmenetN` pairs of VMs on macOS) share one membership.
+/// Joining it again fails with `AddrInUse`, which only means this socket already
+/// holds it, so that is treated as success.
+fn join_multicast_v4(my_sock: &PktInfoUdpSocket, ip: &Ipv4Addr) -> io::Result<()> {
+    match my_sock.join_multicast_v4(&GROUP_ADDR_V4, ip) {
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+            debug!("multicast group V4 already joined on addr {ip}");
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Join the multicast group for the given interface.
@@ -1222,8 +1397,7 @@ fn join_multicast_group(my_sock: &PktInfoUdpSocket, intf: &Interface) -> Result<
         IpAddr::V4(ip) => {
             // Join mDNS group to receive packets.
             debug!("join multicast group V4 on {} addr {ip}", intf.name);
-            my_sock
-                .join_multicast_v4(&GROUP_ADDR_V4, ip)
+            join_multicast_v4(my_sock, ip)
                 .map_err(|e| e_fmt!("PKT join multicast group on addr {}: {}", intf_ip, e))?;
         }
         IpAddr::V6(ip) => {
@@ -1241,13 +1415,167 @@ fn join_multicast_group(my_sock: &PktInfoUdpSocket, intf: &Interface) -> Result<
     Ok(())
 }
 
+/// A failed attempt to join the multicast group on an interface, for one IP version.
+struct JoinFailure {
+    /// The name of the interface.
+    name: String,
+
+    /// The addresses of that IP version not recorded because of the failure.
+    addrs: HashSet<IfAddr>,
+
+    /// The error from the last attempt.
+    error: String,
+}
+
+/// Failed joins, keyed by interface index and whether the IP version is IPv4.
+type JoinFailures = HashMap<(u32, bool), JoinFailure>;
+
+/// Records the address of `intf` in `my_intfs`, joining the multicast group first
+/// if its interface does not hold the membership yet.
+///
+/// The membership is per interface and per IP version, and is held as long as the
+/// interface has a recorded address of that version, as only a successful join
+/// records the first one. Joining again for another address would fail
+/// (`AddrInUse` on most platforms, `WSAEINVAL` on Windows), so that is skipped.
+///
+/// Returns `false`, recording nothing, if the address is already recorded or the
+/// join fails. A failed address is then retried by the next IP check or selection
+/// change, and kept in `join_failures` until it is recorded or gone.
+fn add_intf_addr(
+    my_intfs: &mut HashMap<u32, MyIntf>,
+    join_failures: &mut JoinFailures,
+    sock: &PktInfoUdpSocket,
+    intf: &Interface,
+) -> bool {
+    let if_index = intf.index.unwrap_or(0);
+    let my_intf = my_intfs.get(&if_index);
+
+    if my_intf.is_some_and(|v| v.addrs.contains(&intf.addr)) {
+        trace!("address {} on {} already exists", intf.ip(), intf.name);
+        return false;
+    }
+
+    let has_membership = my_intf.is_some_and(|v| {
+        if intf.ip().is_ipv4() {
+            v.next_ifaddr_v4().is_some()
+        } else {
+            v.next_ifaddr_v6().is_some()
+        }
+    });
+
+    let failure_key = (if_index, intf.ip().is_ipv4());
+
+    if !has_membership {
+        if let Err(e) = join_multicast_group(sock, intf) {
+            debug!("failed to join multicast on {}: {e}. Skipped.", intf.name);
+            let failure = join_failures
+                .entry(failure_key)
+                .or_insert_with(|| JoinFailure {
+                    name: intf.name.clone(),
+                    addrs: HashSet::new(),
+                    error: String::new(),
+                });
+            failure.addrs.insert(intf.addr.clone());
+            failure.error = e.to_string();
+            return false;
+        }
+    }
+
+    // The interface holds the membership of this IP version now. Its other
+    // addresses that failed before are recorded at the next IP check.
+    join_failures.remove(&failure_key);
+
+    my_intfs
+        .entry(if_index)
+        .and_modify(|v| {
+            v.addrs.insert(intf.addr.clone());
+        })
+        .or_insert_with(|| MyIntf {
+            name: intf.name.clone(),
+            index: if_index,
+            addrs: HashSet::from([intf.addr.clone()]),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        });
+
+    true
+}
+
+/// Creates a socket for sending and receiving multicast packets on `addr`.
+/// Works for both IPv4 and IPv6.
+///
+/// Failing to set the multicast TTL is only logged, since the socket still
+/// works with the OS default.
+fn new_multicast_socket(addr: SocketAddr) -> Result<MyUdpSocket> {
+    let sock = new_socket(addr, true)?;
+
+    // Per RFC 6762 section 11:
+    // "All Multicast DNS responses (including responses sent via unicast) SHOULD
+    // be sent with IP TTL set to 255."
+    // Here we set the TTL to 255 for multicast as we don't support unicast yet.
+    let ttl_result = match addr {
+        SocketAddr::V4(_) => sock.set_multicast_ttl_v4(255),
+        SocketAddr::V6(_) => sock.set_multicast_hops_v6(255),
+    };
+    if let Err(e) = ttl_result {
+        debug!("failed to set multicast TTL on {addr}: {e}");
+    }
+
+    // This clones the socket.
+    MyUdpSocket::new(sock).map_err(|e| e_fmt!("create MyUdpSocket for {}: {}", addr, e))
+}
+
+/// The IPv4 and IPv6 multicast sockets of a daemon, or why each failed.
+struct MulticastSockets {
+    ipv4: Result<MyUdpSocket>,
+    ipv6: Result<MyUdpSocket>,
+}
+
+impl MulticastSockets {
+    /// Creates both sockets on `port`. Either one may fail, e.g. on a host
+    /// without IPv6.
+    ///
+    /// Use the same socket for receiving and sending multicast packets.
+    /// Such socket has to bind to INADDR_ANY or IN6ADDR_ANY.
+    fn new(port: u16) -> Self {
+        let addr = SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), port);
+        let ipv4 = new_multicast_socket(addr.into());
+        if let Err(e) = &ipv4 {
+            debug!("failed to set up IPv4 socket: {e}");
+        }
+
+        let addr = SocketAddrV6::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), port, 0, 0);
+        let ipv6 = new_multicast_socket(addr.into());
+        if let Err(e) = &ipv6 {
+            debug!("failed to set up IPv6 socket: {e}");
+        }
+
+        Self { ipv4, ipv6 }
+    }
+
+    /// Registers the sockets that were set up with `registry`, for reading.
+    fn register(&mut self, registry: &Registry) -> Result<()> {
+        if let Ok(sock) = self.ipv4.as_mut() {
+            registry
+                .register(sock, Token(IPV4_SOCK_EVENT_KEY), Interest::READABLE)
+                .map_err(|e| e_fmt!("failed to register IPv4 socket with the poller: {e}"))?;
+        }
+        if let Ok(sock) = self.ipv6.as_mut() {
+            registry
+                .register(sock, Token(IPV6_SOCK_EVENT_KEY), Interest::READABLE)
+                .map_err(|e| e_fmt!("failed to register IPv6 socket with the poller: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
 impl Zeroconf {
     fn new(
-        signal_sock: MioUdpSocket,
+        waker: Arc<Waker>,
         poller: Poll,
+        sockets: MulticastSockets,
         port: u16,
         cmd_sender: Sender<Command>,
-        signal_addr: SocketAddr,
     ) -> Self {
         // Get interfaces.
         let my_ifaddrs = my_ip_interfaces(true);
@@ -1258,55 +1586,12 @@ impl Zeroconf {
         let mut my_intfs = HashMap::new();
         let mut dns_registry_map = HashMap::new();
 
-        // Use the same socket for receiving and sending multicast packets.
-        // Such socket has to bind to INADDR_ANY or IN6ADDR_ANY.
-        let mut ipv4_sock = None;
-        let addr = SocketAddrV4::new(Ipv4Addr::new(0, 0, 0, 0), port);
-        match new_socket(addr.into(), true) {
-            Ok(sock) => {
-                // Per RFC 6762 section 11:
-                // "All Multicast DNS responses (including responses sent via unicast) SHOULD
-                // be sent with IP TTL set to 255."
-                // Here we set the TTL to 255 for multicast as we don't support unicast yet.
-                sock.set_multicast_ttl_v4(255)
-                    .map_err(|e| e_fmt!("set set_multicast_ttl_v4 on addr: {}", e))
-                    .ok();
+        let mut join_failures = HashMap::new();
 
-                // This clones a socket.
-                ipv4_sock = match MyUdpSocket::new(sock) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        debug!("failed to create IPv4 MyUdpSocket: {e}");
-                        None
-                    }
-                };
-            }
-            // Per RFC 6762 section 11:}
-            Err(e) => debug!("failed to create IPv4 socket: {e}"),
-        }
-
-        let mut ipv6_sock = None;
-        let addr = SocketAddrV6::new(Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), port, 0, 0);
-        match new_socket(addr.into(), true) {
-            Ok(sock) => {
-                // Per RFC 6762 section 11:
-                // "All Multicast DNS responses (including responses sent via unicast) SHOULD
-                // be sent with IP TTL set to 255."
-                sock.set_multicast_hops_v6(255)
-                    .map_err(|e| e_fmt!("set set_multicast_hops_v6: {}", e))
-                    .ok();
-
-                // This clones the ipv6 socket.
-                ipv6_sock = match MyUdpSocket::new(sock) {
-                    Ok(s) => Some(s),
-                    Err(e) => {
-                        debug!("failed to create IPv6 MyUdpSocket: {e}");
-                        None
-                    }
-                };
-            }
-            Err(e) => debug!("failed to create IPv6 socket: {e}"),
-        }
+        let ipv4_socket_state = SocketState::new(&sockets.ipv4);
+        let ipv6_socket_state = SocketState::new(&sockets.ipv6);
+        let ipv4_sock = sockets.ipv4.ok();
+        let ipv6_sock = sockets.ipv6.ok();
 
         // Configure sockets to join multicast groups.
         for intf in my_ifaddrs {
@@ -1324,29 +1609,11 @@ impl Zeroconf {
                 continue;
             };
 
-            if let Err(e) = join_multicast_group(&sock.pktinfo, &intf) {
-                debug!("failed to join multicast: {}: {e}. Skipped.", &intf.ip());
+            if add_intf_addr(&mut my_intfs, &mut join_failures, &sock.pktinfo, &intf) {
+                dns_registry_map
+                    .entry(intf.index.unwrap_or(0))
+                    .or_insert_with(DnsRegistry::new);
             }
-
-            let if_index = intf.index.unwrap_or(0);
-
-            // Add this interface address if not already present.
-            dns_registry_map
-                .entry(if_index)
-                .or_insert_with(DnsRegistry::new);
-
-            my_intfs
-                .entry(if_index)
-                .and_modify(|v: &mut MyIntf| {
-                    v.addrs.insert(intf.addr.clone());
-                })
-                .or_insert(MyIntf {
-                    name: intf.name.clone(),
-                    index: if_index,
-                    addrs: HashSet::from([intf.addr]),
-                    max_packet_size_v4: MAX_PKT_DEFAULT,
-                    max_packet_size_v6: MAX_PKT_DEFAULT,
-                });
         }
 
         let monitors = Vec::new();
@@ -1357,8 +1624,6 @@ impl Zeroconf {
 
         // Enable everything, including loopback interfaces.
         let if_selections = vec![];
-
-        let status = DaemonStatus::Running;
 
         Self {
             port,
@@ -1377,11 +1642,13 @@ impl Zeroconf {
             monitors,
             service_name_len_max,
             ip_check_interval,
+            next_ip_check: None,
             max_packet_sizes: Vec::new(),
             if_selections,
-            signal_sock,
             timers,
-            status,
+            ipv4_socket_state,
+            ipv6_socket_state,
+            join_failures,
             pending_resolves: HashSet::new(),
             resolved: HashSet::new(),
             multicast_loop_v4: true,
@@ -1389,37 +1656,119 @@ impl Zeroconf {
             accept_unsolicited: false,
             include_apple_p2p: false,
             cmd_sender,
-            signal_addr,
+            waker,
 
             #[cfg(test)]
             test_down_interfaces: HashSet::new(),
         }
     }
 
-    /// Send a Command into the daemon channel and poke the signal socket to wake the poll loop.
+    /// Send a command into the daemon channel and wake the poll loop.
+    ///
+    /// Callers inside the command-drain loop would observe the command on
+    /// the next `try_recv`, but this also runs after that drain (for example
+    /// while sending a delayed response). Skipping the wake would leave the
+    /// command queued until some later socket event or timer.
     fn send_cmd_to_self(&self, cmd: Command) -> Result<()> {
-        let cmd_name = cmd.to_string();
+        enqueue_and_wake(&self.cmd_sender, &self.waker, cmd)
+    }
 
-        self.cmd_sender.try_send(cmd).map_err(|e| match e {
-            TrySendError::Full(_) => Error::Again,
-            TrySendError::Disconnected(_) => Error::DaemonShutdown,
-        })?;
+    fn clear_service_retransmissions(&mut self, ty_domain: &str) {
+        self.retransmissions
+            .retain(|r| !matches!(&r.command, Command::Browse(t, _, _, _) if t == ty_domain));
+    }
 
-        let addr = SocketAddrV4::new(LOOPBACK_V4, 0);
-        let socket = UdpSocket::bind(addr)
-            .map_err(|e| e_fmt!("Failed to create socket to send signal: {}", e))?;
-        socket
-            .send_to(cmd_name.as_bytes(), self.signal_addr)
-            .map_err(|e| {
-                e_fmt!(
-                    "signal socket send_to {} ({}) failed: {}",
-                    self.signal_addr,
-                    cmd_name,
-                    e
-                )
-            })?;
+    fn clear_hostname_retransmissions(&mut self, hostname: &str) {
+        let key = hostname.to_lowercase();
+        self.retransmissions.retain(|r| {
+            !matches!(
+                &r.command,
+                Command::ResolveHostname(h, _, _, _) if h.to_lowercase() == key
+            )
+        });
+    }
 
-        Ok(())
+    fn remove_service_subscription(&mut self, ty_domain: &str) -> Option<Sender<ServiceEvent>> {
+        let sender = self.service_queriers.remove(ty_domain);
+        self.clear_service_retransmissions(ty_domain);
+        sender
+    }
+
+    fn remove_hostname_subscription(
+        &mut self,
+        hostname: &str,
+    ) -> Option<(Sender<HostnameResolutionEvent>, Option<Instant>)> {
+        let key = hostname.to_lowercase();
+        let entry = self.hostname_resolvers.remove(&key);
+        self.clear_hostname_retransmissions(&key);
+        entry
+    }
+
+    fn service_live(&self, ty_domain: &str, sender: &Sender<ServiceEvent>) -> bool {
+        self.service_queriers
+            .get(ty_domain)
+            .is_some_and(|s| s.same_channel(sender))
+    }
+
+    fn hostname_live(&self, hostname: &str, sender: &Sender<HostnameResolutionEvent>) -> bool {
+        self.hostname_resolvers
+            .get(&hostname.to_lowercase())
+            .is_some_and(|(s, _)| s.same_channel(sender))
+    }
+
+    fn push_service(&mut self, ty_domain: &str, event: ServiceEvent) {
+        let Some(sender) = self.service_queriers.get(ty_domain).cloned() else {
+            return;
+        };
+        match sender.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                debug!(
+                    "subscription closed: event channel full for service type {}",
+                    ty_domain
+                );
+                self.remove_service_subscription(ty_domain);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.remove_service_subscription(ty_domain);
+            }
+        }
+    }
+
+    fn push_hostname(&mut self, hostname: &str, event: HostnameResolutionEvent) {
+        let key = hostname.to_lowercase();
+        let Some((sender, _)) = self.hostname_resolvers.get(&key).cloned() else {
+            return;
+        };
+        match sender.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                debug!(
+                    "subscription closed: event channel full for hostname {}",
+                    hostname
+                );
+                self.remove_hostname_subscription(&key);
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.remove_hostname_subscription(&key);
+            }
+        }
+    }
+
+    fn expire_hostname_resolvers(&mut self, now: Instant) {
+        let expired: Vec<String> = self
+            .hostname_resolvers
+            .iter()
+            .filter(|(_, (_, timeout))| timeout.map(|t| now >= t).unwrap_or(false))
+            .map(|(hostname, _)| hostname.clone())
+            .collect();
+        for hostname in expired {
+            trace!("hostname resolver timeout for {}", hostname);
+            if let Some((sender, _)) = self.remove_hostname_subscription(&hostname) {
+                let _ = sender.try_send(HostnameResolutionEvent::SearchTimeout(hostname.clone()));
+                let _ = sender.try_send(HostnameResolutionEvent::SearchStopped(hostname));
+            }
+        }
     }
 
     /// Clean up all resources before shutdown.
@@ -1437,7 +1786,7 @@ impl Zeroconf {
         let service_names: Vec<String> = self.my_services.keys().cloned().collect();
         for fullname in service_names {
             if let Some(info) = self.my_services.get(&fullname) {
-                debug!("Unregistering service during shutdown: {}", &fullname);
+                debug!("Unregistering service during shutdown: {}", fullname);
 
                 for intf in self.my_intfs.values() {
                     if let Some(sock) = self.ipv4_sock.as_ref() {
@@ -1455,10 +1804,10 @@ impl Zeroconf {
         // 2. Stop all browse operations
         let browse_types: Vec<String> = self.service_queriers.keys().cloned().collect();
         for ty_domain in browse_types {
-            debug!("Stopping browse during shutdown: {}", &ty_domain);
+            debug!("Stopping browse during shutdown: {}", ty_domain);
             if let Some(sender) = self.service_queriers.remove(&ty_domain) {
                 // Notify the client
-                if let Err(e) = sender.send(ServiceEvent::SearchStopped(ty_domain.clone())) {
+                if let Err(e) = sender.try_send(ServiceEvent::SearchStopped(ty_domain.clone())) {
                     debug!("Failed to send SearchStopped during shutdown: {}", e);
                 }
             }
@@ -1467,14 +1816,11 @@ impl Zeroconf {
         // 3. Stop all hostname resolution operations
         let hostnames: Vec<String> = self.hostname_resolvers.keys().cloned().collect();
         for hostname in hostnames {
-            debug!(
-                "Stopping hostname resolution during shutdown: {}",
-                &hostname
-            );
+            debug!("Stopping hostname resolution during shutdown: {}", hostname);
             if let Some((sender, _timeout)) = self.hostname_resolvers.remove(&hostname) {
                 // Notify the client
                 if let Err(e) =
-                    sender.send(HostnameResolutionEvent::SearchStopped(hostname.clone()))
+                    sender.try_send(HostnameResolutionEvent::SearchStopped(hostname.clone()))
                 {
                     debug!(
                         "Failed to send HostnameResolutionEvent::SearchStopped during shutdown: {}",
@@ -1502,60 +1848,27 @@ impl Zeroconf {
     /// 4. announce its registered services.
     /// 5. process retransmissions if any.
     fn run(&mut self, receiver: Receiver<Command>) -> Option<Command> {
-        // Add the daemon's signal socket to the poller.
-        if let Err(e) = self.poller.registry().register(
-            &mut self.signal_sock,
-            mio::Token(SIGNAL_SOCK_EVENT_KEY),
-            mio::Interest::READABLE,
-        ) {
-            debug!("failed to add signal socket to the poller: {}", e);
-            return None;
-        }
-
-        if let Some(sock) = self.ipv4_sock.as_mut() {
-            if let Err(e) = self.poller.registry().register(
-                sock,
-                mio::Token(IPV4_SOCK_EVENT_KEY),
-                mio::Interest::READABLE,
-            ) {
-                debug!("failed to register ipv4 socket: {}", e);
-                return None;
-            }
-        }
-
-        if let Some(sock) = self.ipv6_sock.as_mut() {
-            if let Err(e) = self.poller.registry().register(
-                sock,
-                mio::Token(IPV6_SOCK_EVENT_KEY),
-                mio::Interest::READABLE,
-            ) {
-                debug!("failed to register ipv6 socket: {}", e);
-                return None;
-            }
-        }
+        // The `Waker` and the sockets are already registered with this poller.
 
         // Setup timer for IP checks.
-        let mut next_ip_check = if self.ip_check_interval > 0 {
-            current_time_millis() + self.ip_check_interval
-        } else {
-            0
-        };
+        self.schedule_ip_check(Instant::now());
 
-        if next_ip_check > 0 {
-            self.add_timer(next_ip_check);
-        }
+        // Both clocks as of the previous iteration, to detect system sleep.
+        let mut last_now = Instant::now();
+        let mut last_wall_now = SystemTime::now();
 
         // Start the run loop.
 
         let mut events = mio::Events::with_capacity(1024);
         loop {
-            let now = current_time_millis();
+            let now = Instant::now();
 
             let earliest_timer = self.peek_earliest_timer();
             let timeout = earliest_timer.map(|timer| {
                 // If `timer` already passed, set `timeout` to be 1ms.
-                let millis = if timer > now { timer - now } else { 1 };
-                Duration::from_millis(millis)
+                timer
+                    .saturating_duration_since(now)
+                    .max(Duration::from_millis(1))
             });
 
             // Process incoming packets, command events and optional timeout.
@@ -1565,39 +1878,31 @@ impl Zeroconf {
                 Err(e) => debug!("failed to select from sockets: {}", e),
             }
 
-            let now = current_time_millis();
+            let now = Instant::now();
+
+            // Count the time the system slept toward the cached records' TTLs.
+            let wall_now = SystemTime::now();
+            if let Some(slept) = slept_duration(
+                now.saturating_duration_since(last_now),
+                wall_now.duration_since(last_wall_now).ok(),
+            ) {
+                debug!("system slept for about {:?}: aging cached records", slept);
+                self.cache.age_records(slept);
+            }
+            last_now = now;
+            last_wall_now = wall_now;
 
             // Remove the timers if already passed.
             self.pop_timers_till(now);
 
             // Remove hostname resolvers with expired timeouts.
-            for hostname in self
-                .hostname_resolvers
-                .clone()
-                .into_iter()
-                .filter(|(_, (_, timeout))| timeout.map(|t| now >= t).unwrap_or(false))
-                .map(|(hostname, _)| hostname)
-            {
-                trace!("hostname resolver timeout for {}", &hostname);
-                call_hostname_resolution_listener(
-                    &self.hostname_resolvers,
-                    &hostname,
-                    HostnameResolutionEvent::SearchTimeout(hostname.to_owned()),
-                );
-                call_hostname_resolution_listener(
-                    &self.hostname_resolvers,
-                    &hostname,
-                    HostnameResolutionEvent::SearchStopped(hostname.to_owned()),
-                );
-                self.hostname_resolvers.remove(&hostname);
-            }
+            self.expire_hostname_resolvers(now);
 
             // process commands from the command channel
             while let Ok(command) = receiver.try_recv() {
                 if matches!(command, Command::Exit(_)) {
                     debug!("Exit command received, performing cleanup");
                     self.cleanup();
-                    self.status = DaemonStatus::Shutdown;
                     return Some(command);
                 }
                 self.exec_command(command, false);
@@ -1630,7 +1935,7 @@ impl Zeroconf {
 
             // Refresh cached A/AAAA records with active queriers
             let mut query_count = 0;
-            for (hostname, _sender) in self.hostname_resolvers.iter() {
+            for hostname in self.hostname_resolvers.keys() {
                 for (hostname, ip_addr) in
                     self.cache.refresh_due_hostname_resolutions(hostname).iter()
                 {
@@ -1642,7 +1947,7 @@ impl Zeroconf {
             self.increase_counter(Counter::CacheRefreshAddr, query_count);
 
             // check and evict expired records in our cache
-            let now = current_time_millis();
+            let now = Instant::now();
 
             // Notify service listeners about the expired records.
             let expired_services = self.cache.evict_expired_services(now);
@@ -1657,8 +1962,7 @@ impl Zeroconf {
             // Notify hostname listeners about the expired records.
             let expired_addrs = self.cache.evict_expired_addr(now);
             for (hostname, addrs) in expired_addrs {
-                call_hostname_resolution_listener(
-                    &self.hostname_resolvers,
+                self.push_hostname(
                     &hostname,
                     HostnameResolutionEvent::AddressesRemoved(hostname.clone(), addrs),
                 );
@@ -1671,10 +1975,8 @@ impl Zeroconf {
             self.probing_handler();
 
             // check IP changes if next_ip_check is reached.
-            if now >= next_ip_check && next_ip_check > 0 {
-                next_ip_check = now + self.ip_check_interval;
-                self.add_timer(next_ip_check);
-
+            if self.next_ip_check.is_some_and(|t| now >= t) {
+                self.schedule_ip_check(now);
                 self.check_ip_changes();
             }
         }
@@ -1683,7 +1985,10 @@ impl Zeroconf {
     fn process_set_option(&mut self, daemon_opt: DaemonOption) {
         match daemon_opt {
             DaemonOption::ServiceNameLenMax(length) => self.service_name_len_max = length,
-            DaemonOption::IpCheckInterval(interval) => self.ip_check_interval = interval,
+            DaemonOption::IpCheckInterval(interval) => {
+                self.ip_check_interval = interval;
+                self.schedule_ip_check(Instant::now());
+            }
             DaemonOption::MaxPacketSize(if_kind, size) => self.set_max_packet_size(if_kind, size),
             DaemonOption::EnableInterface(if_kind) => self.enable_interface(if_kind),
             DaemonOption::DisableInterface(if_kind) => self.disable_interface(if_kind),
@@ -1799,7 +2104,7 @@ impl Zeroconf {
         // Only retain the monitors that are still connected.
         self.monitors.retain(|sender| {
             if let Err(e) = sender.try_send(event.clone()) {
-                debug!("notify_monitors: try_send: {}", &e);
+                debug!("notify_monitors: try_send: {}", e);
                 if matches!(e, TrySendError::Disconnected(_)) {
                     return false; // This monitor is dropped.
                 }
@@ -1810,27 +2115,37 @@ impl Zeroconf {
 
     /// Remove `addr` in my services that enabled `addr_auto`.
     fn del_addr_in_my_services(&mut self, addr: &IpAddr) {
-        for (_, service_info) in self.my_services.iter_mut() {
+        for service_info in self.my_services.values_mut() {
             if service_info.is_addr_auto() {
                 service_info.remove_ipaddr(addr);
             }
         }
     }
 
-    fn add_timer(&mut self, next_time: u64) {
+    /// Schedules the next IP check one `ip_check_interval` after `now`, or
+    /// disables it if the interval is 0.
+    fn schedule_ip_check(&mut self, now: Instant) {
+        self.next_ip_check = (self.ip_check_interval > 0)
+            .then(|| now + Duration::from_millis(self.ip_check_interval));
+        if let Some(t) = self.next_ip_check {
+            self.add_timer(t);
+        }
+    }
+
+    fn add_timer(&mut self, next_time: Instant) {
         self.timers.push(Reverse(next_time));
     }
 
-    fn peek_earliest_timer(&self) -> Option<u64> {
+    fn peek_earliest_timer(&self) -> Option<Instant> {
         self.timers.peek().map(|Reverse(v)| *v)
     }
 
-    fn _pop_earliest_timer(&mut self) -> Option<u64> {
+    fn _pop_earliest_timer(&mut self) -> Option<Instant> {
         self.timers.pop().map(|Reverse(v)| v)
     }
 
     /// Pop all timers that are already passed till `now`.
-    fn pop_timers_till(&mut self, now: u64) {
+    fn pop_timers_till(&mut self, now: Instant) {
         while let Some(Reverse(v)) = self.timers.peek() {
             if *v > now {
                 break;
@@ -1904,6 +2219,63 @@ impl Zeroconf {
         self.notify_monitors(DaemonEvent::IpDel(ip));
     }
 
+    /// A snapshot of the sockets and the enabled interfaces, for `GetStatus`.
+    fn running_state(&self) -> RunningState {
+        fn sorted_ips<'a>(addrs: impl Iterator<Item = &'a IfAddr>) -> Vec<IpAddr> {
+            let mut ips: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+            ips.sort();
+            ips
+        }
+
+        let mut intfs: BTreeMap<u32, EnabledIntf> = BTreeMap::new();
+
+        for (if_index, my_intf) in self.my_intfs.iter() {
+            let membership = |is_v4: bool| {
+                let addrs = sorted_ips(my_intf.addrs.iter().filter(|a| a.ip().is_ipv4() == is_v4));
+                (!addrs.is_empty()).then_some(Membership {
+                    addrs,
+                    join_error: None,
+                })
+            };
+            intfs.insert(
+                *if_index,
+                EnabledIntf {
+                    name: my_intf.name.clone(),
+                    index: *if_index,
+                    ipv4: membership(true),
+                    ipv6: membership(false),
+                },
+            );
+        }
+
+        for ((if_index, is_v4), failure) in self.join_failures.iter() {
+            let intf = intfs.entry(*if_index).or_insert_with(|| EnabledIntf {
+                name: failure.name.clone(),
+                index: *if_index,
+                ipv4: None,
+                ipv6: None,
+            });
+            let slot = if *is_v4 {
+                &mut intf.ipv4
+            } else {
+                &mut intf.ipv6
+            };
+            // A successful join removes the failure, so the slot is empty.
+            if slot.is_none() {
+                *slot = Some(Membership {
+                    addrs: sorted_ips(failure.addrs.iter()),
+                    join_error: Some(failure.error.clone()),
+                });
+            }
+        }
+
+        RunningState {
+            ipv4_socket: self.ipv4_socket_state.clone(),
+            ipv6_socket: self.ipv6_socket_state.clone(),
+            enabled_intfs: intfs.into_values().collect(),
+        }
+    }
+
     /// Check for IP changes and update [my_intfs] as needed.
     fn check_ip_changes(&mut self) {
         // Get the current interfaces.
@@ -1921,6 +2293,15 @@ impl Zeroconf {
                 acc.entry(if_index).or_default().push(&intf.addr);
                 acc
             });
+
+        // Forget failed joins of addresses that are gone.
+        self.join_failures.retain(|(if_index, _), failure| {
+            let current_addrs = ifaddrs_map.get(if_index);
+            failure
+                .addrs
+                .retain(|addr| current_addrs.is_some_and(|addrs| addrs.contains(&addr)));
+            !failure.addrs.is_empty()
+        });
 
         let mut deleted_intfs = Vec::new();
         let mut deleted_ips = Vec::new();
@@ -1970,18 +2351,17 @@ impl Zeroconf {
             );
         }
 
-        for ip in deleted_ips {
-            self.del_ip(ip);
-        }
-
         for (if_index, last_ipv4, last_ipv6) in deleted_intfs {
             let Some(my_intf) = self.my_intfs.remove(&if_index) else {
                 continue;
             };
 
             if let Some(ipv4) = last_ipv4 {
-                debug!("leave multicast for {ipv4}");
-                if let Some(sock) = self.ipv4_sock.as_mut() {
+                if self.intfs_with_ip(&IpAddr::V4(ipv4)).next().is_some() {
+                    // Leaving by address would drop the membership the other interface uses.
+                    debug!("keep multicast for {ipv4}: still used by another interface");
+                } else if let Some(sock) = self.ipv4_sock.as_mut() {
+                    debug!("leave multicast for {ipv4}");
                     if let Err(e) = sock.pktinfo.leave_multicast_v4(&GROUP_ADDR_V4, &ipv4) {
                         debug!("leave multicast group for addr {ipv4}: {e}");
                     }
@@ -2010,6 +2390,26 @@ impl Zeroconf {
             self.resolve_updated_instances(&result.modified_instances);
         }
 
+        // Handled after the removals above, so that `my_intfs` shows which of
+        // these addresses are still on another interface.
+        deleted_ips.sort();
+        deleted_ips.dedup();
+        for ip in deleted_ips {
+            if self.intfs_with_ip(&ip).next().is_none() {
+                self.del_ip(ip);
+                continue;
+            }
+
+            // The address is still on another interface. The removed interface may
+            // have been the one holding the shared IPv4 membership, which the kernel
+            // drops with it, so join again (a no-op if the membership survived).
+            if let (IpAddr::V4(ipv4), Some(sock)) = (ip, self.ipv4_sock.as_ref()) {
+                if let Err(e) = join_multicast_v4(&sock.pktinfo, &ipv4) {
+                    debug!("check_ip_changes: rejoin multicast group on addr {ipv4}: {e}");
+                }
+            }
+        }
+
         // Add newly found interfaces only if in our selections.
         self.apply_intf_selections(my_ifaddrs);
     }
@@ -2024,6 +2424,19 @@ impl Zeroconf {
             intf.ip()
         );
 
+        // A disabled or invalid address is no longer retried.
+        let failure_key = (if_index, intf.ip().is_ipv4());
+        if let Some(failure) = self.join_failures.get_mut(&failure_key) {
+            failure.addrs.remove(&intf.addr);
+            if failure.addrs.is_empty() {
+                self.join_failures.remove(&failure_key);
+            }
+        }
+
+        // Another interface with the same address still serves it, and shares its
+        // IPv4 membership, e.g. the `bridge1NN` and `vmenetN` pairs of VMs on macOS.
+        let shared = self.intfs_with_ip(&intf.ip()).any(|i| i != if_index);
+
         let Some(my_intf) = self.my_intfs.get_mut(&if_index) else {
             debug!("del_interface_addr: interface {} not found", intf.name);
             return;
@@ -2036,7 +2449,9 @@ impl Zeroconf {
 
             match intf.addr.ip() {
                 IpAddr::V4(ipv4) => {
-                    if my_intf.next_ifaddr_v4().is_none() {
+                    if shared {
+                        debug!("keep multicast for {ipv4}: still used by another interface");
+                    } else if my_intf.next_ifaddr_v4().is_none() {
                         if let Some(sock) = self.ipv4_sock.as_mut() {
                             if let Err(e) = sock.pktinfo.leave_multicast_v4(&GROUP_ADDR_V4, &ipv4) {
                                 debug!("leave multicast group for addr {ipv4}: {e}");
@@ -2084,7 +2499,7 @@ impl Zeroconf {
             }
         }
 
-        if ip_removed {
+        if ip_removed && !shared {
             // Notify the monitors.
             self.notify_monitors(DaemonEvent::IpDel(intf.ip()));
             // Remove the interface from my services that enabled `addr_auto`.
@@ -2092,12 +2507,20 @@ impl Zeroconf {
         }
     }
 
+    /// Indexes of the interfaces in `my_intfs` that have `ip`.
+    fn intfs_with_ip<'a>(&'a self, ip: &'a IpAddr) -> impl Iterator<Item = u32> + 'a {
+        self.my_intfs
+            .values()
+            .filter(move |my_intf| my_intf.addrs.iter().any(|addr| addr.ip() == *ip))
+            .map(|my_intf| my_intf.index)
+    }
+
     /// Adds the address of `intf` and brings our services up on it.
     ///
     /// Note: this `interface` type only contains one address.
     ///
-    /// Does nothing if the address is already known. Otherwise it joins the
-    /// multicast group on the interface and, for each `addr_auto` service, adds
+    /// Does nothing if the address is already known, or if joining the multicast
+    /// group fails (see `add_intf_addr`). Otherwise, for each `addr_auto` service, it adds
     /// the address (when supported) and announces the service, marking it as
     /// probing when it cannot be announced yet. It then re-sends the active
     /// browse queries on the new interface and notifies monitors with
@@ -2121,43 +2544,16 @@ impl Zeroconf {
             return;
         };
 
-        let if_index = intf.index.unwrap_or(0);
-        let mut new_addr = false;
-
-        match self.my_intfs.entry(if_index) {
-            Entry::Occupied(mut entry) => {
-                // If intf has a new address, add it to the existing interface.
-                let my_intf = entry.get_mut();
-                if !my_intf.addrs.contains(&intf.addr) {
-                    if let Err(e) = join_multicast_group(&sock.pktinfo, intf) {
-                        debug!("add_interface: socket_config {}: {e}", &intf.name);
-                    }
-                    my_intf.addrs.insert(intf.addr.clone());
-                    new_addr = true;
-                }
-            }
-            Entry::Vacant(entry) => {
-                if let Err(e) = join_multicast_group(&sock.pktinfo, intf) {
-                    debug!("add_interface: socket_config {}: {e}. Skipped.", &intf.name);
-                    return;
-                }
-
-                new_addr = true;
-                let new_intf = MyIntf {
-                    name: intf.name.clone(),
-                    index: if_index,
-                    addrs: HashSet::from([intf.addr.clone()]),
-                    max_packet_size_v4: MAX_PKT_DEFAULT,
-                    max_packet_size_v6: MAX_PKT_DEFAULT,
-                };
-                entry.insert(new_intf);
-            }
-        }
-
-        if !new_addr {
-            trace!("add_interface: interface {} already exists", &intf.name);
+        if !add_intf_addr(
+            &mut self.my_intfs,
+            &mut self.join_failures,
+            &sock.pktinfo,
+            intf,
+        ) {
             return;
         }
+
+        let if_index = intf.index.unwrap_or(0);
 
         debug!("add new interface {}: {}", intf.name, intf.ip());
 
@@ -2182,7 +2578,7 @@ impl Zeroconf {
                 .or_insert_with(DnsRegistry::new),
         };
 
-        for (_, service_info) in self.my_services.iter_mut() {
+        for service_info in self.my_services.values_mut() {
             if service_info.is_addr_auto() {
                 if !service_info.insert_ipaddr(intf) {
                     // Skip an unsupported address. Should not try to announce it.
@@ -2237,7 +2633,7 @@ impl Zeroconf {
     fn register_service(&mut self, mut info: ServiceInfo) {
         // Check the service name length.
         if let Err(e) = check_service_name_length(info.get_type(), self.service_name_len_max) {
-            error!("check_service_name_length: {}", &e);
+            error!("check_service_name_length: {}", e);
             self.notify_monitors(DaemonEvent::Error(e));
             return;
         }
@@ -2250,13 +2646,13 @@ impl Zeroconf {
             }
         }
 
-        debug!("register service {:?}", &info);
+        debug!("register service {:?}", info);
 
         let outgoing_addrs = self.send_unsolicited_response(&mut info);
         if !outgoing_addrs.is_empty() {
             self.notify_monitors(DaemonEvent::Announce(
                 info.get_fullname().to_string(),
-                format!("{:?}", &outgoing_addrs),
+                format!("{:?}", outgoing_addrs),
             ));
         }
 
@@ -2347,9 +2743,10 @@ impl Zeroconf {
         // RFC 6762 section 8.3.
         // ..The Multicast DNS responder MUST send at least two unsolicited
         //    responses, one second apart.
-        let next_time = current_time_millis()
-            + ANNOUNCE_SECOND_DELAY_MILLIS
-            + fastrand::u64(0..ANNOUNCE_SECOND_JITTER_MILLIS);
+        let next_time = Instant::now()
+            + Duration::from_millis(
+                ANNOUNCE_SECOND_DELAY_MILLIS + fastrand::u64(0..ANNOUNCE_SECOND_JITTER_MILLIS),
+            );
         for if_index in outgoing_intfs {
             self.add_retransmission(
                 next_time,
@@ -2362,7 +2759,7 @@ impl Zeroconf {
 
     /// Send probings or finish them if expired. Notify waiting services.
     fn probing_handler(&mut self) {
-        let now = current_time_millis();
+        let now = Instant::now();
         let mut invalid_intf_addrs = HashSet::new();
 
         for (if_index, intf) in self.my_intfs.iter() {
@@ -2440,8 +2837,10 @@ impl Zeroconf {
 
                     if announced_v4 || announced_v6 {
                         let next_time = now
-                            + ANNOUNCE_SECOND_DELAY_MILLIS
-                            + fastrand::u64(0..ANNOUNCE_SECOND_JITTER_MILLIS);
+                            + Duration::from_millis(
+                                ANNOUNCE_SECOND_DELAY_MILLIS
+                                    + fastrand::u64(0..ANNOUNCE_SECOND_JITTER_MILLIS),
+                            );
                         let command =
                             Command::RegisterResend(info.get_fullname().to_string(), *if_index);
                         self.retransmissions.push(ReRun { next_time, command });
@@ -2454,7 +2853,7 @@ impl Zeroconf {
                         debug!("wake up: announce service {} on {}", fullname, intf.name);
                         notify_monitors(
                             &mut self.monitors,
-                            DaemonEvent::Announce(fullname, format!("{}:{}", hostname, &intf.name)),
+                            DaemonEvent::Announce(fullname, format!("{}:{}", hostname, intf.name)),
                         );
 
                         info.set_status(*if_index, ServiceStatus::Announced);
@@ -2488,46 +2887,40 @@ impl Zeroconf {
         };
 
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
-        out.add_answer_at_time(
-            DnsPointer::new(
-                info.get_type(),
+        out.add_answer_record(DnsPointer::new(
+            info.get_type(),
+            RRType::PTR,
+            CLASS_IN,
+            0,
+            fullname.to_string(),
+        ));
+
+        if let Some(sub) = info.get_subtype() {
+            trace!("Adding subdomain {}", sub);
+            out.add_answer_record(DnsPointer::new(
+                sub,
                 RRType::PTR,
                 CLASS_IN,
                 0,
                 fullname.to_string(),
-            ),
-            0,
-        );
-
-        if let Some(sub) = info.get_subtype() {
-            trace!("Adding subdomain {}", sub);
-            out.add_answer_at_time(
-                DnsPointer::new(sub, RRType::PTR, CLASS_IN, 0, fullname.to_string()),
-                0,
-            );
+            ));
         }
 
-        out.add_answer_at_time(
-            DnsSrv::new(
-                fullname,
-                CLASS_IN | CLASS_CACHE_FLUSH,
-                0,
-                info.get_priority(),
-                info.get_weight(),
-                info.get_port(),
-                hostname.to_string(),
-            ),
+        out.add_answer_record(DnsSrv::new(
+            fullname,
+            CLASS_IN | CLASS_CACHE_FLUSH,
             0,
-        );
-        out.add_answer_at_time(
-            DnsTxt::new(
-                fullname,
-                CLASS_IN | CLASS_CACHE_FLUSH,
-                0,
-                info.generate_txt(),
-            ),
+            info.get_priority(),
+            info.get_weight(),
+            info.get_port(),
+            hostname.to_string(),
+        ));
+        out.add_answer_record(DnsTxt::new(
+            fullname,
+            CLASS_IN | CLASS_CACHE_FLUSH,
             0,
-        );
+            info.generate_txt(),
+        ));
 
         let if_addrs = if is_ipv4 {
             info.get_addrs_on_my_intf_v4(intf)
@@ -2540,17 +2933,14 @@ impl Zeroconf {
         }
 
         for address in if_addrs {
-            out.add_answer_at_time(
-                DnsAddress::new(
-                    hostname,
-                    ip_address_rr_type(&address),
-                    CLASS_IN | CLASS_CACHE_FLUSH,
-                    0,
-                    address,
-                    intf.into(),
-                ),
+            out.add_answer_record(DnsAddress::new(
+                hostname,
+                ip_address_rr_type(&address),
+                CLASS_IN | CLASS_CACHE_FLUSH,
                 0,
-            );
+                address,
+                intf.into(),
+            ));
         }
 
         // Only (at most) one packet is expected to be sent out.
@@ -2574,7 +2964,7 @@ impl Zeroconf {
         listener: Sender<HostnameResolutionEvent>,
         timeout: Option<u64>,
     ) {
-        let real_timeout = timeout.map(|t| current_time_millis() + t);
+        let real_timeout = timeout.map(|t| Instant::now() + Duration::from_millis(t));
         self.hostname_resolvers
             .insert(hostname.to_lowercase(), (listener, real_timeout));
         if let Some(t) = real_timeout {
@@ -2618,7 +3008,7 @@ impl Zeroconf {
     /// Sends out a list of `questions` (i.e. DNS questions) via multicast.
     fn send_query_vec(&self, questions: &[(&str, RRType)]) {
         let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
-        let now = current_time_millis();
+        let now = Instant::now();
 
         for (name, qtype) in questions {
             out.add_question(name, *qtype);
@@ -2639,7 +3029,7 @@ impl Zeroconf {
         }
 
         let mut invalid_intf_addrs = HashSet::new();
-        for (_, intf) in self.my_intfs.iter() {
+        for intf in self.my_intfs.values() {
             if let Some(sock) = self.ipv4_sock.as_ref() {
                 if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
                     send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
@@ -2812,7 +3202,7 @@ impl Zeroconf {
     /// pending instance keeps being queried for as long as the browse is
     /// active.
     fn query_unresolved_instances(&mut self, ty_domain: &str) {
-        let now = current_time_millis();
+        let now = Instant::now();
         let mut instances = Vec::new();
         if let Some(records) = self.cache.get_ptr(ty_domain) {
             for record in records.iter().filter(|r| !r.record.expires_soon(now)) {
@@ -2835,67 +3225,66 @@ impl Zeroconf {
         &mut self,
         ty_domain: &str,
         sender: &Sender<ServiceEvent>,
-        now: u64,
+        now: Instant,
     ) {
-        let mut resolved: HashSet<String> = HashSet::new();
-        let mut unresolved: HashSet<String> = HashSet::new();
+        let aliases: Vec<String> = self
+            .cache
+            .get_ptr(ty_domain)
+            .map(|records| {
+                records
+                    .iter()
+                    .filter(|r| !r.record.expires_soon(now))
+                    .filter_map(|r| {
+                        r.record
+                            .any()
+                            .downcast_ref::<DnsPointer>()
+                            .map(|p| p.alias().to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
-        if let Some(records) = self.cache.get_ptr(ty_domain) {
-            for record in records.iter().filter(|r| !r.record.expires_soon(now)) {
-                if let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() {
-                    let mut new_event = None;
-                    match self.resolve_service_from_cache(ty_domain, ptr.alias()) {
-                        Ok(resolved_service) => {
-                            if resolved_service.is_valid() {
-                                debug!("Resolved service from cache: {}", ptr.alias());
-                                new_event =
-                                    Some(ServiceEvent::ServiceResolved(Box::new(resolved_service)));
-                            } else {
-                                debug!(
-                                    "query_cache_for_service: not valid: {} (host_empty={}, addrs_empty={})",
-                                    ptr.alias(),
-                                    resolved_service.get_hostname().is_empty(),
-                                    resolved_service.get_addresses().is_empty(),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            debug!("Error while resolving service from cache: {}", err);
-                            continue;
-                        }
-                    }
-
-                    match sender.send(ServiceEvent::ServiceFound(
-                        ty_domain.to_string(),
-                        ptr.alias().to_string(),
-                    )) {
-                        Ok(()) => debug!("sent service found {}", ptr.alias()),
-                        Err(e) => {
-                            debug!("failed to send service found: {}", e);
-                            continue;
-                        }
-                    }
-
-                    if let Some(event) = new_event {
-                        resolved.insert(ptr.alias().to_string());
-                        match sender.send(event) {
-                            Ok(()) => debug!("sent service resolved: {}", ptr.alias()),
-                            Err(e) => debug!("failed to send service resolved: {}", e),
-                        }
-                    } else {
-                        unresolved.insert(ptr.alias().to_string());
-                    }
+        for alias in aliases {
+            let resolved_event = match self.resolve_service_from_cache(ty_domain, &alias) {
+                Ok(resolved_service) if resolved_service.is_valid() => {
+                    debug!("Resolved service from cache: {}", alias);
+                    Some(ServiceEvent::ServiceResolved(Box::new(resolved_service)))
                 }
+                Ok(resolved_service) => {
+                    debug!(
+                        "query_cache_for_service: not valid: {} (host_empty={}, addrs_empty={})",
+                        alias,
+                        resolved_service.get_hostname().is_empty(),
+                        resolved_service.get_addresses().is_empty(),
+                    );
+                    None
+                }
+                Err(err) => {
+                    debug!("Error while resolving service from cache: {}", err);
+                    continue;
+                }
+            };
+
+            self.push_service(
+                ty_domain,
+                ServiceEvent::ServiceFound(ty_domain.to_string(), alias.clone()),
+            );
+            if !self.service_live(ty_domain, sender) {
+                return;
             }
-        }
+            debug!("sent service found {}", alias);
 
-        for instance in resolved.drain() {
-            self.pending_resolves.remove(&instance);
-            self.resolved.insert(instance);
-        }
-
-        for instance in unresolved.drain() {
-            self.add_pending_resolve(instance);
+            if let Some(event) = resolved_event {
+                self.push_service(ty_domain, event);
+                if !self.service_live(ty_domain, sender) {
+                    return;
+                }
+                debug!("sent service resolved: {}", alias);
+                self.pending_resolves.remove(&alias);
+                self.resolved.insert(alias);
+            } else {
+                self.add_pending_resolve(alias);
+            }
         }
     }
 
@@ -2908,16 +3297,20 @@ impl Zeroconf {
     ) {
         let addresses_map = self.cache.get_addresses_for_host(hostname);
         for (name, addresses) in addresses_map {
-            match sender.send(HostnameResolutionEvent::AddressesFound(name, addresses)) {
-                Ok(()) => trace!("sent hostname addresses found"),
-                Err(e) => debug!("failed to send hostname addresses found: {}", e),
+            self.push_hostname(
+                hostname,
+                HostnameResolutionEvent::AddressesFound(name, addresses),
+            );
+            if !self.hostname_live(hostname, &sender) {
+                return;
             }
+            trace!("sent hostname addresses found");
         }
     }
 
     fn add_pending_resolve(&mut self, instance: String) {
         if !self.pending_resolves.contains(&instance) {
-            let next_time = current_time_millis() + RESOLVE_RETRY_BASE_MILLIS;
+            let next_time = Instant::now() + Duration::from_millis(RESOLVE_RETRY_BASE_MILLIS);
             self.add_retransmission(next_time, Command::Resolve(instance.clone(), 1));
             self.pending_resolves.insert(instance);
         }
@@ -2929,7 +3322,7 @@ impl Zeroconf {
         ty_domain: &str,
         fullname: &str,
     ) -> Result<ResolvedService> {
-        let now = current_time_millis();
+        let now = Instant::now();
         let mut resolved_service = ResolvedService {
             ty_domain: ty_domain.to_string(),
             sub_ty_domain: None,
@@ -3016,18 +3409,10 @@ impl Zeroconf {
     fn handle_poller_events(&mut self, events: &mio::Events) {
         for ev in events.iter() {
             trace!("event received with key {:?}", ev.token());
-            if ev.token().0 == SIGNAL_SOCK_EVENT_KEY {
-                // Drain signals as we will drain commands as well.
-                self.signal_sock_drain();
-
-                if let Err(e) = self.poller.registry().reregister(
-                    &mut self.signal_sock,
-                    ev.token(),
-                    mio::Interest::READABLE,
-                ) {
-                    debug!("failed to modify poller for signal socket: {}", e);
-                }
-                continue; // Next event.
+            if ev.token().0 == WAKER_EVENT_KEY {
+                // Nothing to read. Wakeups coalesce, and the command queue
+                // is drained after this function returns.
+                continue;
             }
 
             // Read until no more packets available.
@@ -3063,9 +3448,10 @@ impl Zeroconf {
     /// Deal with incoming response packets.  All answers
     /// are held in the cache, and listeners are notified.
     fn handle_response(&mut self, mut msg: DnsIncoming, if_index: u32) {
-        let now = current_time_millis();
+        let now = Instant::now();
 
         // remove records that are expired.
+        let mut removed_ptrs = Vec::new();
         let mut record_predicate = |record: &DnsRecordBox| {
             if !record.get_record().is_expired(now) {
                 return true;
@@ -3075,14 +3461,8 @@ impl Zeroconf {
             if self.cache.remove(record) {
                 // for PTR records, send event to listeners
                 if let Some(dns_ptr) = record.any().downcast_ref::<DnsPointer>() {
-                    call_service_listener(
-                        &self.service_queriers,
-                        dns_ptr.get_name(),
-                        ServiceEvent::ServiceRemoved(
-                            dns_ptr.get_name().to_string(),
-                            dns_ptr.alias().to_string(),
-                        ),
-                    );
+                    removed_ptrs
+                        .push((dns_ptr.get_name().to_string(), dns_ptr.alias().to_string()));
                 }
             }
             false
@@ -3090,6 +3470,9 @@ impl Zeroconf {
         msg.answers_mut().retain(&mut record_predicate);
         msg.authorities_mut().retain(&mut record_predicate);
         msg.additionals_mut().retain(&mut record_predicate);
+        for (name, alias) in removed_ptrs {
+            self.push_service(&name, ServiceEvent::ServiceRemoved(name.clone(), alias));
+        }
 
         // check possible conflicts and handle them.
         self.conflict_handler(&msg, if_index);
@@ -3138,6 +3521,7 @@ impl Zeroconf {
         // other.
         let mut changes = Vec::new();
         let mut timers = Vec::new();
+        let mut found = Vec::new();
         let Some(my_intf) = self.my_intfs.get(&if_index) else {
             return;
         };
@@ -3155,7 +3539,7 @@ impl Zeroconf {
 
                     // Positive dump: a new record was accepted into the cache.
                     // Counterpart to the "skipping record" debug line in the parser.
-                    debug!("cache: new record: {:?}", &dns_record.record);
+                    debug!("cache: new record: {:?}", dns_record.record);
 
                     // Only process PTR that does not expire soon (i.e. TTL > 1).
                     if ty == RRType::PTR && dns_record.record.get_record().get_ttl() > 1 {
@@ -3167,14 +3551,13 @@ impl Zeroconf {
                         if let Some(dns_ptr) = dns_record.record.any().downcast_ref::<DnsPointer>()
                         {
                             debug!("calling listener with service found: {name}");
-                            call_service_listener(
-                                &self.service_queriers,
-                                name,
+                            found.push((
+                                name.to_string(),
                                 ServiceEvent::ServiceFound(
                                     name.to_string(),
                                     dns_ptr.alias().to_string(),
                                 ),
-                            );
+                            ));
                             changes.push(InstanceChange {
                                 ty,
                                 name: dns_ptr.alias().to_string(),
@@ -3194,6 +3577,9 @@ impl Zeroconf {
                 _ => {}
             }
         }
+        for (ty_domain, event) in found {
+            self.push_service(&ty_domain, event);
+        }
 
         // Add timers for the new records.
         for t in timers {
@@ -3207,11 +3593,10 @@ impl Zeroconf {
         {
             let addr_map = self.cache.get_addresses_for_host(&change.name);
             for (name, addresses) in addr_map {
-                call_hostname_resolution_listener(
-                    &self.hostname_resolvers,
+                self.push_hostname(
                     &change.name,
                     HostnameResolutionEvent::AddressesFound(name, addresses),
-                )
+                );
             }
         }
 
@@ -3247,13 +3632,15 @@ impl Zeroconf {
             let mut new_records = Vec::new();
 
             let name = answer.get_name();
-            let Some(probe) = dns_registry.probing.get_mut(name) else {
+            if !dns_registry.probing.contains_key(name) {
                 continue;
-            };
+            }
 
-            // check against possible multicast forwarding
-            if answer.get_type() == RRType::A || answer.get_type() == RRType::AAAA {
+            let is_address = matches!(answer.get_type(), RRType::A | RRType::AAAA);
+
+            if is_address {
                 if let Some(answer_addr) = answer.any().downcast_ref::<DnsAddress>() {
+                    // check against possible multicast forwarding
                     if answer_addr.interface_id.index != if_index {
                         debug!(
                             "conflict handler: answer addr {:?} not in the subnet of intf {}",
@@ -3261,8 +3648,30 @@ impl Zeroconf {
                         );
                         continue;
                     }
-                }
 
+                    // RFC 6762 section 9: only a record with different rdata
+                    // from another host is a conflict.
+                    if is_own_address(
+                        &self.my_services,
+                        my_intf,
+                        dns_registry,
+                        name,
+                        &answer_addr.ip(),
+                    ) {
+                        debug!(
+                            "conflict handler: answer addr {} for '{name}' is our own",
+                            answer_addr.ip()
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let Some(probe) = dns_registry.probing.get_mut(name) else {
+                continue;
+            };
+
+            if is_address {
                 // double check if any other address record matches rrdata,
                 // as there could be multiple addresses for the same name.
                 let any_match = probe.records.iter().any(|r| {
@@ -3275,11 +3684,21 @@ impl Zeroconf {
                 }
             }
 
+            // Note: for address records, a conflict is detected at this point.
+
             probe.records.retain(|record| {
-                if record.get_type() == answer.get_type()
-                    && record.get_class() == answer.get_class()
-                    && !record.rrdata_match(answer.as_ref())
-                {
+                let is_conflict = if is_address {
+                    // A conflict on a hostname renames the host, so all of its
+                    // address records (A and AAAA) move to the new name together.
+                    matches!(record.get_type(), RRType::A | RRType::AAAA)
+                        && record.get_class() == answer.get_class()
+                } else {
+                    record.get_type() == answer.get_type()
+                        && record.get_class() == answer.get_class()
+                        && !record.rrdata_match(answer.as_ref())
+                };
+
+                if is_conflict {
                     debug!(
                         "found conflict name: '{name}' record: {}: {} PEER: {}",
                         record.get_type(),
@@ -3290,10 +3709,10 @@ impl Zeroconf {
                     // create a new name for this record
                     // then remove the old record in probing.
                     let mut new_record = record.clone();
-                    let new_name = match record.get_type() {
-                        RRType::A => hostname_change(name),
-                        RRType::AAAA => hostname_change(name),
-                        _ => name_change(name),
+                    let new_name = if is_address {
+                        hostname_change(name)
+                    } else {
+                        name_change(name)
                     };
                     new_record.get_record_mut().set_new_name(new_name);
                     new_records.push(new_record);
@@ -3308,10 +3727,56 @@ impl Zeroconf {
             //     dns_registry.probing.remove(name);
             // }
 
-            // Probing again with the new names.
-            let create_time = current_time_millis() + fastrand::u64(0..250);
+            if new_records.is_empty() {
+                continue;
+            }
 
-            let waiting_services = probe.waiting_services.clone();
+            let mut waiting_services = probe.waiting_services.clone();
+
+            // The address records of this host that already finished probing
+            // also move to the new hostname, so that the new probe has all of
+            // the host's addresses.
+            if is_address {
+                if let Some(active_records) = dns_registry.active.get_mut(name) {
+                    active_records.retain(|record| {
+                        if matches!(record.get_type(), RRType::A | RRType::AAAA) {
+                            let mut new_record = record.clone();
+                            new_record
+                                .get_record_mut()
+                                .set_new_name(hostname_change(name));
+                            new_records.push(new_record);
+                            return false;
+                        }
+                        true
+                    });
+                }
+
+                // A new hostname affects every service on the host, not only
+                // the ones waiting on this probe. Note: must run before
+                // `name_changes` is updated below, while `name` still resolves.
+                for service in self.my_services.values() {
+                    let original = service.get_hostname();
+                    if original.eq_ignore_ascii_case(name)
+                        || dns_registry
+                            .resolve_name(original)
+                            .eq_ignore_ascii_case(name)
+                    {
+                        waiting_services.insert(service.get_fullname().to_string());
+                    }
+                }
+            }
+
+            // The rename invalidates what these services announced on this
+            // interface. They go back to probing, and are announced again under
+            // the new names when the new probes finish.
+            for service_name in waiting_services.iter() {
+                if let Some(info) = self.my_services.get_mut(&service_name.to_lowercase()) {
+                    info.set_status(if_index, ServiceStatus::Probing);
+                }
+            }
+
+            // Probing again with the new names.
+            let create_time = Instant::now() + Duration::from_millis(fastrand::u64(0..250));
 
             for record in new_records {
                 if dns_registry.update_hostname(name, record.get_name(), create_time) {
@@ -3365,8 +3830,9 @@ impl Zeroconf {
         let mut resolved: HashSet<String> = HashSet::new();
         let mut unresolved: HashSet<String> = HashSet::new();
         let mut removed_instances = HashMap::new();
+        let mut deliver = Vec::new();
 
-        let now = current_time_millis();
+        let now = Instant::now();
 
         for (ty_domain, records) in self.cache.all_ptr().iter() {
             if !self.service_queriers.contains_key(ty_domain) {
@@ -3399,8 +3865,10 @@ impl Zeroconf {
                         resolved_service.addresses,
                     );
                     resolved.insert(instance.to_string());
-                    let event = ServiceEvent::ServiceResolved(Box::new(resolved_service));
-                    call_service_listener(&self.service_queriers, ty_domain, event);
+                    deliver.push((
+                        ty_domain.to_string(),
+                        ServiceEvent::ServiceResolved(Box::new(resolved_service)),
+                    ));
                 } else {
                     debug!(
                         "resolve_updated_instances: not valid: {instance} (host_empty={}, addrs_empty={})",
@@ -3418,6 +3886,10 @@ impl Zeroconf {
             }
         }
 
+        for (ty_domain, event) in deliver {
+            self.push_service(&ty_domain, event);
+        }
+
         for instance in resolved.drain() {
             self.pending_resolves.remove(&instance);
             self.resolved.insert(instance);
@@ -3430,7 +3902,7 @@ impl Zeroconf {
         if !removed_instances.is_empty() {
             debug!(
                 "resolve_updated_instances: removed {}",
-                &removed_instances.len()
+                removed_instances.len()
             );
             self.notify_service_removal(removed_instances);
         }
@@ -3443,6 +3915,7 @@ impl Zeroconf {
 
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
         let mut delayed = false;
+        let legacy_querier = self.is_legacy_querier(querier_addr);
 
         // Special meta-query "_services._dns-sd._udp.<Domain>".
         // See https://datatracker.ietf.org/doc/html/rfc6763#section-9
@@ -3464,9 +3937,9 @@ impl Zeroconf {
 
             if qtype == RRType::PTR {
                 // PTR answers are shared records: defer the response unless this
-                // is a legacy-unicast (source port != 5353) or probe-defense
+                // is a legacy-unicast (source port differs from ours) or probe-defense
                 // (records in the Authority Section) query.
-                if querier_addr.port() == MDNS_PORT && msg.num_authorities() == 0 {
+                if !legacy_querier && msg.num_authorities() == 0 {
                     delayed = true;
                 }
                 for service in self.my_services.values() {
@@ -3488,7 +3961,7 @@ impl Zeroconf {
                         let alias = service.get_type().to_string();
                         let ptr = DnsPointer::new(q_name, RRType::PTR, CLASS_IN, ttl, alias);
                         if !out.add_answer(&msg, ptr) {
-                            trace!("answer was not added for meta-query {:?}", &question);
+                            trace!("answer was not added for meta-query {:?}", question);
                         }
                     }
                 }
@@ -3537,7 +4010,7 @@ impl Zeroconf {
                 if intf_addrs.is_empty() {
                     debug!(
                         "Cannot find valid addrs for TYPE_SRV response on intf {:?}",
-                        &intf
+                        intf
                     );
                     continue;
                 }
@@ -3549,6 +4022,7 @@ impl Zeroconf {
                     service,
                     qtype,
                     intf_addrs,
+                    dns_registry,
                 );
             }
         }
@@ -3559,7 +4033,7 @@ impl Zeroconf {
             self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
             let delay =
                 fastrand::u64(SHARED_RESPONSE_DELAY_MIN_MILLIS..SHARED_RESPONSE_DELAY_MAX_MILLIS);
-            let next_time = current_time_millis() + delay;
+            let next_time = Instant::now() + Duration::from_millis(delay);
             self.delayed_responses.push(DelayedResponse {
                 next_time,
                 out,
@@ -3575,6 +4049,10 @@ impl Zeroconf {
         }
 
         self.increase_counter(Counter::KnownAnswerSuppression, out.known_answer_count());
+    }
+
+    fn is_legacy_querier(&self, addr: SocketAddr) -> bool {
+        addr.port() != self.port
     }
 
     fn send_response(
@@ -3610,14 +4088,14 @@ impl Zeroconf {
             .find(|if_addr| valid_ip_on_intf(&querier_ip, if_addr));
 
         // RFC 6762 §6.7 (Legacy Unicast Responses): if the querier's source
-        // port is not 5353, it's a one-shot legacy querier (e.g. Android's
+        // port differs from ours, it's a one-shot legacy querier (e.g. Android's
         // getaddrinfo, iOS resolver fallback). The response MUST be unicast
         // back to the querier's source IP and port; multicast replies will
         // never reach the querier's ephemeral socket. Legacy unicast
         // responses must also echo the question section, clear the
         // cache-flush bit (legacy resolvers don't understand it), and cap
         // record TTLs to 10 seconds (see update_records_for_legacy_unicast).
-        let unicast_dest = if querier_addr.port() != MDNS_PORT {
+        let unicast_dest = if self.is_legacy_querier(querier_addr) {
             Some(querier_addr)
         } else {
             None
@@ -3637,12 +4115,12 @@ impl Zeroconf {
             //     records in its Authority Section, and we MUST defend our
             //     records immediately so the prober detects the conflict.
             if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
-                dns_registry.apply_multicast_rate_limit(out, current_time_millis(), is_ipv4);
+                dns_registry.apply_multicast_rate_limit(out, Instant::now(), is_ipv4);
             }
         }
 
         if out.answers_count() > 0 {
-            debug!("sending response on intf {}", &intf.name);
+            debug!("sending response on intf {}", intf.name);
             if let Err(InternalError::IntfAddrInvalid(intf_addr)) = send_dns_outgoing(
                 out,
                 intf,
@@ -3689,7 +4167,7 @@ impl Zeroconf {
         };
 
         if let Some(dns_registry) = self.dns_registry_map.get_mut(&if_index) {
-            dns_registry.apply_multicast_rate_limit(&mut out, current_time_millis(), is_ipv4);
+            dns_registry.apply_multicast_rate_limit(&mut out, Instant::now(), is_ipv4);
         }
         if out.answers_count() == 0 {
             return;
@@ -3701,7 +4179,7 @@ impl Zeroconf {
         };
 
         let if_name = intf.name.clone();
-        debug!("sending delayed response on intf {}", &if_name);
+        debug!("sending delayed response on intf {}", if_name);
         let send_result = send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None);
 
         if let Err(InternalError::IntfAddrInvalid(intf_addr)) = send_result {
@@ -3730,36 +4208,25 @@ impl Zeroconf {
         self.counters.insert(key, count);
     }
 
-    fn signal_sock_drain(&self) {
-        let mut signal_buf = [0; 1024];
-
-        // This recv is non-blocking as the socket is non-blocking.
-        while let Ok(sz) = self.signal_sock.recv(&mut signal_buf) {
-            trace!(
-                "signal socket recvd: {}",
-                String::from_utf8_lossy(&signal_buf[0..sz])
-            );
-        }
-    }
-
-    fn add_retransmission(&mut self, next_time: u64, command: Command) {
+    fn add_retransmission(&mut self, next_time: Instant, command: Command) {
         self.retransmissions.push(ReRun { next_time, command });
         self.add_timer(next_time);
     }
 
     /// Sends service removal event to listeners for expired service records.
     /// `expired`: map of service type domain to set of instance names.
-    fn notify_service_removal(&self, expired: HashMap<String, HashSet<String>>) {
-        for (ty_domain, sender) in self.service_queriers.iter() {
-            if let Some(instances) = expired.get(ty_domain) {
+    fn notify_service_removal(&mut self, expired: HashMap<String, HashSet<String>>) {
+        let domains: Vec<String> = self.service_queriers.keys().cloned().collect();
+        for ty_domain in domains {
+            if let Some(instances) = expired.get(&ty_domain) {
                 for instance_name in instances {
                     let event = ServiceEvent::ServiceRemoved(
                         ty_domain.to_string(),
                         instance_name.to_string(),
                     );
-                    match sender.send(event) {
-                        Ok(()) => debug!("notify_service_removal: sent ServiceRemoved to listener of {ty_domain}: {instance_name}"),
-                        Err(e) => debug!("Failed to send event: {}", e),
+                    self.push_service(&ty_domain, event);
+                    if self.service_queriers.contains_key(&ty_domain) {
+                        debug!("notify_service_removal: sent ServiceRemoved to listener of {ty_domain}: {instance_name}");
                     }
                 }
             }
@@ -3770,7 +4237,7 @@ impl Zeroconf {
     ///
     /// `repeating`: whether this is a retransmission.
     fn exec_command(&mut self, command: Command, repeating: bool) {
-        trace!("exec_command: {:?} repeating: {}", &command, repeating);
+        trace!("exec_command: {:?} repeating: {}", command, repeating);
         match command {
             Command::Browse(ty, next_delay, cache_only, listener) => {
                 self.exec_command_browse(repeating, ty, next_delay, cache_only, listener);
@@ -3788,7 +4255,7 @@ impl Zeroconf {
             }
 
             Command::RegisterResend(fullname, intf) => {
-                trace!("register-resend service: {fullname} on {}", &intf);
+                trace!("register-resend service: {fullname} on {}", intf);
                 if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
                     self.exec_command_register_resend(fullname, intf)
                 {
@@ -3798,7 +4265,7 @@ impl Zeroconf {
             }
 
             Command::Unregister(fullname, resp_s) => {
-                trace!("unregister service {} repeat {}", &fullname, &repeating);
+                trace!("unregister service {} repeat {}", fullname, repeating);
                 self.exec_command_unregister(repeating, fullname, resp_s);
             }
 
@@ -3816,10 +4283,12 @@ impl Zeroconf {
 
             Command::GetMetrics(resp_s) => self.exec_command_get_metrics(resp_s),
 
-            Command::GetStatus(resp_s) => match resp_s.send(self.status.clone()) {
-                Ok(()) => trace!("Sent status to the client"),
-                Err(e) => debug!("Failed to send status: {}", e),
-            },
+            Command::GetStatus(resp_s) => {
+                match resp_s.send(DaemonStatus::Running(self.running_state())) {
+                    Ok(()) => trace!("Sent status to the client"),
+                    Err(e) => debug!("Failed to send status: {}", e),
+                }
+            }
 
             Command::Monitor(resp_s) => {
                 self.monitors.push(resp_s);
@@ -3852,7 +4321,7 @@ impl Zeroconf {
             }
 
             _ => {
-                debug!("unexpected command: {:?}", &command);
+                debug!("unexpected command: {:?}", command);
             }
         }
     }
@@ -3917,35 +4386,43 @@ impl Zeroconf {
             .map(|(if_index, itf)| format!("{} ({if_index})", itf.name))
             .collect();
 
-        if let Err(e) = listener.send(ServiceEvent::SearchStarted(format!(
+        let started = ServiceEvent::SearchStarted(format!(
             "{ty} on {} interfaces [{}]",
             pretty_addrs.len(),
             pretty_addrs.join(", ")
-        ))) {
-            debug!(
-                "Failed to send SearchStarted({})(repeating:{}): {}",
-                &ty, repeating, e
-            );
-            return;
-        }
-
-        let now = current_time_millis();
+        ));
         if !repeating {
+            if let Err(e) = listener.try_send(started) {
+                debug!(
+                    "Failed to send SearchStarted({})(repeating:{}): {}",
+                    ty, repeating, e
+                );
+                return;
+            }
+            self.clear_service_retransmissions(&ty);
             // Binds a `listener` to querying mDNS domain type `ty`.
             //
             // If there is already a `listener`, it will be updated, i.e. overwritten.
             self.service_queriers.insert(ty.clone(), listener.clone());
-
-            // if we already have the records in our cache, just send them
+            let now = Instant::now();
             self.query_cache_for_service(&ty, &listener, now);
+            if !self.service_live(&ty, &listener) {
+                return;
+            }
+        } else {
+            if !self.service_live(&ty, &listener) {
+                return;
+            }
+            self.push_service(&ty, started);
+            if !self.service_live(&ty, &listener) {
+                return;
+            }
         }
 
+        let now = Instant::now();
         if cache_only {
             // If cache_only is true, we do not send a query.
-            match listener.send(ServiceEvent::SearchStopped(ty.clone())) {
-                Ok(()) => debug!("SearchStopped sent for {}", &ty),
-                Err(e) => debug!("Failed to send SearchStopped: {}", e),
-            }
+            self.push_service(&ty, ServiceEvent::SearchStopped(ty.clone()));
             return;
         }
 
@@ -3953,7 +4430,10 @@ impl Zeroconf {
             // RFC 6762 §5.2: delay the first query by a random jitter.
             let jitter =
                 fastrand::u64(INITIAL_QUERY_DELAY_MIN_MILLIS..INITIAL_QUERY_DELAY_MAX_MILLIS);
-            self.add_retransmission(now + jitter, Command::Browse(ty, 1, cache_only, listener));
+            self.add_retransmission(
+                now + Duration::from_millis(jitter),
+                Command::Browse(ty, 1, cache_only, listener),
+            );
             return;
         }
 
@@ -3963,7 +4443,7 @@ impl Zeroconf {
 
         self.increase_counter(Counter::Browse, 1);
 
-        let next_time = now + (next_delay * 1000) as u64;
+        let next_time = now + Duration::from_millis((next_delay * 1000) as u64);
         let max_delay = 60 * 60;
         let delay = cmp::min(next_delay * 2, max_delay);
         self.add_retransmission(next_time, Command::Browse(ty, delay, cache_only, listener));
@@ -3978,27 +4458,41 @@ impl Zeroconf {
         timeout: Option<u64>,
     ) {
         let addr_list: Vec<_> = self.my_intfs.iter().collect();
-        if let Err(e) = listener.send(HostnameResolutionEvent::SearchStarted(format!(
+        let started = HostnameResolutionEvent::SearchStarted(format!(
             "{} on addrs {:?}",
-            &hostname, &addr_list
-        ))) {
-            debug!(
-                "Failed to send ResolveStarted({})(repeating:{}): {}",
-                &hostname, repeating, e
-            );
-            return;
-        }
-        let now = current_time_millis();
+            hostname, addr_list
+        ));
         if !repeating {
+            if let Err(e) = listener.try_send(started) {
+                debug!(
+                    "Failed to send ResolveStarted({})(repeating:{}): {}",
+                    hostname, repeating, e
+                );
+                return;
+            }
+            self.clear_hostname_retransmissions(&hostname);
             self.add_hostname_resolver(hostname.to_owned(), listener.clone(), timeout);
             // if we already have the records in our cache, just send them
             self.query_cache_for_hostname(&hostname, listener.clone());
-
+            if !self.hostname_live(&hostname, &listener) {
+                return;
+            }
+        } else {
+            if !self.hostname_live(&hostname, &listener) {
+                return;
+            }
+            self.push_hostname(&hostname, started);
+            if !self.hostname_live(&hostname, &listener) {
+                return;
+            }
+        }
+        let now = Instant::now();
+        if !repeating {
             // RFC 6762 §5.2: delay the first query by a random jitter.
             let jitter =
                 fastrand::u64(INITIAL_QUERY_DELAY_MIN_MILLIS..INITIAL_QUERY_DELAY_MAX_MILLIS);
             self.add_retransmission(
-                now + jitter,
+                now + Duration::from_millis(jitter),
                 Command::ResolveHostname(hostname, 1, listener, None),
             );
             return;
@@ -4007,14 +4501,14 @@ impl Zeroconf {
         self.send_query_vec(&[(&hostname, RRType::A), (&hostname, RRType::AAAA)]);
         self.increase_counter(Counter::ResolveHostname, 1);
 
-        let next_time = now + u64::from(next_delay) * 1000;
+        let next_time = now + Duration::from_millis(u64::from(next_delay) * 1000);
         let max_delay = 60 * 60;
         let delay = cmp::min(next_delay * 2, max_delay);
 
         // Only add retransmission if it does not exceed the hostname resolver timeout, if any.
         if self
             .hostname_resolvers
-            .get(&hostname)
+            .get(&hostname.to_lowercase())
             .and_then(|(_sender, timeout)| *timeout)
             .map(|timeout| next_time < timeout)
             .unwrap_or(true)
@@ -4034,7 +4528,7 @@ impl Zeroconf {
             //
             // Back off exponentially
             let next_delay = RESOLVE_RETRY_BASE_MILLIS << try_count;
-            let next_time = current_time_millis() + next_delay;
+            let next_time = Instant::now() + Duration::from_millis(next_delay);
             self.add_retransmission(next_time, Command::Resolve(instance, try_count + 1));
         } else {
             // This fast-path retry chain is ending.
@@ -4050,7 +4544,7 @@ impl Zeroconf {
     ) {
         let response = match self.my_services.remove_entry(&fullname) {
             None => {
-                debug!("unregister: cannot find such service {}", &fullname);
+                debug!("unregister: cannot find such service {}", fullname);
                 UnregisterStatus::NotFound
             }
             Some((_k, info)) => {
@@ -4061,7 +4555,7 @@ impl Zeroconf {
                         let packet = self.unregister_service(&info, intf, &sock.pktinfo);
                         // repeat for one time just in case some peers miss the message
                         if !repeating && !packet.is_empty() {
-                            let next_time = current_time_millis() + 120;
+                            let next_time = Instant::now() + Duration::from_millis(120);
                             self.retransmissions.push(ReRun {
                                 next_time,
                                 command: Command::UnregisterResend(packet, *if_index, true),
@@ -4074,7 +4568,7 @@ impl Zeroconf {
                     if let Some(sock) = self.ipv6_sock.as_ref() {
                         let packet = self.unregister_service(&info, intf, &sock.pktinfo);
                         if !repeating && !packet.is_empty() {
-                            let next_time = current_time_millis() + 120;
+                            let next_time = Instant::now() + Duration::from_millis(120);
                             self.retransmissions.push(ReRun {
                                 next_time,
                                 command: Command::UnregisterResend(packet, *if_index, false),
@@ -4136,28 +4630,14 @@ impl Zeroconf {
     }
 
     fn exec_command_stop_browse(&mut self, ty_domain: String) {
-        match self.service_queriers.remove_entry(&ty_domain) {
-            None => debug!("StopBrowse: cannot find querier for {}", &ty_domain),
-            Some((ty, sender)) => {
-                // Remove pending browse commands in the reruns.
-                trace!("StopBrowse: removed queryer for {}", &ty);
-                let mut i = 0;
-                while i < self.retransmissions.len() {
-                    if let Command::Browse(t, _, _, _) = &self.retransmissions[i].command {
-                        if t == &ty {
-                            self.retransmissions.remove(i);
-                            trace!("StopBrowse: removed retransmission for {}", &ty);
-                            continue;
-                        }
-                    }
-                    i += 1;
-                }
-
+        match self.remove_service_subscription(&ty_domain) {
+            None => debug!("StopBrowse: cannot find querier for {}", ty_domain),
+            Some(sender) => {
                 // Remove cache entries.
                 self.cache.remove_service_type(&ty_domain);
 
-                // Notify the client.
-                match sender.send(ServiceEvent::SearchStopped(ty_domain)) {
+                trace!("StopBrowse: removed queryer for {}", ty_domain);
+                match sender.try_send(ServiceEvent::SearchStopped(ty_domain)) {
                     Ok(()) => trace!("Sent SearchStopped to the listener"),
                     Err(e) => debug!("Failed to send SearchStopped: {}", e),
                 }
@@ -4166,23 +4646,9 @@ impl Zeroconf {
     }
 
     fn exec_command_stop_resolve_hostname(&mut self, hostname: String) {
-        if let Some((host, (sender, _timeout))) = self.hostname_resolvers.remove_entry(&hostname) {
-            // Remove pending resolve commands in the reruns.
-            trace!("StopResolve: removed queryer for {}", &host);
-            let mut i = 0;
-            while i < self.retransmissions.len() {
-                if let Command::Resolve(t, _) = &self.retransmissions[i].command {
-                    if t == &host {
-                        self.retransmissions.remove(i);
-                        trace!("StopResolve: removed retransmission for {}", &host);
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-
-            // Notify the client.
-            match sender.send(HostnameResolutionEvent::SearchStopped(hostname)) {
+        if let Some((sender, _timeout)) = self.remove_hostname_subscription(&hostname) {
+            trace!("StopResolve: removed queryer for {}", hostname);
+            match sender.try_send(HostnameResolutionEvent::SearchStopped(hostname)) {
                 Ok(()) => trace!("Sent SearchStopped to the listener"),
                 Err(e) => debug!("Failed to send SearchStopped: {}", e),
             }
@@ -4191,7 +4657,7 @@ impl Zeroconf {
 
     fn exec_command_register_resend(&mut self, fullname: String, if_index: u32) -> MyResult<()> {
         let Some(info) = self.my_services.get_mut(&fullname) else {
-            trace!("announce: cannot find such service {}", &fullname);
+            trace!("announce: cannot find such service {}", fullname);
             return Ok(());
         };
 
@@ -4222,7 +4688,7 @@ impl Zeroconf {
 
             notify_monitors(
                 &mut self.monitors,
-                DaemonEvent::Announce(service_name, format!("{}:{}", hostname, &intf.name)),
+                DaemonEvent::Announce(service_name, format!("{}:{}", hostname, intf.name)),
             );
             info.set_status(if_index, ServiceStatus::Announced);
         } else {
@@ -4243,11 +4709,11 @@ impl Zeroconf {
         though its TTL may indicate that it is not yet due to expire, that
         record SHOULD be promptly flushed from the cache.
         */
-        let now = current_time_millis();
+        let now = Instant::now();
         let expire_at = if repeating {
             None
         } else {
-            Some(now + timeout.as_millis() as u64)
+            Some(now + Duration::from_millis(timeout.as_millis() as u64))
         };
 
         // send query for the resource records.
@@ -4264,7 +4730,10 @@ impl Zeroconf {
                 self.add_timer(new_expire); // ensure a check for the new expire time.
 
                 // schedule a resend 1 second later
-                self.add_retransmission(now + 1000, Command::Verify(instance, timeout));
+                self.add_retransmission(
+                    now + Duration::from_millis(1000),
+                    Command::Verify(instance, timeout),
+                );
             }
         }
     }
@@ -4276,7 +4745,7 @@ impl Zeroconf {
         let mut new_timers = HashSet::new();
         let mut query_addr_count = 0;
 
-        for (ty_domain, _sender) in self.service_queriers.iter() {
+        for ty_domain in self.service_queriers.keys() {
             let refreshed_timers = self.cache.refresh_due_ptr(ty_domain);
             if !refreshed_timers.is_empty() {
                 trace!("sending refresh query for PTR: {}", ty_domain);
@@ -4287,7 +4756,7 @@ impl Zeroconf {
 
             let (instances, timers) = self.cache.refresh_due_srv_txt(ty_domain);
             for (instance, types) in instances {
-                trace!("sending refresh query for: {}", &instance);
+                trace!("sending refresh query for: {}", instance);
                 let query_vec = types
                     .into_iter()
                     .map(|ty| (instance.as_str(), ty))
@@ -4316,6 +4785,8 @@ impl Zeroconf {
 }
 
 /// Adds one or more answers of a service for incoming msg and RR entry name.
+///
+/// RFC 6762 section 8.1: leaves out the records that are still being probed.
 fn add_answer_of_service(
     out: &mut DnsOutgoing,
     msg: &DnsIncoming,
@@ -4323,8 +4794,16 @@ fn add_answer_of_service(
     service: &ServiceInfo,
     qtype: RRType,
     intf_addrs: Vec<IpAddr>,
+    dns_registry: &DnsRegistry,
 ) {
-    if qtype == RRType::SRV || qtype == RRType::ANY {
+    // Use the names after any rename, as announced. The probes are keyed by
+    // them too.
+    let fullname = dns_registry.resolve_name(service.get_fullname());
+    let hostname = dns_registry.resolve_name(service.get_hostname());
+
+    if (qtype == RRType::SRV || qtype == RRType::ANY)
+        && !dns_registry.is_type_probing(fullname, RRType::SRV)
+    {
         out.add_answer(
             msg,
             DnsSrv::new(
@@ -4334,12 +4813,14 @@ fn add_answer_of_service(
                 service.get_priority(),
                 service.get_weight(),
                 service.get_port(),
-                service.get_hostname().to_string(),
+                hostname.to_string(),
             ),
         );
     }
 
-    if qtype == RRType::TXT || qtype == RRType::ANY {
+    if (qtype == RRType::TXT || qtype == RRType::ANY)
+        && !dns_registry.is_type_probing(fullname, RRType::TXT)
+    {
         out.add_answer(
             msg,
             DnsTxt::new(
@@ -4352,9 +4833,12 @@ fn add_answer_of_service(
     }
 
     if qtype == RRType::SRV {
-        for address in intf_addrs {
+        for address in intf_addrs
+            .into_iter()
+            .filter(|addr| !dns_registry.is_address_probing(hostname, addr))
+        {
             out.add_additional_answer(DnsAddress::new(
-                service.get_hostname(),
+                hostname,
                 ip_address_rr_type(&address),
                 CLASS_IN | CLASS_CACHE_FLUSH,
                 service.get_host_ttl(),
@@ -4363,6 +4847,32 @@ fn add_answer_of_service(
             ));
         }
     }
+}
+
+/// Returns true if `addr` is one of our own addresses for `hostname` on `intf`,
+/// i.e. one of our services publishes it on `intf` for that hostname (original
+/// or renamed).
+///
+/// Note: an address being on `intf` is not enough to call it ours. It might be an
+/// address that our services don't publish, that is a real conflict.
+fn is_own_address(
+    services: &HashMap<String, ServiceInfo>,
+    intf: &MyIntf,
+    dns_registry: &DnsRegistry,
+    hostname: &str,
+    addr: &IpAddr,
+) -> bool {
+    services.values().any(|service| {
+        let original = service.get_hostname();
+        let current = dns_registry.resolve_name(original);
+        let same_host =
+            original.eq_ignore_ascii_case(hostname) || current.eq_ignore_ascii_case(hostname);
+        same_host
+            && match addr {
+                IpAddr::V4(_) => service.get_addrs_on_my_intf_v4(intf).contains(addr),
+                IpAddr::V6(_) => service.get_addrs_on_my_intf_v6(intf).contains(addr),
+            }
+    })
 }
 
 /// Answers a query for a hostname we own: A/AAAA (address records), SVCB/HTTPS
@@ -4393,15 +4903,21 @@ fn answer_hostname_question(
         let service_hostname = dns_registry.resolve_name(service.get_hostname());
 
         if service_hostname.to_lowercase() == question.entry_name().to_lowercase() {
-            let ipv4 = service.get_addrs_on_my_intf_v4(intf);
-            let ipv6 = service.get_addrs_on_my_intf_v6(intf);
+            // RFC 6762 section 8.1: don't answer with an address record that
+            // is still being probed.
+            let not_probing =
+                |addr: &IpAddr| !dns_registry.is_address_probing(service_hostname, addr);
+            let mut ipv4 = service.get_addrs_on_my_intf_v4(intf);
+            let mut ipv6 = service.get_addrs_on_my_intf_v6(intf);
+            has_ipv4 |= !ipv4.is_empty();
+            has_ipv6 |= !ipv6.is_empty();
+            ipv4.retain(not_probing);
+            ipv6.retain(not_probing);
             if ipv4.is_empty() && ipv6.is_empty() {
                 continue;
             }
             hostname = Some(service_hostname);
             host_ttl = host_ttl.min(service.get_host_ttl());
-            has_ipv4 |= !ipv4.is_empty();
-            has_ipv6 |= !ipv6.is_empty();
             // Pick addresses based on the question type, not the
             // socket family. RFC 6762 doesn't require A queries
             // to come over IPv4 transport — Android's getaddrinfo
@@ -4468,12 +4984,18 @@ pub enum ServiceEvent {
     SearchStarted(String),
 
     /// Found a specific (service_type, fullname).
+    ///
+    /// A dot or backslash in the instance name is escaped in the fullname. Use
+    /// [`instance_name_unescaped`](crate::instance_name_unescaped) to get a readable
+    /// instance name.
     ServiceFound(String, String),
 
     /// Resolved a service instance in a ResolvedService struct.
     ServiceResolved(Box<ResolvedService>),
 
     /// A service instance (service_type, fullname) was removed.
+    ///
+    /// The fullname is escaped as in [`ServiceEvent::ServiceFound`].
     ServiceRemoved(String, String),
 
     /// Stopped searching for a service type.
@@ -4652,6 +5174,13 @@ enum DaemonOption {
 /// The length of Service Domain name supported in this lib.
 const DOMAIN_LEN: usize = "._tcp.local.".len();
 
+/// Returns how long the system slept, given how far `Instant` and the wall
+/// clock moved over the same period, or `None` if it did not sleep.
+fn slept_duration(instant_elapsed: Duration, wall_elapsed: Option<Duration>) -> Option<Duration> {
+    let gap = wall_elapsed?.checked_sub(instant_elapsed)?;
+    (gap > SLEEP_DETECTION_THRESHOLD).then_some(gap)
+}
+
 /// Validate the length of "service_name" in a "_<service_name>.<domain_name>." string.
 fn check_service_name_length(ty_domain: &str, limit: u8) -> Result<()> {
     if ty_domain.len() <= DOMAIN_LEN + 1 {
@@ -4732,33 +5261,6 @@ fn check_hostname(hostname: &str) -> Result<()> {
     }
 
     Ok(())
-}
-
-fn call_service_listener(
-    listeners_map: &HashMap<String, Sender<ServiceEvent>>,
-    ty_domain: &str,
-    event: ServiceEvent,
-) {
-    if let Some(listener) = listeners_map.get(ty_domain) {
-        match listener.send(event) {
-            Ok(()) => trace!("Sent event to listener successfully"),
-            Err(e) => debug!("Failed to send event: {}", e),
-        }
-    }
-}
-
-fn call_hostname_resolution_listener(
-    listeners_map: &HashMap<String, (Sender<HostnameResolutionEvent>, Option<u64>)>,
-    hostname: &str,
-    event: HostnameResolutionEvent,
-) {
-    let hostname_lower = hostname.to_lowercase();
-    if let Some(listener) = listeners_map.get(&hostname_lower).map(|(l, _)| l) {
-        match listener.send(event) {
-            Ok(()) => trace!("Sent event to listener successfully"),
-            Err(e) => debug!("Failed to send event: {}", e),
-        }
-    }
 }
 
 /// Returns valid network interfaces in the host system.
@@ -4955,7 +5457,7 @@ fn unicast_on_intf(packet: &[u8], if_name: &str, dest: SocketAddr, socket: &PktI
         Err(e) => trace!(
             "Failed to send unicast to {} via {:?}: {}",
             dest,
-            &if_name,
+            if_name,
             e
         ),
     }
@@ -4995,7 +5497,7 @@ fn multicast_on_intf(
             if_index,
             if_addr.ip()
         ),
-        Err(e) => trace!("Failed to send to {} via {:?}: {}", addr, &if_name, e),
+        Err(e) => trace!("Failed to send to {} via {:?}: {}", addr, if_name, e),
     }
 }
 
@@ -5009,7 +5511,7 @@ fn valid_instance_name(name: &str) -> bool {
 fn notify_monitors(monitors: &mut Vec<Sender<DaemonEvent>>, event: DaemonEvent) {
     monitors.retain(|sender| {
         if let Err(e) = sender.try_send(event.clone()) {
-            debug!("notify_monitors: try_send: {}", &e);
+            debug!("notify_monitors: try_send: {}", e);
             if matches!(e, TrySendError::Disconnected(_)) {
                 return false; // This monitor is dropped.
             }
@@ -5035,7 +5537,7 @@ fn prepare_announce(
     if intf_addrs.is_empty() {
         debug!(
             "prepare_announce (ipv4: {is_ipv4}): no valid addrs on interface {}",
-            &intf.name
+            intf.name
         );
         return None;
     }
@@ -5045,36 +5547,30 @@ fn prepare_announce(
 
     debug!(
         "prepare to announce service {service_fullname} on {:?}",
-        &intf_addrs
+        intf_addrs
     );
 
     let mut probing_count = 0;
     let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
-    let create_time = current_time_millis() + fastrand::u64(0..250);
+    let create_time = Instant::now() + Duration::from_millis(fastrand::u64(0..250));
 
-    out.add_answer_at_time(
-        DnsPointer::new(
-            info.get_type(),
+    out.add_answer_record(DnsPointer::new(
+        info.get_type(),
+        RRType::PTR,
+        CLASS_IN,
+        info.get_other_ttl(),
+        service_fullname.to_string(),
+    ));
+
+    if let Some(sub) = info.get_subtype() {
+        trace!("Adding subdomain {}", sub);
+        out.add_answer_record(DnsPointer::new(
+            sub,
             RRType::PTR,
             CLASS_IN,
             info.get_other_ttl(),
             service_fullname.to_string(),
-        ),
-        0,
-    );
-
-    if let Some(sub) = info.get_subtype() {
-        trace!("Adding subdomain {}", sub);
-        out.add_answer_at_time(
-            DnsPointer::new(
-                sub,
-                RRType::PTR,
-                CLASS_IN,
-                info.get_other_ttl(),
-                service_fullname.to_string(),
-            ),
-            0,
-        );
+        ));
     }
 
     // SRV records.
@@ -5097,7 +5593,7 @@ fn prepare_announce(
     if !info.requires_probe()
         || dns_registry.is_probing_done(&srv, info.get_fullname(), create_time)
     {
-        out.add_answer_at_time(srv, 0);
+        out.add_answer_record(srv);
     } else {
         probing_count += 1;
     }
@@ -5118,7 +5614,7 @@ fn prepare_announce(
     if !info.requires_probe()
         || dns_registry.is_probing_done(&txt, info.get_fullname(), create_time)
     {
-        out.add_answer_at_time(txt, 0);
+        out.add_answer_record(txt);
     } else {
         probing_count += 1;
     }
@@ -5143,7 +5639,7 @@ fn prepare_announce(
         if !info.requires_probe()
             || dns_registry.is_probing_done(&dns_addr, info.get_fullname(), create_time)
         {
-            out.add_answer_at_time(dns_addr, 0);
+            out.add_answer_record(dns_addr);
         } else {
             probing_count += 1;
         }
@@ -5169,7 +5665,7 @@ fn announce_service_on_intf(
     if let Some(mut out) = prepare_announce(info, intf, dns_registry, is_ipv4) {
         // RFC 6762 §6: a record MUST NOT be multicast on an interface more than
         // once per second. Announcements are unsolicited multicast responses.
-        dns_registry.apply_multicast_rate_limit(&mut out, current_time_millis(), is_ipv4);
+        dns_registry.apply_multicast_rate_limit(&mut out, Instant::now(), is_ipv4);
         if out.answers_count() > 0 {
             let _ = send_dns_outgoing(&out, intf, sock, port, None, None)?;
         }
@@ -5247,8 +5743,8 @@ fn hostname_change(original: &str) -> String {
 /// that are finished.
 fn check_probing(
     dns_registry: &mut DnsRegistry,
-    timers: &mut BinaryHeap<Reverse<u64>>,
-    now: u64,
+    timers: &mut BinaryHeap<Reverse<Instant>>,
+    now: Instant,
 ) -> (DnsOutgoing, Vec<String>) {
     let mut expired_probes = Vec::new();
     let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
@@ -5313,7 +5809,7 @@ fn handle_expired_probes(
                     rr_type: record.get_type(),
                     intf_name: intf_name.to_string(),
                 };
-                debug!("Name change event: {:?}", &event);
+                debug!("Name change event: {:?}", event);
                 notify_monitors(monitors, DaemonEvent::NameChange(event));
             }
         }
@@ -5388,28 +5884,34 @@ fn resolve_addr_to_index(if_kind: IfKind, interfaces: &[Interface]) -> IfKind {
 }
 
 #[cfg(test)]
+mod subtype_queries;
+
+#[cfg(test)]
 mod tests {
     use super::{
-        _new_socket_bind, check_domain_suffix, check_service_name_length, hostname_change,
-        my_ip_interfaces, name_change, resolve_max_packet_size, send_dns_outgoing_impl,
-        valid_instance_name, valid_ip_on_intf, DaemonEvent, HostnameResolutionEvent, IfKind,
-        MaxPacketSizeSelection, MyIntf, SendConfig, ServiceDaemon, ServiceEvent, ServiceInfo,
-        GROUP_ADDR_V4, INITIAL_QUERY_DELAY_MAX_MILLIS, INITIAL_QUERY_DELAY_MIN_MILLIS,
-        MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT, MDNS_PORT, MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY,
-        SHARED_RESPONSE_DELAY_MAX_MILLIS, SHARED_RESPONSE_DELAY_MIN_MILLIS,
+        _new_socket_bind, answer_hostname_question, check_domain_suffix, check_service_name_length,
+        hostname_change, ip_address_rr_type, is_own_address, my_ip_interfaces, name_change,
+        resolve_max_packet_size, send_dns_outgoing_impl, valid_instance_name, valid_ip_on_intf,
+        DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection, MyIntf, SendConfig,
+        ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, INITIAL_QUERY_DELAY_MAX_MILLIS,
+        INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT, MDNS_PORT,
+        MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY, SHARED_RESPONSE_DELAY_MAX_MILLIS,
+        SHARED_RESPONSE_DELAY_MIN_MILLIS,
     };
     use crate::{
         dns_parser::{
-            DnsAddress, DnsEntryExt, DnsIncoming, DnsOutgoing, DnsPointer, DnsSrv, InterfaceId,
-            RRType, ScopedIp, CLASS_IN, FLAGS_AA, FLAGS_QR_QUERY, FLAGS_QR_RESPONSE,
-            LEGACY_UNICAST_MAX_TTL,
+            DnsAddress, DnsEntryExt, DnsIncoming, DnsOutgoing, DnsPointer, DnsRecordBox,
+            DnsRecordExt, DnsSrv, DnsTxt, InterfaceId, RRType, ScopedIp, CLASS_CACHE_FLUSH,
+            CLASS_IN, FLAGS_AA, FLAGS_QR_QUERY, FLAGS_QR_RESPONSE, LEGACY_UNICAST_MAX_TTL,
         },
         service_daemon::{add_answer_of_service, check_hostname},
+        service_info::{DnsRegistry, Probe, ServiceStatus},
     };
     use if_addrs::{IfAddr, Ifv4Addr, Ifv6Addr, Interface};
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
+        thread,
         time::{Duration, Instant, SystemTime},
     };
     use test_log::test;
@@ -5445,27 +5947,506 @@ mod tests {
         })
     }
 
+    /// Builds a daemon on a private port. `Zeroconf::new` joins the mDNS group on
+    /// every host interface, loopback included.
+    fn new_test_zeroconf() -> super::Zeroconf {
+        let (daemon, _receiver) = new_test_zeroconf_with_receiver();
+        daemon
+    }
+
+    /// Same setup as [`new_test_zeroconf`], plus the command receiver.
+    fn new_test_zeroconf_with_receiver() -> (super::Zeroconf, flume::Receiver<super::Command>) {
+        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (sender, receiver) = flume::bounded(100);
+        let poller = mio::Poll::new().unwrap();
+        let waker = std::sync::Arc::new(
+            mio::Waker::new(poller.registry(), mio::Token(super::WAKER_EVENT_KEY)).unwrap(),
+        );
+        (
+            super::Zeroconf::new(
+                waker,
+                poller,
+                super::MulticastSockets::new(port),
+                port,
+                sender,
+            ),
+            receiver,
+        )
+    }
+
+    fn recv_status(receiver: &flume::Receiver<super::DaemonStatus>) -> super::DaemonStatus {
+        receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("daemon command was not processed within 2s")
+    }
+
+    /// Submit `status` until it is accepted or the deadline passes.
+    /// `Error::Again` is retried because the command channel is bounded.
+    fn status_until_accepted(daemon: &ServiceDaemon) -> flume::Receiver<super::DaemonStatus> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match daemon.status() {
+                Ok(receiver) => return receiver,
+                Err(crate::Error::Again) if Instant::now() < deadline => thread::yield_now(),
+                Err(e) => panic!("status command was not accepted: {}", e),
+            }
+        }
+    }
+
+    #[test]
+    fn test_waker_wakes_sleeping_daemon() {
+        let daemon = ServiceDaemon::new().unwrap();
+        // The first response means the thread has already run a loop iteration
+        // and returned to `poll` before the second command is submitted.
+        let first = status_until_accepted(&daemon);
+        assert!(matches!(
+            recv_status(&first),
+            super::DaemonStatus::Running(_)
+        ));
+
+        let second = status_until_accepted(&daemon);
+        assert!(matches!(
+            recv_status(&second),
+            super::DaemonStatus::Running(_)
+        ));
+
+        let shutdown = daemon.shutdown().unwrap();
+        assert_eq!(recv_status(&shutdown), super::DaemonStatus::Shutdown);
+    }
+
+    #[test]
+    fn test_command_submitted_immediately_after_construction() {
+        let daemon = ServiceDaemon::new().unwrap();
+        let status = daemon.status().expect("enqueue during startup");
+        assert!(matches!(
+            recv_status(&status),
+            super::DaemonStatus::Running(_)
+        ));
+        let shutdown = daemon.shutdown().unwrap();
+        assert_eq!(recv_status(&shutdown), super::DaemonStatus::Shutdown);
+    }
+
+    #[test]
+    fn test_concurrent_commands_from_cloned_handles() {
+        let daemon = ServiceDaemon::new().unwrap();
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let daemon = daemon.clone();
+            handles.push(thread::spawn(move || {
+                let mut statuses = Vec::new();
+                for _ in 0..20 {
+                    let receiver = status_until_accepted(&daemon);
+                    statuses.push(recv_status(&receiver));
+                }
+                statuses
+            }));
+        }
+
+        for handle in handles {
+            let statuses = handle.join().expect("status thread");
+            assert_eq!(statuses.len(), 20);
+            assert!(statuses
+                .iter()
+                .all(|s| matches!(s, super::DaemonStatus::Running(_))));
+        }
+
+        let shutdown = daemon.shutdown().unwrap();
+        assert_eq!(recv_status(&shutdown), super::DaemonStatus::Shutdown);
+    }
+
+    #[test]
+    fn test_send_cmd_to_self_wakes_poll_and_queues_every_command() {
+        let (mut daemon, receiver) = new_test_zeroconf_with_receiver();
+        for i in 0..5 {
+            daemon
+                .send_cmd_to_self(super::Command::StopBrowse(format!("svc{i}._udp.local.")))
+                .unwrap();
+        }
+
+        let started = Instant::now();
+        let mut events = mio::Events::with_capacity(16);
+        daemon
+            .poller
+            .poll(&mut events, Some(Duration::from_secs(2)))
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "poll waited on a timer instead of the waker"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|ev| ev.token().0 == super::WAKER_EVENT_KEY),
+            "expected a waker event"
+        );
+
+        let mut queued = 0;
+        while receiver.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 5, "coalesced wakeups must not drop queued commands");
+    }
+
+    #[test]
+    fn test_command_channel_full_and_disconnected() {
+        let poller = mio::Poll::new().unwrap();
+        let waker = std::sync::Arc::new(
+            mio::Waker::new(poller.registry(), mio::Token(super::WAKER_EVENT_KEY)).unwrap(),
+        );
+        let (sender, receiver) = flume::bounded(1);
+        let daemon = ServiceDaemon {
+            sender,
+            waker: waker.clone(),
+        };
+
+        daemon
+            .send_cmd(super::Command::StopBrowse("_full._udp.local.".to_string()))
+            .unwrap();
+        assert_eq!(
+            daemon
+                .send_cmd(super::Command::StopBrowse("_full._udp.local.".to_string()))
+                .unwrap_err(),
+            crate::Error::Again
+        );
+
+        drop(receiver);
+        assert_eq!(
+            daemon
+                .send_cmd(super::Command::StopBrowse(
+                    "_closed._udp.local.".to_string()
+                ))
+                .unwrap_err(),
+            crate::Error::DaemonShutdown
+        );
+        // Keep the poller alive for the waker registration above.
+        drop(poller);
+    }
+
+    #[test]
+    fn test_dropped_clone_does_not_stop_waking_remaining_handle() {
+        let daemon = ServiceDaemon::new().unwrap();
+        let remaining = daemon.clone();
+        drop(daemon);
+
+        let status = status_until_accepted(&remaining);
+        assert!(matches!(
+            recv_status(&status),
+            super::DaemonStatus::Running(_)
+        ));
+
+        let shutdown = remaining.shutdown().unwrap();
+        assert_eq!(recv_status(&shutdown), super::DaemonStatus::Shutdown);
+    }
+
+    /// Whether the daemon's IPv4 socket still holds the mDNS membership for `ip`.
+    ///
+    /// Joining again is the probe: it fails with `AddrInUse` only while the
+    /// membership exists.
+    ///
+    /// Not on Windows, which reports a repeated join as `WSAEINVAL`, not as
+    /// `AddrInUse`.
+    #[cfg(not(windows))]
+    fn holds_ipv4_membership(daemon: &super::Zeroconf, ip: &Ipv4Addr) -> bool {
+        let sock = daemon.ipv4_sock.as_ref().expect("no IPv4 socket");
+        match sock.pktinfo.join_multicast_v4(&super::GROUP_ADDR_V4, ip) {
+            Ok(()) => {
+                // Not a member: leave again, so the probe changes nothing.
+                let _ = sock.pktinfo.leave_multicast_v4(&super::GROUP_ADDR_V4, ip);
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => true,
+            Err(e) => panic!("unexpected join error on {}: {}", ip, e),
+        }
+    }
+
+    /// A second interface on 127.0.0.1, standing in for the macOS pairs that share
+    /// one IPv4 address (like the `bridge1NN` interfaces of VMs and containers).
+    #[cfg(not(windows))]
+    fn loopback_alias() -> Interface {
+        test_interface("mdns-sd-alias", 65_535, test_ifaddr_v4(Ipv4Addr::LOCALHOST))
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_interface_sharing_an_ipv4_address_is_recorded() {
+        let mut daemon = new_test_zeroconf();
+        assert!(
+            holds_ipv4_membership(&daemon, &Ipv4Addr::LOCALHOST),
+            "precondition: the daemon joined the group on loopback at startup"
+        );
+
+        let alias = loopback_alias();
+        daemon.add_interface(&alias, std::slice::from_ref(&alias));
+
+        // Joining 127.0.0.1 again fails with `AddrInUse`. Leaving the interface
+        // out would make every IP check retry the join, forever.
+        assert!(
+            daemon.my_intfs.contains_key(&65_535),
+            "an interface sharing an already-joined IPv4 address must be recorded"
+        );
+    }
+
+    /// Records `addrs` for a made-up interface, as if it had joined the mDNS group
+    /// on each IP version in there. Nothing on the host has these addresses, so
+    /// joining on them fails.
+    fn add_fake_intf(daemon: &mut super::Zeroconf, index: u32, addrs: &[IfAddr]) {
+        daemon.my_intfs.insert(
+            index,
+            MyIntf {
+                name: "mdns-sd-fake".to_string(),
+                index,
+                addrs: addrs.iter().cloned().collect(),
+                max_packet_size_v4: MAX_PKT_DEFAULT,
+                max_packet_size_v6: MAX_PKT_DEFAULT,
+            },
+        );
+    }
+
+    #[test]
+    fn test_second_address_reuses_interface_membership() {
+        let mut daemon = new_test_zeroconf();
+        let index = 65_534;
+        add_fake_intf(
+            &mut daemon,
+            index,
+            &[
+                test_ifaddr_v4(Ipv4Addr::new(192, 0, 2, 1)),
+                test_ifaddr_v6("2001:db8::1".parse().unwrap()),
+            ],
+        );
+
+        // The interface already holds both memberships, so no join is attempted
+        // (one would fail here), and the addresses are recorded.
+        let second_v4 = test_interface(
+            "mdns-sd-fake",
+            index,
+            test_ifaddr_v4(Ipv4Addr::new(192, 0, 2, 2)),
+        );
+        let second_v6 = test_interface(
+            "mdns-sd-fake",
+            index,
+            test_ifaddr_v6("2001:db8::2".parse().unwrap()),
+        );
+        for intf in [second_v4, second_v6] {
+            daemon.add_interface(&intf, std::slice::from_ref(&intf));
+            assert!(
+                daemon.my_intfs[&index].addrs.contains(&intf.addr),
+                "{} must be recorded under the existing membership",
+                intf.ip()
+            );
+        }
+    }
+
+    #[test]
+    fn test_failed_join_does_not_record_address() {
+        let mut daemon = new_test_zeroconf();
+        let (monitor, events) = flume::bounded(10);
+        daemon.monitors.push(monitor);
+        let index = 65_534;
+
+        // A new interface: nothing is recorded for it.
+        let v4 = test_interface(
+            "mdns-sd-fake",
+            index,
+            test_ifaddr_v4(Ipv4Addr::new(192, 0, 2, 1)),
+        );
+        daemon.add_interface(&v4, std::slice::from_ref(&v4));
+        assert!(!daemon.my_intfs.contains_key(&index));
+
+        // A known interface without an IPv4 membership: the IPv4 address is left
+        // out, so the next IP check tries to join again.
+        add_fake_intf(
+            &mut daemon,
+            index,
+            &[test_ifaddr_v6("2001:db8::1".parse().unwrap())],
+        );
+        daemon.add_interface(&v4, std::slice::from_ref(&v4));
+        assert!(!daemon.my_intfs[&index].addrs.contains(&v4.addr));
+
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(
+            !events.iter().any(|e| matches!(e, DaemonEvent::IpAdd(_))),
+            "a failed join must not be reported as IpAdd: {:?}",
+            events
+        );
+    }
+
+    /// Finds the interface `index` in a fresh status snapshot of `daemon`.
+    fn enabled_intf(daemon: &super::Zeroconf, index: u32) -> Option<super::EnabledIntf> {
+        daemon
+            .running_state()
+            .enabled_intfs()
+            .iter()
+            .find(|intf| intf.index() == index)
+            .cloned()
+    }
+
+    #[test]
+    fn test_running_state_reports_join_per_ip_version() {
+        let mut daemon = new_test_zeroconf();
+        let index = 65_534;
+        let v4 = test_interface(
+            "mdns-sd-fake",
+            index,
+            test_ifaddr_v4(Ipv4Addr::new(192, 0, 2, 1)),
+        );
+
+        // Nothing recorded, but the failed join is listed with its error.
+        daemon.add_interface(&v4, std::slice::from_ref(&v4));
+        let intf = enabled_intf(&daemon, index).expect("a failed join must be listed");
+        assert_eq!(intf.name(), "mdns-sd-fake");
+        let membership = intf.ipv4().expect("IPv4 was tried");
+        assert!(!membership.is_joined());
+        assert!(membership.join_error().is_some());
+        assert_eq!(
+            membership.addrs(),
+            &[IpAddr::from(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        assert!(intf.ipv6().is_none(), "no IPv6 address, not a failure");
+
+        // IPv6 joined, IPv4 still failed: reported independently.
+        add_fake_intf(
+            &mut daemon,
+            index,
+            &[test_ifaddr_v6("2001:db8::1".parse().unwrap())],
+        );
+        let intf = enabled_intf(&daemon, index).unwrap();
+        let v6 = intf.ipv6().expect("IPv6 is recorded");
+        assert!(v6.is_joined());
+        assert_eq!(v6.join_error(), None);
+        assert_eq!(v6.addrs(), &["2001:db8::1".parse::<IpAddr>().unwrap()]);
+        assert!(!intf.ipv4().unwrap().is_joined());
+
+        // A disabled address is no longer tried, so no longer listed.
+        daemon.del_interface_addr(&v4);
+        let intf = enabled_intf(&daemon, index).unwrap();
+        assert!(intf.ipv4().is_none());
+        assert!(intf.ipv6().unwrap().is_joined());
+    }
+
+    #[test]
+    fn test_ip_check_forgets_failed_join_of_gone_address() {
+        let mut daemon = new_test_zeroconf();
+        let index = 65_534;
+        let v4 = test_interface(
+            "mdns-sd-fake",
+            index,
+            test_ifaddr_v4(Ipv4Addr::new(192, 0, 2, 1)),
+        );
+        daemon.add_interface(&v4, std::slice::from_ref(&v4));
+        assert!(enabled_intf(&daemon, index).is_some());
+
+        // The host has no such interface, so the IP check drops the failure.
+        daemon.check_ip_changes();
+        assert!(enabled_intf(&daemon, index).is_none());
+        assert!(!daemon.join_failures.contains_key(&(index, true)));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_successful_join_clears_failure() {
+        let mut daemon = new_test_zeroconf();
+        let alias = loopback_alias();
+        let index = alias.index.unwrap();
+
+        // As if an earlier attempt had failed.
+        daemon.join_failures.insert(
+            (index, true),
+            super::JoinFailure {
+                name: alias.name.clone(),
+                addrs: HashSet::from([alias.addr.clone()]),
+                error: "earlier failure".to_string(),
+            },
+        );
+
+        // 127.0.0.1 is already joined on loopback, so this join succeeds.
+        daemon.add_interface(&alias, std::slice::from_ref(&alias));
+        assert!(daemon.join_failures.is_empty());
+        let intf = enabled_intf(&daemon, index).unwrap();
+        assert!(intf.ipv4().unwrap().is_joined());
+    }
+
+    #[test]
+    fn test_slept_duration() {
+        use super::{slept_duration, SLEEP_DETECTION_THRESHOLD};
+        let secs = Duration::from_secs;
+
+        // Both clocks moved together: no sleep.
+        assert_eq!(slept_duration(secs(60), Some(secs(60))), None);
+
+        // A gap within the threshold is drift between the clocks, not sleep.
+        let drift = secs(60) + SLEEP_DETECTION_THRESHOLD;
+        assert_eq!(slept_duration(secs(60), Some(drift)), None);
+
+        // The wall clock moved an hour further than `Instant`.
+        assert_eq!(slept_duration(secs(5), Some(secs(3605))), Some(secs(3600)));
+
+        // The wall clock moved less than `Instant`, or went backwards.
+        assert_eq!(slept_duration(secs(60), Some(secs(10))), None);
+        assert_eq!(slept_duration(secs(60), None), None);
+    }
+
+    /// Setting the IP check interval at runtime takes effect right away:
+    /// 0 disables the check, and a nonzero interval schedules the next one
+    /// from now, even when the check was disabled before.
+    #[test]
+    fn test_set_ip_check_interval_reschedules_the_check() {
+        let mut daemon = new_test_zeroconf();
+        daemon.schedule_ip_check(Instant::now());
+        assert!(
+            daemon.next_ip_check.is_some(),
+            "precondition: the default interval schedules a check"
+        );
+
+        // Disabling must cancel the check, not schedule one for `now` that
+        // would then repeat on every run loop iteration.
+        daemon.process_set_option(super::DaemonOption::IpCheckInterval(0));
+        assert_eq!(daemon.next_ip_check, None);
+
+        let before = Instant::now();
+        daemon.process_set_option(super::DaemonOption::IpCheckInterval(30_000));
+        let next = daemon
+            .next_ip_check
+            .expect("a nonzero interval must re-enable the check");
+        assert!(next >= before + Duration::from_secs(30));
+        assert!(next <= Instant::now() + Duration::from_secs(30));
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn test_removing_one_of_two_interfaces_sharing_an_ipv4_address_keeps_the_membership() {
+        let mut daemon = new_test_zeroconf();
+        let alias = loopback_alias();
+        // Recorded directly, so this tests the teardown alone.
+        daemon.my_intfs.insert(
+            65_535,
+            super::MyIntf {
+                name: alias.name.clone(),
+                index: 65_535,
+                addrs: HashSet::from([alias.addr.clone()]),
+                max_packet_size_v4: super::MAX_PKT_DEFAULT,
+                max_packet_size_v6: super::MAX_PKT_DEFAULT,
+            },
+        );
+
+        daemon.del_interface_addr(&alias);
+
+        assert!(
+            holds_ipv4_membership(&daemon, &Ipv4Addr::LOCALHOST),
+            "leaving by address would drop the membership the other interface still uses"
+        );
+    }
+
     #[test]
     fn test_excluded_address_preserves_announced_service() {
         use crate::service_info::ServiceStatus;
 
         for ipv4_service in [true, false] {
-            let signal = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let signal_addr = signal.local_addr().unwrap();
-            signal.set_nonblocking(true).unwrap();
-            let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let (sender, _receiver) = flume::bounded(100);
-            let mut daemon = super::Zeroconf::new(
-                mio::net::UdpSocket::from_std(signal),
-                mio::Poll::new().unwrap(),
-                port,
-                sender,
-                signal_addr,
-            );
+            let (mut daemon, _receiver) = new_test_zeroconf_with_receiver();
             let loopback = my_ip_interfaces(true)
                 .into_iter()
                 .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -5505,8 +6486,8 @@ mod tests {
                 .probing
                 .values_mut()
             {
-                probe.start_time = crate::current_time_millis() - 1000;
-                probe.next_send = 0;
+                probe.start_time = Instant::now() - Duration::from_millis(1000);
+                probe.next_send = probe.start_time;
             }
             daemon.probing_handler();
             assert_eq!(
@@ -5683,6 +6664,83 @@ mod tests {
         assert!(valid_instance_name("my-laser._printer._tcp.local."));
         assert!(valid_instance_name("my-laser.._printer._tcp.local."));
         assert!(!valid_instance_name("_printer._tcp.local."));
+    }
+
+    #[test]
+    fn test_custom_port_shared_response_is_delayed() {
+        let mut daemon = new_test_zeroconf();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let index = daemon
+            .my_intfs
+            .values()
+            .find(|intf| intf.addrs.iter().any(|addr| addr.ip() == address))
+            .unwrap()
+            .index;
+        let mut service = ServiceInfo::new(
+            "_custom-query._udp.local.",
+            "instance",
+            "custom-query.local.",
+            address,
+            8080,
+            None,
+        )
+        .unwrap();
+        service.set_status(index, crate::service_info::ServiceStatus::Announced);
+        daemon
+            .my_services
+            .insert(service.get_fullname().to_lowercase(), service);
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question("_custom-query._udp.local.", RRType::PTR);
+        let interface = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let packet = query
+            .to_data_on_wire(MAX_PKT_DEFAULT, address.is_ipv4())
+            .remove(0);
+        let query = DnsIncoming::new(packet, interface).unwrap();
+        daemon.handle_query(query, index, (address, daemon.port).into());
+        assert_eq!(daemon.delayed_responses.len(), 1);
+        assert_eq!(daemon.delayed_responses[0].out.answers_count(), 1);
+    }
+
+    #[test]
+    fn test_custom_port_response_preserves_multicast_records() {
+        let mut daemon = new_test_zeroconf();
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let index = daemon
+            .my_intfs
+            .values()
+            .find(|intf| intf.addrs.iter().any(|addr| addr.ip() == address))
+            .unwrap()
+            .index;
+        let interface = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question("custom-query.local.", RRType::A);
+        let packet = query
+            .to_data_on_wire(MAX_PKT_DEFAULT, address.is_ipv4())
+            .remove(0);
+        let query = DnsIncoming::new(packet, interface.clone()).unwrap();
+        let mut response = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        response.add_answer_record(DnsAddress::new(
+            "custom-query.local.",
+            RRType::A,
+            CLASS_IN | super::CLASS_CACHE_FLUSH,
+            120,
+            address,
+            interface.clone(),
+        ));
+        daemon.send_response(&mut response, &query, index, (address, daemon.port).into());
+        let packet = response
+            .to_data_on_wire(MAX_PKT_DEFAULT, address.is_ipv4())
+            .remove(0);
+        let response = DnsIncoming::new(packet, interface).unwrap();
+        assert!(response.questions().is_empty());
+        assert_eq!(response.answers()[0].get_record().get_ttl(), 120);
+        assert!(response.answers()[0].get_record().is_unique());
     }
 
     #[test]
@@ -6162,7 +7220,7 @@ mod tests {
             match event {
                 ServiceEvent::ServiceResolved(info) => {
                     resolved = true;
-                    println!("Resolved a service of {}", &info.fullname);
+                    println!("Resolved a service of {}", info.fullname);
                     break;
                 }
                 e => {
@@ -6244,7 +7302,7 @@ mod tests {
             match event {
                 ServiceEvent::ServiceResolved(info) => {
                     resolved = true;
-                    println!("Resolved a service of {}", &info.fullname);
+                    println!("Resolved a service of {}", info.fullname);
                     break;
                 }
                 e => {
@@ -6285,7 +7343,7 @@ mod tests {
         while let Ok(event) = browse_chan.recv_timeout(timeout) {
             if let ServiceEvent::ServiceResolved(info) = event {
                 resolved = true;
-                println!("Resolved a service of {}", &info.fullname);
+                println!("Resolved a service of {}", info.fullname);
                 break;
             }
         }
@@ -6299,7 +7357,7 @@ mod tests {
         let expire_timeout = Duration::from_secs(new_ttl as u64);
         while let Ok(event) = browse_chan.recv_timeout(expire_timeout) {
             if let ServiceEvent::ServiceRemoved(service_type, full_name) = event {
-                println!("Service removed: {}: {}", &service_type, &full_name);
+                println!("Service removed: {}: {}", service_type, full_name);
                 break;
             }
         }
@@ -6335,12 +7393,16 @@ mod tests {
         // Create a mDNS client for resolving the hostname.
         let client = ServiceDaemon::new().expect("Failed to create client");
         let event_receiver = client.resolve_hostname(hostname, None).unwrap();
+
+        // Bound the wait so the test fails instead of hanging when the
+        // address is never resolved (e.g. multicast blocked on the interface).
+        let resolve_timeout = Duration::from_secs(5);
         let resolved = loop {
-            match event_receiver.recv() {
+            match event_receiver.recv_timeout(resolve_timeout) {
                 Ok(HostnameResolutionEvent::AddressesFound(found_hostname, addresses)) => {
                     assert_eq!(found_hostname, hostname);
                     assert!(addresses.contains(&service_ip_addr));
-                    println!("address found: {:?}", &addresses);
+                    println!("address found: {:?}", addresses);
                     break true;
                 }
                 Ok(HostnameResolutionEvent::SearchStopped(_)) => break false,
@@ -6364,7 +7426,7 @@ mod tests {
 
                     println!(
                         "address removed: hostname: {} addresses: {:?}",
-                        &hostname, &addresses
+                        hostname, addresses
                     );
                     break true;
                 }
@@ -6419,7 +7481,7 @@ mod tests {
         while let Ok(event) = browse_chan.recv_timeout(timeout) {
             if let ServiceEvent::ServiceResolved(info) = event {
                 resolved = true;
-                println!("Resolved a service of {}", &info.fullname);
+                println!("Resolved a service of {}", info.fullname);
                 break;
             }
         }
@@ -6429,7 +7491,7 @@ mod tests {
         // wait over 80% of TTL, and refresh PTR should be sent out.
         let timeout = Duration::from_millis(new_ttl as u64 * 1000 * 90 / 100);
         while let Ok(event) = browse_chan.recv_timeout(timeout) {
-            println!("event: {:?}", &event);
+            println!("event: {:?}", event);
         }
 
         // verify refresh counter.
@@ -6467,6 +7529,633 @@ mod tests {
         assert_eq!(hostname_change("foo-2.local."), "foo-3.local.");
         assert_eq!(hostname_change("foo-9"), "foo-10");
         assert_eq!(hostname_change("test-42.domain."), "test-43.domain.");
+    }
+
+    /// An interface with the IPv4 address 192.168.1.10, and an announced service
+    /// with `service_addrs` whose hostname was renamed from `rename545.local.`
+    /// to `rename545-2.local.`.
+    fn renamed_host_fixture(
+        service_addrs: &[IpAddr],
+    ) -> (MyIntf, HashMap<String, ServiceInfo>, DnsRegistry) {
+        let intf = MyIntf {
+            name: "dummy0".to_string(),
+            index: 1,
+            addrs: HashSet::from([test_ifaddr_v4(Ipv4Addr::new(192, 168, 1, 10))]),
+            max_packet_size_v4: MAX_PKT_DEFAULT,
+            max_packet_size_v6: MAX_PKT_DEFAULT,
+        };
+        let mut service = ServiceInfo::new(
+            "_rename-test._tcp.local.",
+            "instance",
+            "rename545.local.",
+            service_addrs,
+            8080,
+            None,
+        )
+        .unwrap();
+        service.set_status(intf.index, ServiceStatus::Announced);
+        let services = HashMap::from([(service.get_fullname().to_lowercase(), service)]);
+        let mut registry = DnsRegistry::new();
+        registry.name_changes.insert(
+            "rename545.local.".to_string(),
+            "rename545-2.local.".to_string(),
+        );
+        (intf, services, registry)
+    }
+
+    fn probe_address(registry: &mut DnsRegistry, intf: &MyIntf, name: &str, addr: IpAddr) {
+        registry
+            .probing
+            .entry(name.to_string())
+            .or_insert_with(|| Probe::new(Instant::now()))
+            .insert_record(
+                DnsAddress::new(
+                    name,
+                    ip_address_rr_type(&addr),
+                    CLASS_IN | CLASS_CACHE_FLUSH,
+                    120,
+                    addr,
+                    intf.into(),
+                )
+                .boxed(),
+            );
+    }
+
+    /// Returns the type and address of each answer to a `qtype` question for `name`.
+    fn answer_hostname(
+        intf: &MyIntf,
+        services: &HashMap<String, ServiceInfo>,
+        registry: &DnsRegistry,
+        name: &str,
+        qtype: RRType,
+    ) -> Vec<(RRType, Option<IpAddr>)> {
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question(name, qtype);
+        let packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
+        let msg = DnsIncoming::new(packets[0].clone(), intf.into()).unwrap();
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        answer_hostname_question(
+            services,
+            intf,
+            &msg.questions()[0],
+            registry,
+            &mut out,
+            &msg,
+        );
+        out._answers()
+            .iter()
+            .map(|r| {
+                let addr = r.any().downcast_ref::<DnsAddress>().map(|a| a.ip());
+                (r.get_type(), addr)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_answer_hostname_question_skips_probing_addresses() {
+        let addr_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let addr_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let (intf, services, mut registry) = renamed_host_fixture(&[addr_a, addr_b]);
+        let new_name = "rename545-2.local.";
+
+        let mut answers = answer_hostname(&intf, &services, &registry, new_name, RRType::ANY);
+        answers.sort();
+        assert_eq!(
+            answers,
+            vec![(RRType::A, Some(addr_a)), (RRType::A, Some(addr_b))]
+        );
+
+        // An address still being probed under the new name is not ours yet.
+        probe_address(&mut registry, &intf, new_name, addr_a);
+        let answers = answer_hostname(&intf, &services, &registry, new_name, RRType::ANY);
+        assert_eq!(answers, vec![(RRType::A, Some(addr_b))]);
+
+        // While all addresses are probed, answer nothing, not even a negative
+        // answer for the absent address family.
+        probe_address(&mut registry, &intf, new_name, addr_b);
+        for qtype in [RRType::A, RRType::AAAA, RRType::ANY] {
+            let answers = answer_hostname(&intf, &services, &registry, new_name, qtype);
+            assert!(answers.is_empty(), "{:?}: {:?}", qtype, answers);
+        }
+    }
+
+    #[test]
+    fn test_answer_hostname_question_no_nsec_for_probing_family() {
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x11));
+        let (mut intf, services, mut registry) = renamed_host_fixture(&[v4, v6]);
+        intf.addrs.insert(test_ifaddr_v6(Ipv6Addr::new(
+            0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10,
+        )));
+        let name = "rename545-2.local.";
+        let ask = |registry: &DnsRegistry, qtype| {
+            answer_hostname(&intf, &services, registry, name, qtype)
+        };
+
+        // IPv4 is active and IPv6 is still being probed. IPv6 exists, so an
+        // AAAA query gets no answer yet, and no NSEC denying it either.
+        probe_address(&mut registry, &intf, name, v6);
+        assert!(ask(&registry, RRType::AAAA).is_empty());
+        assert_eq!(ask(&registry, RRType::A), vec![(RRType::A, Some(v4))]);
+        assert_eq!(ask(&registry, RRType::ANY), vec![(RRType::A, Some(v4))]);
+
+        // The NSEC for another type still lists AAAA as present.
+        let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+        query.add_question(name, RRType::SVCB);
+        let packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
+        let msg = DnsIncoming::new(packets[0].clone(), (&intf).into()).unwrap();
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        answer_hostname_question(
+            &services,
+            &intf,
+            &msg.questions()[0],
+            &registry,
+            &mut out,
+            &msg,
+        );
+        let nsec = out._answers()[0]
+            .any()
+            .downcast_ref::<super::DnsNSec>()
+            .unwrap();
+        assert_eq!(nsec._types(), vec![RRType::A as u16, RRType::AAAA as u16]);
+
+        // The other way round: IPv6 is active and IPv4 is still being probed.
+        registry.probing.clear();
+        probe_address(&mut registry, &intf, name, v4);
+        assert!(ask(&registry, RRType::A).is_empty());
+        assert_eq!(ask(&registry, RRType::AAAA), vec![(RRType::AAAA, Some(v6))]);
+
+        // Two services on the host: one with only the IPv6 address, still
+        // being probed, and one with only the active IPv4 address. IPv6 still
+        // exists for the host, so it is not denied.
+        let mut v6_service = ServiceInfo::new(
+            "_rename-test._tcp.local.",
+            "instance-v6",
+            "rename545.local.",
+            &[v6][..],
+            8080,
+            None,
+        )
+        .unwrap();
+        v6_service.set_status(intf.index, ServiceStatus::Announced);
+        let (_, mut two_services, mut registry) = renamed_host_fixture(&[v4]);
+        two_services.insert(v6_service.get_fullname().to_lowercase(), v6_service);
+        probe_address(&mut registry, &intf, name, v6);
+        assert!(answer_hostname(&intf, &two_services, &registry, name, RRType::AAAA).is_empty());
+        assert_eq!(
+            answer_hostname(&intf, &two_services, &registry, name, RRType::A),
+            vec![(RRType::A, Some(v4))]
+        );
+
+        // A family the host doesn't have at all is still denied.
+        let (intf, services, registry) = renamed_host_fixture(&[v4]);
+        assert_eq!(
+            answer_hostname(&intf, &services, &registry, name, RRType::AAAA),
+            vec![(RRType::NSEC, None)]
+        );
+    }
+
+    #[test]
+    fn test_is_own_address() {
+        let intf_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let service_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let other_addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 12));
+        let (intf, services, registry) = renamed_host_fixture(&[service_addr]);
+        let own = |hostname: &str, addr: IpAddr| {
+            is_own_address(&services, &intf, &registry, hostname, &addr)
+        };
+
+        // An address the service publishes, under the renamed and the
+        // original hostname.
+        assert!(own("rename545-2.local.", service_addr));
+        assert!(own("RENAME545.local.", service_addr));
+        // Not ours, not even an address of the interface itself: another
+        // responder on this host can claim the hostname with it.
+        assert!(!own("rename545-2.local.", intf_addr));
+        assert!(!own("rename545-2.local.", other_addr));
+        assert!(!own("other.local.", service_addr));
+    }
+
+    /// Adds `record` to the probe for its name in `registry`.
+    fn probe_record(registry: &mut DnsRegistry, record: DnsRecordBox) {
+        registry
+            .probing
+            .entry(record.get_name().to_string())
+            .or_insert_with(|| Probe::new(Instant::now()))
+            .insert_record(record);
+    }
+
+    /// Returns the type and address of each record in `records`.
+    fn record_summary(records: &[DnsRecordBox]) -> Vec<(RRType, Option<IpAddr>)> {
+        records
+            .iter()
+            .map(|r| {
+                let addr = r.any().downcast_ref::<DnsAddress>().map(|a| a.ip());
+                (r.get_type(), addr)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_add_answer_of_service_skips_probing_records() {
+        let addr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let (intf, services, mut registry) = renamed_host_fixture(&[addr]);
+        let service = services.values().next().unwrap();
+        let fullname = service.get_fullname().to_string();
+
+        let answer = |registry: &DnsRegistry| {
+            let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+            query.add_question(&fullname, RRType::ANY);
+            let packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            let msg = DnsIncoming::new(packets[0].clone(), (&intf).into()).unwrap();
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            add_answer_of_service(
+                &mut out,
+                &msg,
+                &fullname,
+                service,
+                RRType::ANY,
+                vec![addr],
+                registry,
+            );
+            record_summary(out._answers())
+        };
+
+        assert_eq!(
+            answer(&registry),
+            vec![(RRType::SRV, None), (RRType::TXT, None)]
+        );
+
+        // The SRV record is still being probed, e.g. with the new hostname.
+        probe_record(
+            &mut registry,
+            DnsSrv::new(
+                &fullname,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                0,
+                0,
+                8080,
+                "rename545-2.local.".to_string(),
+            )
+            .boxed(),
+        );
+        assert_eq!(answer(&registry), vec![(RRType::TXT, None)]);
+
+        // And the TXT record too.
+        probe_record(
+            &mut registry,
+            DnsTxt::new(&fullname, CLASS_IN | CLASS_CACHE_FLUSH, 120, Vec::new()).boxed(),
+        );
+        assert!(answer(&registry).is_empty());
+    }
+
+    #[test]
+    fn test_srv_answer_uses_renamed_hostname() {
+        let addr_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let addr_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let (intf, services, mut registry) = renamed_host_fixture(&[addr_a, addr_b]);
+        let service = services.values().next().unwrap();
+        let fullname = service.get_fullname().to_string();
+
+        // Returns the SRV hosts and the additional address records.
+        let answer = |registry: &DnsRegistry| {
+            let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+            query.add_question(&fullname, RRType::SRV);
+            let packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            let msg = DnsIncoming::new(packets[0].clone(), (&intf).into()).unwrap();
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            add_answer_of_service(
+                &mut out,
+                &msg,
+                &fullname,
+                service,
+                RRType::SRV,
+                vec![addr_a, addr_b],
+                registry,
+            );
+            let hosts: Vec<_> = out
+                ._answers()
+                .iter()
+                .filter_map(|r| r.any().downcast_ref::<DnsSrv>())
+                .map(|srv| srv.host().to_string())
+                .collect();
+            let mut addrs: Vec<_> = out
+                .additionals()
+                .iter()
+                .filter_map(|r| r.any().downcast_ref::<DnsAddress>())
+                .map(|a| (a.get_name().to_string(), a.ip()))
+                .collect();
+            addrs.sort();
+            (hosts, addrs)
+        };
+
+        let new_host = "rename545-2.local.".to_string();
+        assert_eq!(
+            answer(&registry),
+            (
+                vec![new_host.clone()],
+                vec![(new_host.clone(), addr_a), (new_host.clone(), addr_b)]
+            )
+        );
+
+        // An address of the renamed host is still being probed.
+        probe_address(&mut registry, &intf, "rename545-2.local.", addr_a);
+        assert_eq!(
+            answer(&registry),
+            (vec![new_host.clone()], vec![(new_host, addr_b)])
+        );
+    }
+
+    #[test]
+    fn test_ptr_answer_skips_probing_records() {
+        let addr_a = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+        let addr_b = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 11));
+        let (intf, services, mut registry) = renamed_host_fixture(&[addr_a, addr_b]);
+        let service = services.values().next().unwrap();
+        let fullname = service.get_fullname().to_string();
+
+        // Returns the answers and the additional address records.
+        let answer = |registry: &DnsRegistry| {
+            let mut query = DnsOutgoing::new(FLAGS_QR_QUERY);
+            query.add_question(service.get_type(), RRType::PTR);
+            let packets = query.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            let msg = DnsIncoming::new(packets[0].clone(), (&intf).into()).unwrap();
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            out.add_answer_with_additionals(
+                &msg,
+                service.get_type(),
+                service,
+                &intf,
+                registry,
+                true,
+            );
+            let mut addrs: Vec<_> = out
+                .additionals()
+                .iter()
+                .filter_map(|r| r.any().downcast_ref::<DnsAddress>())
+                .map(|a| (a.get_name().to_string(), a.ip()))
+                .collect();
+            addrs.sort();
+            (record_summary(out._answers()), addrs)
+        };
+
+        let new_host = "rename545-2.local.".to_string();
+        assert_eq!(
+            answer(&registry),
+            (
+                vec![(RRType::PTR, None)],
+                vec![(new_host.clone(), addr_a), (new_host.clone(), addr_b)]
+            )
+        );
+
+        // An address of the host is still being probed.
+        probe_address(&mut registry, &intf, "rename545-2.local.", addr_a);
+        assert_eq!(
+            answer(&registry),
+            (vec![(RRType::PTR, None)], vec![(new_host, addr_b)])
+        );
+
+        // The SRV record of the instance is still being probed: don't point
+        // to the instance at all.
+        probe_record(
+            &mut registry,
+            DnsSrv::new(
+                &fullname,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                0,
+                0,
+                8080,
+                "rename545-2.local.".to_string(),
+            )
+            .boxed(),
+        );
+        assert_eq!(answer(&registry), (vec![], vec![]));
+    }
+
+    /// Issue #545: after a hostname rename, our own answer to our own probe
+    /// must not rename the hostname again.
+    #[test]
+    fn test_own_answer_is_not_a_hostname_conflict() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let interface = InterfaceId {
+            name: "loopback-test".to_string(),
+            index,
+        };
+        let addr_1 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let addr_2 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+        let peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+        let service = ServiceInfo::new(
+            "_rename-test._tcp.local.",
+            "instance",
+            "rename545.local.",
+            &[addr_1, addr_2][..],
+            8080,
+            None,
+        )
+        .unwrap();
+        let fullname = service.get_fullname().to_lowercase();
+        daemon.register_service(service);
+
+        let response = |name: &str, addr: IpAddr| -> DnsIncoming {
+            let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+            out.add_answer_record(DnsAddress::new(
+                name,
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                addr,
+                interface.clone(),
+            ));
+            let packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
+            DnsIncoming::new(packets[0].clone(), interface.clone()).unwrap()
+        };
+        let current_hostname = |daemon: &super::Zeroconf| {
+            daemon.dns_registry_map[&index]
+                .resolve_name("rename545.local.")
+                .to_string()
+        };
+
+        // A peer claims our hostname while we probe it: rename the host, and
+        // move all of its address records to the new name.
+        daemon.conflict_handler(&response("rename545.local.", peer), index);
+        assert_eq!(current_hostname(&daemon), "rename545-2.local.");
+        let registry = &daemon.dns_registry_map[&index];
+        assert!(registry
+            .probing
+            .get("rename545.local.")
+            .map_or(true, |probe| probe.records.is_empty()));
+        assert!(registry.is_address_probing("rename545-2.local.", &addr_1));
+        assert!(registry.is_address_probing("rename545-2.local.", &addr_2));
+
+        // The service waits for the new probe.
+        assert_eq!(
+            daemon.my_services[&fullname].get_status(index),
+            ServiceStatus::Probing
+        );
+        assert!(registry.probing["rename545-2.local."]
+            .waiting_services
+            .iter()
+            .any(|s| s.to_lowercase() == fullname));
+
+        // Force the state of the issue, where the service stayed announced
+        // during the rename, to check the next steps on their own.
+        daemon
+            .my_services
+            .get_mut(&fullname)
+            .unwrap()
+            .set_status(index, ServiceStatus::Announced);
+
+        // Our own probe of the new name comes back to us. Don't answer it
+        // with the addresses that are still being probed.
+        if let Some(reply) = query_negative_answer_test_daemon(
+            &mut daemon,
+            index,
+            "rename545-2.local.",
+            &[RRType::ANY],
+        ) {
+            assert!(
+                reply.answers().iter().all(|r| r.get_type() != RRType::A),
+                "{:?}",
+                reply.answers()
+            );
+        }
+
+        // Our own answer has an address that the probe of the new name lacks.
+        // It is still our address, so it is not a conflict.
+        daemon
+            .dns_registry_map
+            .get_mut(&index)
+            .unwrap()
+            .probing
+            .get_mut("rename545-2.local.")
+            .unwrap()
+            .records
+            .retain(|r| {
+                r.any()
+                    .downcast_ref::<DnsAddress>()
+                    .map_or(true, |a| a.ip() != addr_2)
+            });
+        daemon.conflict_handler(&response("rename545-2.local.", addr_2), index);
+        assert_eq!(current_hostname(&daemon), "rename545-2.local.");
+
+        // A peer still causes another rename.
+        daemon.conflict_handler(&response("rename545-2.local.", peer), index);
+        assert_eq!(current_hostname(&daemon), "rename545-3.local.");
+    }
+
+    /// Finishes all probes on `index` and wakes up the services waiting on them.
+    fn finish_probes(daemon: &mut super::Zeroconf, index: u32) {
+        for probe in daemon
+            .dns_registry_map
+            .get_mut(&index)
+            .unwrap()
+            .probing
+            .values_mut()
+        {
+            probe.start_time = Instant::now() - Duration::from_millis(1000);
+            probe.next_send = probe.start_time;
+        }
+        daemon.probing_handler();
+    }
+
+    /// The probe of a new address on an announced host hits a conflict. The
+    /// host is renamed, every service on it goes back to probing, and they are
+    /// announced again under the new hostname.
+    #[test]
+    fn test_hostname_conflict_reannounces_services() {
+        let (mut daemon, index) = negative_answer_test_daemon();
+        let interface = InterfaceId {
+            name: "loopback-test".to_string(),
+            index,
+        };
+        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let new_addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 3));
+        let peer = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+        let status = |daemon: &super::Zeroconf, fullname: &str| {
+            daemon.my_services[fullname].get_status(index)
+        };
+
+        // Two services on the same host.
+        let mut fullnames = Vec::new();
+        for instance in ["first", "second"] {
+            let service = ServiceInfo::new(
+                "_reannounce._tcp.local.",
+                instance,
+                "reannounce.local.",
+                addr,
+                8080,
+                None,
+            )
+            .unwrap();
+            fullnames.push(service.get_fullname().to_lowercase());
+            daemon.register_service(service);
+        }
+        finish_probes(&mut daemon, index);
+        for fullname in &fullnames {
+            assert_eq!(status(&daemon, fullname), ServiceStatus::Announced);
+        }
+
+        // A new address of the host starts its own probe, which no service
+        // waits on.
+        let mut probe = Probe::new(Instant::now());
+        probe.insert_record(
+            DnsAddress::new(
+                "reannounce.local.",
+                RRType::A,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                new_addr,
+                interface.clone(),
+            )
+            .boxed(),
+        );
+        daemon
+            .dns_registry_map
+            .get_mut(&index)
+            .unwrap()
+            .probing
+            .insert("reannounce.local.".to_string(), probe);
+
+        // A peer claims the hostname.
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        out.add_answer_record(DnsAddress::new(
+            "reannounce.local.",
+            RRType::A,
+            CLASS_IN | CLASS_CACHE_FLUSH,
+            120,
+            peer,
+            interface.clone(),
+        ));
+        let packets = out.to_data_on_wire(MAX_PKT_DEFAULT, true);
+        let incoming = DnsIncoming::new(packets[0].clone(), interface.clone()).unwrap();
+        daemon.conflict_handler(&incoming, index);
+
+        let registry = &daemon.dns_registry_map[&index];
+        assert_eq!(
+            registry.resolve_name("reannounce.local."),
+            "reannounce-2.local."
+        );
+        // The address that was already announced is probed again too.
+        assert!(registry.is_address_probing("reannounce-2.local.", &addr));
+        for fullname in &fullnames {
+            assert_eq!(status(&daemon, fullname), ServiceStatus::Probing);
+        }
+
+        // When the new probes finish, both services are announced again, with
+        // the new hostname in their SRV records.
+        finish_probes(&mut daemon, index);
+        let registry = &daemon.dns_registry_map[&index];
+        for fullname in &fullnames {
+            assert_eq!(status(&daemon, fullname), ServiceStatus::Announced);
+            let hosts: Vec<_> = registry.active[fullname.as_str()]
+                .iter()
+                .filter_map(|r| r.any().downcast_ref::<DnsSrv>())
+                .map(|srv| srv.host().to_string())
+                .collect();
+            assert_eq!(hosts, vec!["reannounce-2.local.".to_string()]);
+        }
     }
 
     #[test]
@@ -6507,6 +8196,7 @@ mod tests {
             &my_service,
             RRType::TXT,
             if_addrs,
+            &DnsRegistry::new(),
         );
 
         // Check if the answer was added correctly
@@ -6517,10 +8207,10 @@ mod tests {
 
         // Check if the first answer is of type TXT
         let answer = out._answers().first().unwrap();
-        assert_eq!(answer.0.get_type(), RRType::TXT);
+        assert_eq!(answer.get_type(), RRType::TXT);
 
         // Check TTL is set properly for the TXT record
-        assert_eq!(answer.0.get_record().get_ttl(), my_service.get_other_ttl());
+        assert_eq!(answer.get_record().get_ttl(), my_service.get_other_ttl());
     }
 
     #[test]
@@ -6576,7 +8266,7 @@ mod tests {
         client.set_ip_check_interval(1).unwrap();
 
         // Now shutdown the interface and expect the client to lose the service.
-        println!("Shutting down interface {}", &intf_name);
+        println!("Shutting down interface {}", intf_name);
         client.test_down_interface(&intf_name).unwrap();
 
         let mut got_removed = false;
@@ -6590,7 +8280,7 @@ mod tests {
         }
         assert!(got_removed, "Should receive ServiceRemoved event");
 
-        println!("Bringing up interface {}", &intf_name);
+        println!("Bringing up interface {}", intf_name);
         client.test_up_interface(&intf_name).unwrap();
         let mut got_data = false;
         while let Ok(event) = receiver.recv_timeout(timeout) {
@@ -6653,7 +8343,7 @@ mod tests {
         while let Ok(event) = browse_chan.recv_timeout(timeout) {
             if let ServiceEvent::ServiceResolved(info) = event {
                 resolved = true;
-                println!("Resolved a service of {}", &info.get_fullname());
+                println!("Resolved a service of {}", info.get_fullname());
                 break;
             }
         }
@@ -6705,7 +8395,7 @@ mod tests {
         while let Ok(event) = browse_chan.recv_timeout(timeout) {
             if let ServiceEvent::ServiceResolved(info) = event {
                 resolved = true;
-                println!("Resolved a service of {}", &info.get_fullname());
+                println!("Resolved a service of {}", info.get_fullname());
                 break;
             }
         }
@@ -6917,31 +8607,36 @@ mod tests {
         // A response carrying PTR + SRV, but deliberately no address record.
         let announce_packets = || {
             let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
-            out.add_answer_at_time(
-                DnsPointer::new(&ty_domain, RRType::PTR, CLASS_IN, ttl, instance.clone()),
+            out.add_answer_record(DnsPointer::new(
+                &ty_domain,
+                RRType::PTR,
+                CLASS_IN,
+                ttl,
+                instance.clone(),
+            ));
+            out.add_answer_record(DnsSrv::new(
+                &instance,
+                CLASS_IN,
+                ttl,
                 0,
-            );
-            out.add_answer_at_time(
-                DnsSrv::new(&instance, CLASS_IN, ttl, 0, 0, port, host.clone()),
                 0,
-            );
+                port,
+                host.clone(),
+            ));
             out.to_data_on_wire(MAX_PKT_DEFAULT, true)
         };
 
         // A response carrying just the withheld address record.
         let addr_packets = || {
             let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
-            out.add_answer_at_time(
-                DnsAddress::new(
-                    &host,
-                    RRType::A,
-                    CLASS_IN,
-                    ttl,
-                    IpAddr::V4(intf_ip),
-                    if_id.clone(),
-                ),
-                0,
-            );
+            out.add_answer_record(DnsAddress::new(
+                &host,
+                RRType::A,
+                CLASS_IN,
+                ttl,
+                IpAddr::V4(intf_ip),
+                if_id.clone(),
+            ));
             out.to_data_on_wire(MAX_PKT_DEFAULT, true)
         };
 
@@ -7044,22 +8739,7 @@ mod tests {
         );
     }
     fn negative_answer_test_daemon() -> (super::Zeroconf, u32) {
-        let signal = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let signal_addr = signal.local_addr().unwrap();
-        signal.set_nonblocking(true).unwrap();
-        let port = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let (sender, _receiver) = flume::bounded(100);
-        let mut daemon = super::Zeroconf::new(
-            mio::net::UdpSocket::from_std(signal),
-            mio::Poll::new().unwrap(),
-            port,
-            sender,
-            signal_addr,
-        );
+        let (mut daemon, _receiver) = new_test_zeroconf_with_receiver();
         let index = my_ip_interfaces(true)
             .iter()
             .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
@@ -7097,8 +8777,8 @@ mod tests {
             .probing
             .values_mut()
         {
-            probe.start_time = crate::current_time_millis() - 1000;
-            probe.next_send = 0;
+            probe.start_time = Instant::now() - Duration::from_millis(1000);
+            probe.next_send = probe.start_time;
         }
         daemon.probing_handler();
         assert_eq!(
@@ -7288,7 +8968,440 @@ mod tests {
             [1]
         );
     }
-}
 
-#[cfg(test)]
-mod subtype_queries;
+    #[test]
+    fn test_backpressure_terminates_subscription() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_blocked._tcp.local.";
+        let (sender, receiver) = flume::bounded(10);
+        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        zc.add_retransmission(
+            Instant::now() + Duration::from_secs(60),
+            super::Command::Browse(ty.to_string(), 1, false, sender.clone()),
+        );
+        for i in 0..10 {
+            sender
+                .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
+                .unwrap();
+        }
+        zc.push_service(
+            ty,
+            ServiceEvent::ServiceResolved(Box::new(crate::ResolvedService {
+                ty_domain: ty.to_string(),
+                sub_ty_domain: None,
+                fullname: "x._blocked._tcp.local.".to_string(),
+                host: "x.local.".to_string(),
+                port: 80,
+                addresses: HashSet::new(),
+                txt_properties: crate::TxtProperties::new(),
+            })),
+        );
+        assert!(!zc.service_queriers.contains_key(ty));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::Browse(t, _, _, _) if t == ty
+        )));
+        assert_eq!(receiver.len(), 10);
+        zc.push_service(
+            ty,
+            ServiceEvent::ServiceRemoved(ty.to_string(), "x._blocked._tcp.local.".to_string()),
+        );
+        for i in 0..10 {
+            match receiver.try_recv().unwrap() {
+                ServiceEvent::ServiceFound(_, name) => assert_eq!(name, format!("i{i}")),
+                e => panic!("reordered event: {:?}", e),
+            }
+        }
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(flume::TryRecvError::Empty)
+        ));
+        drop(sender);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+
+        let hostname = "blocked.local.";
+        let (hsender, hreceiver) = flume::bounded(10);
+        zc.hostname_resolvers
+            .insert(hostname.to_string(), (hsender.clone(), None));
+        for i in 0..10 {
+            hsender
+                .try_send(HostnameResolutionEvent::SearchStarted(format!("{i}")))
+                .unwrap();
+        }
+        zc.push_hostname(
+            hostname,
+            HostnameResolutionEvent::AddressesFound(hostname.to_string(), HashSet::new()),
+        );
+        assert!(!zc.hostname_resolvers.contains_key(hostname));
+        zc.push_hostname(
+            hostname,
+            HostnameResolutionEvent::AddressesRemoved(hostname.to_string(), HashSet::new()),
+        );
+        assert_eq!(hreceiver.len(), 10);
+        drop(hsender);
+        while hreceiver.try_recv().is_ok() {}
+        assert!(matches!(
+            hreceiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn test_stale_retransmission_no_revive() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_stale._tcp.local.";
+        let (old_sender, old_receiver) = flume::bounded(10);
+        zc.service_queriers
+            .insert(ty.to_string(), old_sender.clone());
+        for i in 0..10 {
+            old_sender
+                .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
+                .unwrap();
+        }
+        zc.push_service(
+            ty,
+            ServiceEvent::ServiceFound(ty.to_string(), "overflow".to_string()),
+        );
+        assert!(!zc.service_queriers.contains_key(ty));
+        let (new_sender, new_receiver) = flume::bounded(10);
+        zc.service_queriers
+            .insert(ty.to_string(), new_sender.clone());
+        let retrans_before = zc.retransmissions.len();
+        zc.exec_command_browse(true, ty.to_string(), 1, false, old_sender.clone());
+        assert!(zc
+            .service_queriers
+            .get(ty)
+            .unwrap()
+            .same_channel(&new_sender));
+        assert_eq!(new_receiver.len(), 0);
+        assert_eq!(zc.retransmissions.len(), retrans_before);
+        drop(old_sender);
+        while old_receiver.try_recv().is_ok() {}
+        assert!(matches!(
+            old_receiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn test_cache_replay_overflow_terminates() {
+        let mut zc = new_test_zeroconf();
+        zc.accept_unsolicited = true;
+        let ty = "_replay._tcp.local.";
+        let index = my_ip_interfaces(true)
+            .into_iter()
+            .find(|intf| intf.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .unwrap()
+            .index
+            .unwrap();
+        let interface_id = InterfaceId {
+            name: "test".to_string(),
+            index,
+        };
+        let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+        for i in 0..12 {
+            out.add_answer_record(DnsPointer::new(
+                ty,
+                RRType::PTR,
+                CLASS_IN,
+                120,
+                format!("i{i}._replay._tcp.local."),
+            ));
+        }
+        for packet in out.to_data_on_wire(MAX_PKT_DEFAULT, true) {
+            let msg = DnsIncoming::new(packet, interface_id.clone()).unwrap();
+            zc.handle_response(msg, index);
+        }
+        assert_eq!(zc.cache.get_ptr(ty).map(|v| v.len()).unwrap_or(0), 12);
+        let (sender, receiver) = flume::bounded(10);
+        zc.exec_command_browse(false, ty.to_string(), 1, false, sender);
+        assert!(!zc.service_queriers.contains_key(ty));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::Browse(t, _, _, _) if t == ty
+        )));
+        assert_eq!(receiver.len(), 10);
+        match receiver.try_recv().unwrap() {
+            ServiceEvent::SearchStarted(_) => {}
+            e => panic!("expected SearchStarted first: {:?}", e),
+        }
+    }
+
+    #[test]
+    fn test_retransmission_overflow_terminates() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_retr._tcp.local.";
+        let (sender, receiver) = flume::bounded(10);
+        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        for i in 0..10 {
+            sender
+                .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
+                .unwrap();
+        }
+        let retrans_before = zc.retransmissions.len();
+        zc.exec_command_browse(true, ty.to_string(), 1, false, sender.clone());
+        assert!(!zc.service_queriers.contains_key(ty));
+        assert_eq!(zc.retransmissions.len(), retrans_before);
+        assert_eq!(receiver.len(), 10);
+
+        let hostname = "retr.local.";
+        let (hsender, hreceiver) = flume::bounded(10);
+        zc.hostname_resolvers
+            .insert(hostname.to_string(), (hsender.clone(), None));
+        for i in 0..10 {
+            hsender
+                .try_send(HostnameResolutionEvent::SearchStarted(format!("{i}")))
+                .unwrap();
+        }
+        let retrans_before = zc.retransmissions.len();
+        zc.exec_command_resolve_hostname(true, hostname.to_string(), 1, hsender.clone(), None);
+        assert!(!zc.hostname_resolvers.contains_key(hostname));
+        assert_eq!(zc.retransmissions.len(), retrans_before);
+        assert_eq!(hreceiver.len(), 10);
+    }
+
+    #[test]
+    fn test_hostname_timeout_releases_ownership() {
+        let mut zc = new_test_zeroconf();
+        let hostname = "timeout.local.";
+        let (sender, receiver) = flume::bounded(10);
+        zc.hostname_resolvers.insert(
+            hostname.to_string(),
+            (
+                sender.clone(),
+                Some(Instant::now() - Duration::from_secs(1)),
+            ),
+        );
+        zc.add_retransmission(
+            Instant::now() + Duration::from_secs(60),
+            super::Command::ResolveHostname(hostname.to_string(), 1, sender.clone(), None),
+        );
+        zc.expire_hostname_resolvers(Instant::now());
+        assert!(!zc.hostname_resolvers.contains_key(hostname));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::ResolveHostname(h, _, _, _) if h == hostname
+        )));
+        drop(sender);
+        let mut saw_timeout = false;
+        let mut saw_stopped = false;
+        while let Ok(event) = receiver.try_recv() {
+            match event {
+                HostnameResolutionEvent::SearchTimeout(_) => saw_timeout = true,
+                HostnameResolutionEvent::SearchStopped(_) => saw_stopped = true,
+                e => panic!("unexpected event: {:?}", e),
+            }
+        }
+        assert!(saw_timeout && saw_stopped);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn test_hostname_timeout_full_releases_ownership() {
+        let mut zc = new_test_zeroconf();
+        let hostname = "timeout-full.local.";
+        let (sender, receiver) = flume::bounded(10);
+        zc.hostname_resolvers.insert(
+            hostname.to_string(),
+            (
+                sender.clone(),
+                Some(Instant::now() - Duration::from_secs(1)),
+            ),
+        );
+        for i in 0..10 {
+            sender
+                .try_send(HostnameResolutionEvent::SearchStarted(format!("{i}")))
+                .unwrap();
+        }
+        zc.expire_hostname_resolvers(Instant::now());
+        assert!(!zc.hostname_resolvers.contains_key(hostname));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::ResolveHostname(h, _, _, _) if h == hostname
+        )));
+        assert_eq!(receiver.len(), 10);
+        drop(sender);
+        while receiver.try_recv().is_ok() {}
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn test_stop_and_resubscribe_after_stall() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_restall._tcp.local.";
+        let (sender, receiver) = flume::bounded(10);
+        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        zc.add_retransmission(
+            Instant::now() + Duration::from_secs(60),
+            super::Command::Browse(ty.to_string(), 1, false, sender.clone()),
+        );
+        for i in 0..10 {
+            let _ = sender.try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")));
+        }
+        zc.exec_command_stop_browse(ty.to_string());
+        assert!(!zc.service_queriers.contains_key(ty));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::Browse(t, _, _, _) if t == ty
+        )));
+        drop(sender);
+        while receiver.try_recv().is_ok() {}
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+        let (sender2, receiver2) = flume::bounded(10);
+        zc.service_queriers.insert(ty.to_string(), sender2);
+        zc.push_service(
+            ty,
+            ServiceEvent::ServiceFound(ty.to_string(), "new".to_string()),
+        );
+        match receiver2.try_recv().unwrap() {
+            ServiceEvent::ServiceFound(t, name) => {
+                assert_eq!(t, ty);
+                assert_eq!(name, "new");
+            }
+            e => panic!("unexpected event: {:?}", e),
+        }
+
+        let hostname = "restall.local.";
+        let (hsender, hreceiver) = flume::bounded(10);
+        zc.hostname_resolvers
+            .insert(hostname.to_string(), (hsender.clone(), None));
+        zc.add_retransmission(
+            Instant::now() + Duration::from_secs(60),
+            super::Command::ResolveHostname(hostname.to_string(), 1, hsender.clone(), None),
+        );
+        for i in 0..10 {
+            let _ = hsender.try_send(HostnameResolutionEvent::SearchStarted(format!("{i}")));
+        }
+        zc.exec_command_stop_resolve_hostname(hostname.to_string());
+        assert!(!zc.hostname_resolvers.contains_key(hostname));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::ResolveHostname(h, _, _, _) if h == hostname
+        )));
+        drop(hsender);
+        while hreceiver.try_recv().is_ok() {}
+        assert!(matches!(
+            hreceiver.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn test_cleanup_full_listeners() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_cleanup._tcp.local.";
+        let (sender, _receiver) = flume::bounded(10);
+        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        for i in 0..10 {
+            sender
+                .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
+                .unwrap();
+        }
+        let hostname = "cleanup.local.";
+        let (hsender, _) = flume::bounded(10);
+        zc.hostname_resolvers
+            .insert(hostname.to_string(), (hsender.clone(), None));
+        for i in 0..10 {
+            let _ = hsender.try_send(HostnameResolutionEvent::SearchStarted(format!("{i}")));
+        }
+        zc.cleanup();
+        assert!(zc.service_queriers.is_empty());
+        assert!(zc.hostname_resolvers.is_empty());
+        assert!(zc.retransmissions.is_empty());
+    }
+
+    #[test]
+    fn test_replace_browse_releases_old_generation() {
+        let mut zc = new_test_zeroconf();
+        let ty = "_replace._tcp.local.";
+        let (sender_a, receiver_a) = flume::bounded(10);
+        let probe_a = sender_a.clone();
+        zc.exec_command_browse(false, ty.to_string(), 1, false, sender_a);
+        assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_a));
+        assert!(zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::Browse(t, _, _, s) if t == ty && s.same_channel(&probe_a)
+        )));
+
+        let (sender_b, receiver_b) = flume::bounded(10);
+        let probe_b = sender_b.clone();
+        zc.exec_command_browse(false, ty.to_string(), 1, false, sender_b);
+        assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_b));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::Browse(t, _, _, s) if t == ty && s.same_channel(&probe_a)
+        )));
+        drop(probe_a);
+        while receiver_a.try_recv().is_ok() {}
+        assert!(matches!(
+            receiver_a.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+
+        zc.exec_command_browse(true, ty.to_string(), 1, false, probe_b.clone());
+        assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_b));
+        assert!(matches!(
+            receiver_b.try_recv(),
+            Ok(ServiceEvent::SearchStarted(_))
+        ));
+    }
+
+    #[test]
+    fn test_replace_hostname_releases_old_generation() {
+        let mut zc = new_test_zeroconf();
+        let hostname = "replace.local.";
+        let (sender_a, receiver_a) = flume::bounded(10);
+        let probe_a = sender_a.clone();
+        zc.exec_command_resolve_hostname(false, hostname.to_string(), 1, sender_a, None);
+        assert!(zc
+            .hostname_resolvers
+            .get(hostname)
+            .unwrap()
+            .0
+            .same_channel(&probe_a));
+
+        let (sender_b, receiver_b) = flume::bounded(10);
+        let probe_b = sender_b.clone();
+        zc.exec_command_resolve_hostname(false, hostname.to_string(), 1, sender_b, None);
+        assert!(zc
+            .hostname_resolvers
+            .get(hostname)
+            .unwrap()
+            .0
+            .same_channel(&probe_b));
+        assert!(!zc.retransmissions.iter().any(|r| matches!(
+            &r.command,
+            super::Command::ResolveHostname(h, _, s, _) if h == hostname && s.same_channel(&probe_a)
+        )));
+        drop(probe_a);
+        while receiver_a.try_recv().is_ok() {}
+        assert!(matches!(
+            receiver_a.try_recv(),
+            Err(flume::TryRecvError::Disconnected)
+        ));
+
+        zc.exec_command_resolve_hostname(true, hostname.to_string(), 1, probe_b.clone(), None);
+        assert!(zc
+            .hostname_resolvers
+            .get(hostname)
+            .unwrap()
+            .0
+            .same_channel(&probe_b));
+        assert!(matches!(
+            receiver_b.try_recv(),
+            Ok(HostnameResolutionEvent::SearchStarted(_))
+        ));
+    }
+}

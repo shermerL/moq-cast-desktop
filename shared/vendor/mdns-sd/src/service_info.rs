@@ -3,7 +3,9 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, trace};
 use crate::{
-    dns_parser::{DnsIncoming, DnsOutgoing, DnsRecordBox, DnsRecordExt, DnsSrv, RRType, ScopedIp},
+    dns_parser::{
+        DnsAddress, DnsIncoming, DnsOutgoing, DnsRecordBox, DnsRecordExt, DnsSrv, RRType, ScopedIp,
+    },
     Error, IfKind, InterfaceId, Result,
 };
 use if_addrs::{IfAddr, Interface};
@@ -14,6 +16,7 @@ use std::{
     fmt,
     net::{IpAddr, Ipv4Addr},
     str::FromStr,
+    time::{Duration, Instant},
 };
 
 #[cfg(feature = "serde")]
@@ -96,6 +99,56 @@ fn escape_instance_name(name: &str) -> String {
     }
 
     result
+}
+
+/// Returns the instance name from a service instance `fullname`, with its escapes removed.
+///
+/// A fullname is `<instance>.<service type>.<domain>`, where a dot or backslash inside the
+/// instance name is escaped as `\.` or `\\` (RFC 6763 section 4.3). This function
+/// returns the first label of `fullname` unescaped, i.e. the name that was given to
+/// [`ServiceInfo::new`]. Use it with the fullname in [`ServiceEvent::ServiceFound`],
+/// [`ServiceEvent::ServiceRemoved`] or [`ResolvedService`] to show a readable name.
+/// Pass the fullname itself, not this name, to the APIs that take a fullname.
+///
+/// This function does not check that `fullname` is a valid fullname. It returns the
+/// part before the first unescaped dot, unescaped. If there is no unescaped dot, it
+/// returns the whole string unescaped.
+///
+/// # Example
+///
+/// ```
+/// use mdns_sd::instance_name_unescaped;
+///
+/// let fullname = r"L\.A\.R\.A Hub._lara._tcp.local.";
+/// assert_eq!(instance_name_unescaped(fullname), "L.A.R.A Hub");
+///
+/// let fullname = "my-service._http._tcp.local.";
+/// assert_eq!(instance_name_unescaped(fullname), "my-service");
+/// ```
+///
+/// [`ServiceEvent::ServiceFound`]: crate::ServiceEvent::ServiceFound
+/// [`ServiceEvent::ServiceRemoved`]: crate::ServiceEvent::ServiceRemoved
+pub fn instance_name_unescaped(fullname: &str) -> String {
+    let mut name = String::with_capacity(fullname.len());
+    let mut chars = fullname.chars();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.clone().next() {
+                Some(next @ ('.' | '\\')) => {
+                    chars.next();
+                    name.push(next);
+                }
+                // Not an escape we write: keep the backslash, like `write_name` does.
+                _ => name.push(ch),
+            },
+            // The first unescaped dot ends the instance name.
+            '.' => break,
+            _ => name.push(ch),
+        }
+    }
+
+    name
 }
 
 /// Complete info about a Service Instance.
@@ -824,7 +877,7 @@ impl fmt::Debug for TxtProperty {
         write!(
             f,
             "TxtProperty {{key: \"{}\", val: {}}}",
-            &self.key, &val_string,
+            self.key, val_string,
         )
     }
 }
@@ -1021,14 +1074,14 @@ pub(crate) struct Probe {
     pub(crate) waiting_services: HashSet<String>,
 
     /// The time (T) to send the first query .
-    pub(crate) start_time: u64,
+    pub(crate) start_time: Instant,
 
     /// The time to send the next (including the first) query.
-    pub(crate) next_send: u64,
+    pub(crate) next_send: Instant,
 }
 
 impl Probe {
-    pub(crate) fn new(start_time: u64) -> Self {
+    pub(crate) fn new(start_time: Instant) -> Self {
         // RFC 6762: https://datatracker.ietf.org/doc/html/rfc6762#section-8.1:
         //
         // "250 ms after the first query, the host should send a second; then,
@@ -1071,7 +1124,7 @@ impl Probe {
 
     /// Compares with `incoming` records. Postpone probe and retry if we yield.
     pub(crate) fn tiebreaking(&mut self, msg: &DnsIncoming, probe_name: &str) {
-        let now = crate::current_time_millis();
+        let now = Instant::now();
 
         // Only do tiebreaking if probe already started.
         // This check also helps avoid redo tiebreaking if start time
@@ -1116,8 +1169,8 @@ impl Probe {
         match cmp_result {
             cmp::Ordering::Less => {
                 debug!("tiebreaking '{probe_name}': LOST, will wait for one second",);
-                self.start_time = now + 1000; // wait and restart.
-                self.next_send = now + 1000;
+                self.start_time = now + Duration::from_millis(1000); // wait and restart.
+                self.next_send = now + Duration::from_millis(1000);
             }
             ordering => {
                 debug!("tiebreaking '{probe_name}': {:?}", ordering);
@@ -1125,15 +1178,15 @@ impl Probe {
         }
     }
 
-    pub(crate) fn update_next_send(&mut self, now: u64) {
-        self.next_send = now + 250;
+    pub(crate) fn update_next_send(&mut self, now: Instant) {
+        self.next_send = now + Duration::from_millis(250);
     }
 
     /// Returns whether this probe is finished.
-    pub(crate) fn expired(&self, now: u64) -> bool {
+    pub(crate) fn expired(&self, now: Instant) -> bool {
         // The 2nd query is T + 250ms, the 3rd query is T + 500ms,
         // The expire time is T + 750ms
-        now >= self.start_time + 750
+        now >= self.start_time + Duration::from_millis(750)
     }
 }
 
@@ -1156,7 +1209,7 @@ pub(crate) struct DnsRegistry {
     pub(crate) active: HashMap<String, Vec<DnsRecordBox>>,
 
     /// timers of the newly added probes.
-    pub(crate) new_timers: Vec<u64>,
+    pub(crate) new_timers: Vec<Instant>,
 
     /// Mapping from original names to new names.
     pub(crate) name_changes: HashMap<String, String>,
@@ -1170,10 +1223,10 @@ pub(crate) struct DnsRegistry {
     /// carries both address families, but they are distinct multicast groups
     /// (`224.0.0.251` and `ff02::fb`) reaching potentially different listeners,
     /// so sending a record on one group must not throttle it on the other.
-    pub(crate) last_multicast_v4: HashMap<String, u64>,
+    pub(crate) last_multicast_v4: HashMap<String, Instant>,
 
     /// Same as [`Self::last_multicast_v4`] but for this interface's IPv6 group.
-    pub(crate) last_multicast_v6: HashMap<String, u64>,
+    pub(crate) last_multicast_v6: HashMap<String, Instant>,
 }
 
 impl DnsRegistry {
@@ -1205,7 +1258,7 @@ impl DnsRegistry {
     pub(crate) fn apply_multicast_rate_limit(
         &mut self,
         out: &mut DnsOutgoing,
-        now: u64,
+        now: Instant,
         is_ipv4: bool,
     ) {
         let last_multicast = if is_ipv4 {
@@ -1216,7 +1269,10 @@ impl DnsRegistry {
 
         // Prune stale entries so the map stays bounded across name changes;
         // any record older than the one-second window is irrelevant now.
-        last_multicast.retain(|_, last| now.saturating_sub(*last) < MULTICAST_RATE_LIMIT_MILLIS);
+        last_multicast.retain(|_, last| {
+            now.saturating_duration_since(*last)
+                < Duration::from_millis(MULTICAST_RATE_LIMIT_MILLIS)
+        });
 
         out.retain_answers(|record| keep_after_rate_limit(last_multicast, record, now));
 
@@ -1234,11 +1290,34 @@ impl DnsRegistry {
         }
     }
 
+    /// Returns true if an address record for `addr` under `name` is still
+    /// being probed, i.e. we cannot claim it yet.
+    pub(crate) fn is_address_probing(&self, name: &str, addr: &IpAddr) -> bool {
+        self.probing.get(name).is_some_and(|probe| {
+            probe.records.iter().any(|record| {
+                record
+                    .any()
+                    .downcast_ref::<DnsAddress>()
+                    .is_some_and(|a| a.ip() == *addr)
+            })
+        })
+    }
+
+    /// Returns true if a record of type `ty` under `name` is still being probed.
+    ///
+    /// Note: this ignores rdata. It is meant for SRV and TXT, where a name has
+    /// one record of the type.
+    pub(crate) fn is_type_probing(&self, name: &str, ty: RRType) -> bool {
+        self.probing
+            .get(name)
+            .is_some_and(|probe| probe.records.iter().any(|record| record.get_type() == ty))
+    }
+
     pub(crate) fn is_probing_done<T>(
         &mut self,
         answer: &T,
         service_name: &str,
-        start_time: u64,
+        start_time: Instant,
     ) -> bool
     where
         T: DnsRecordExt + Send + 'static,
@@ -1292,16 +1371,19 @@ impl DnsRegistry {
     /// check all records in "probing" and "active":
     /// if the record is SRV, and hostname is set to original, remove it.
     /// and create a new SRV with "host" set to "new_name" and put into "probing".
+    ///
+    /// Returns true if a probe was (re)started at `probe_time`, i.e. the caller
+    /// needs a timer at `probe_time`.
     pub(crate) fn update_hostname(
         &mut self,
         original: &str,
         new_name: &str,
-        probe_time: u64,
+        probe_time: Instant,
     ) -> bool {
         let mut found_records = Vec::new();
         let mut new_timer_added = false;
 
-        for (_name, probe) in self.probing.iter_mut() {
+        for probe in self.probing.values_mut() {
             probe.records.retain(|record| {
                 if record.get_type() == RRType::SRV {
                     if let Some(srv) = record.any().downcast_ref::<DnsSrv>() {
@@ -1317,7 +1399,7 @@ impl DnsRegistry {
             });
         }
 
-        for (_name, records) in self.active.iter_mut() {
+        for records in self.active.values_mut() {
             records.retain(|record| {
                 if record.get_type() == RRType::SRV {
                     if let Some(srv) = record.any().downcast_ref::<DnsSrv>() {
@@ -1336,7 +1418,10 @@ impl DnsRegistry {
         for record in found_records {
             let probe = match self.probing.get_mut(record.get_name()) {
                 Some(p) => {
-                    p.start_time = probe_time; // restart this probe.
+                    // Restart this probe. `next_send` must be reset as well.
+                    p.start_time = probe_time;
+                    p.next_send = probe_time;
+                    new_timer_added = true;
                     p
                 }
                 None => {
@@ -1369,13 +1454,18 @@ pub(crate) const MULTICAST_RATE_LIMIT_MILLIS: u64 = 1000;
 /// Returns whether `record` may still be multicast under the RFC 6762 section 6
 /// rate limit, updating `last_multicast` to `now` when it is kept.
 fn keep_after_rate_limit(
-    last_multicast: &mut HashMap<String, u64>,
+    last_multicast: &mut HashMap<String, Instant>,
     record: &DnsRecordBox,
-    now: u64,
+    now: Instant,
 ) -> bool {
     let key = rate_limit_key(record);
     match last_multicast.get(&key) {
-        Some(last) if now.saturating_sub(*last) < MULTICAST_RATE_LIMIT_MILLIS => false,
+        Some(last)
+            if now.saturating_duration_since(*last)
+                < Duration::from_millis(MULTICAST_RATE_LIMIT_MILLIS) =>
+        {
+            false
+        }
         _ => {
             last_multicast.insert(key, now);
             true
@@ -1431,6 +1521,10 @@ pub struct ResolvedService {
     pub sub_ty_domain: Option<String>,
 
     /// Full name of the service. For example, "my-service._http._tcp.local."
+    ///
+    /// A dot or backslash in the instance name is escaped as `\.` or `\\`, for example
+    /// `L\.A\.R\.A Hub._lara._tcp.local.`. Use [`instance_name_unescaped`] to get a
+    /// readable instance name.
     pub fullname: String,
 
     /// Host name of the service. For example, "my-server1.local."
@@ -1461,6 +1555,11 @@ impl ResolvedService {
         &self.sub_ty_domain
     }
 
+    /// Returns the fullname of the service.
+    ///
+    /// A dot or backslash in the instance name is escaped as `\.` or `\\`, for example
+    /// `L\.A\.R\.A Hub._lara._tcp.local.`. Use [`instance_name_unescaped`] to get a
+    /// readable instance name.
     #[inline]
     pub fn get_fullname(&self) -> &str {
         &self.fullname
@@ -1512,11 +1611,18 @@ impl ResolvedService {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_txt, encode_txt, u8_slice_to_hex, DnsRegistry, ServiceInfo, TxtProperty};
-    use crate::dns_parser::{DnsOutgoing, DnsPointer, RRType, CLASS_IN, FLAGS_QR_RESPONSE};
+    use super::{
+        decode_txt, encode_txt, instance_name_unescaped, u8_slice_to_hex, DnsRegistry, Instant,
+        Probe, ServiceInfo, TxtProperty,
+    };
+    use crate::dns_parser::{
+        DnsOutgoing, DnsPointer, DnsRecordExt, DnsSrv, RRType, CLASS_CACHE_FLUSH, CLASS_IN,
+        FLAGS_QR_RESPONSE,
+    };
     use crate::{IfKind, IfPredicate};
     use if_addrs::{IfAddr, IfOperStatus, Ifv4Addr, Ifv6Addr, Interface};
     use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::time::Duration;
 
     /// RFC 6762 section 6: the same record must not be multicast on an
     /// interface more than once per second, but is allowed again after a
@@ -1527,20 +1633,17 @@ mod tests {
 
         let build_out = || {
             let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-            out.add_answer_at_time(
-                DnsPointer::new(
-                    "_test._tcp.local.",
-                    RRType::PTR,
-                    CLASS_IN,
-                    4500,
-                    "inst._test._tcp.local.".to_string(),
-                ),
-                0,
-            );
+            out.add_answer_record(DnsPointer::new(
+                "_test._tcp.local.",
+                RRType::PTR,
+                CLASS_IN,
+                4500,
+                "inst._test._tcp.local.".to_string(),
+            ));
             out
         };
 
-        let now = 1_000_000;
+        let now = Instant::now();
 
         // First multicast at `now`: the record passes through.
         let mut out = build_out();
@@ -1549,12 +1652,12 @@ mod tests {
 
         // Again 500ms later: the record is throttled (dropped).
         let mut out = build_out();
-        registry.apply_multicast_rate_limit(&mut out, now + 500, true);
+        registry.apply_multicast_rate_limit(&mut out, now + Duration::from_millis(500), true);
         assert_eq!(out.answers_count(), 0);
 
         // Exactly 1 second after the first send: allowed again.
         let mut out = build_out();
-        registry.apply_multicast_rate_limit(&mut out, now + 1000, true);
+        registry.apply_multicast_rate_limit(&mut out, now + Duration::from_millis(1000), true);
         assert_eq!(out.answers_count(), 1);
     }
 
@@ -1569,20 +1672,17 @@ mod tests {
 
         let build_out = || {
             let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-            out.add_answer_at_time(
-                DnsPointer::new(
-                    "_test._tcp.local.",
-                    RRType::PTR,
-                    CLASS_IN,
-                    4500,
-                    "inst._test._tcp.local.".to_string(),
-                ),
-                0,
-            );
+            out.add_answer_record(DnsPointer::new(
+                "_test._tcp.local.",
+                RRType::PTR,
+                CLASS_IN,
+                4500,
+                "inst._test._tcp.local.".to_string(),
+            ));
             out
         };
 
-        let now = 1_000_000;
+        let now = Instant::now();
 
         // Multicast the record on IPv4: passes through.
         let mut out = build_out();
@@ -1598,12 +1698,12 @@ mod tests {
         // A second IPv4 send within the window is still throttled, confirming
         // the IPv6 send did not reset (or get charged to) the IPv4 bucket.
         let mut out = build_out();
-        registry.apply_multicast_rate_limit(&mut out, now + 500, true);
+        registry.apply_multicast_rate_limit(&mut out, now + Duration::from_millis(500), true);
         assert_eq!(out.answers_count(), 0);
 
         // Likewise a second IPv6 send within the window is throttled.
         let mut out = build_out();
-        registry.apply_multicast_rate_limit(&mut out, now + 500, false);
+        registry.apply_multicast_rate_limit(&mut out, now + Duration::from_millis(500), false);
         assert_eq!(out.answers_count(), 0);
     }
 
@@ -1634,29 +1734,69 @@ mod tests {
             )
         };
 
-        let now = 1_000_000;
+        let now = Instant::now();
 
         // Send the PTR answer once so it is throttled going forward.
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-        out.add_answer_at_time(ptr_answer(), 0);
+        out.add_answer_record(ptr_answer());
         registry.apply_multicast_rate_limit(&mut out, now, true);
         assert_eq!(out.answers_count(), 1);
 
         // 100ms later: PTR answer is throttled, and `extra` rides along as an
         // additional. With no answer surviving, nothing is sent.
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-        out.add_answer_at_time(ptr_answer(), 0);
+        out.add_answer_record(ptr_answer());
         out.add_additional_answer(extra());
-        registry.apply_multicast_rate_limit(&mut out, now + 100, true);
+        registry.apply_multicast_rate_limit(&mut out, now + Duration::from_millis(100), true);
         assert_eq!(out.answers_count(), 0);
 
         // 200ms later: `extra` is now requested as a real answer. It must pass,
         // because it was never actually multicast above (only carried as an
         // unsent additional), so the 1-second limit does not apply to it.
         let mut out = DnsOutgoing::new(FLAGS_QR_RESPONSE);
-        out.add_answer_at_time(extra(), 0);
-        registry.apply_multicast_rate_limit(&mut out, now + 200, true);
+        out.add_answer_record(extra());
+        registry.apply_multicast_rate_limit(&mut out, now + Duration::from_millis(200), true);
         assert_eq!(out.answers_count(), 1);
+    }
+
+    /// The restart must reset `next_send` too: after a lost tiebreak it is a
+    /// second ahead, past `start_time + 750ms`, so the probe would otherwise
+    /// expire without ever sending the renamed SRV.
+    #[test]
+    fn test_update_hostname_restarts_probe_send() {
+        let mut registry = DnsRegistry::new();
+
+        let instance = "inst._test._tcp.local.";
+        let now = Instant::now();
+
+        let mut probe = Probe::new(now);
+        probe.insert_record(
+            DnsSrv::new(
+                instance,
+                CLASS_IN | CLASS_CACHE_FLUSH,
+                120,
+                0,
+                0,
+                5200,
+                "host.local.".to_string(),
+            )
+            .boxed(),
+        );
+        // As if this probe just lost a tiebreak.
+        probe.start_time = now + Duration::from_millis(1000);
+        probe.next_send = now + Duration::from_millis(1000);
+        registry.probing.insert(instance.to_string(), probe);
+
+        let probe_time = now + Duration::from_millis(100);
+        assert!(registry.update_hostname("host.local.", "host-2.local.", probe_time));
+
+        let probe = &registry.probing[instance];
+        assert_eq!(probe.start_time, probe_time);
+        assert_eq!(probe.next_send, probe_time);
+        assert!(!probe.expired(probe.next_send));
+
+        let srv = probe.records[0].any().downcast_ref::<DnsSrv>().unwrap();
+        assert_eq!(srv.host(), "host-2.local.");
     }
 
     #[test]
@@ -1810,7 +1950,7 @@ mod tests {
             key: "key1".to_string(),
             val: Some("val1".to_string().into()),
         };
-        let prop_1_debug = format!("{:?}", &prop_1);
+        let prop_1_debug = format!("{:?}", prop_1);
         assert_eq!(
             prop_1_debug,
             "TxtProperty {key: \"key1\", val: Some(\"val1\")}"
@@ -1821,7 +1961,7 @@ mod tests {
             key: "key2".to_string(),
             val: Some(vec![150u8, 151u8, 152u8]),
         };
-        let prop_2_debug = format!("{:?}", &prop_2);
+        let prop_2_debug = format!("{:?}", prop_2);
         assert_eq!(
             prop_2_debug,
             "TxtProperty {key: \"key2\", val: Some(0x969798)}"
@@ -2042,6 +2182,73 @@ mod tests {
         let set_new: HashSet<ScopedIp> = HashSet::from([ScopedIp::V4(scoped_v4_two_intfs)]);
 
         assert_ne!(set_old, set_new);
+    }
+
+    #[test]
+    fn test_instance_name_unescaped() {
+        // Plain names.
+        assert_eq!(
+            instance_name_unescaped("my-service._http._tcp.local."),
+            "my-service"
+        );
+        assert_eq!(
+            instance_name_unescaped("my-service._http._tcp.local"),
+            "my-service"
+        );
+
+        // Escaped dots and backslashes are unescaped.
+        assert_eq!(
+            instance_name_unescaped(r"L\.A\.R\.A Hub._lara._tcp.local."),
+            "L.A.R.A Hub"
+        );
+        assert_eq!(
+            instance_name_unescaped(r"back\\slash._http._tcp.local."),
+            r"back\slash"
+        );
+        // An escaped backslash followed by a separator dot ends the label.
+        assert_eq!(
+            instance_name_unescaped(r"ends\\._http._tcp.local."),
+            r"ends\"
+        );
+        // A backslash that escapes nothing we write is kept.
+        assert_eq!(instance_name_unescaped(r"a\b._http._tcp.local."), r"a\b");
+
+        // UTF-8 is kept.
+        assert_eq!(
+            instance_name_unescaped("Café 🌐._http._tcp.local."),
+            "Café 🌐"
+        );
+
+        // Not a fullname: the part before the first unescaped dot, or the whole string.
+        assert_eq!(instance_name_unescaped(""), "");
+        assert_eq!(instance_name_unescaped("no-dot"), "no-dot");
+        assert_eq!(instance_name_unescaped("trailing."), "trailing");
+        assert_eq!(instance_name_unescaped(r"escaped\.only"), "escaped.only");
+        assert_eq!(instance_name_unescaped("._http._tcp.local."), "");
+    }
+
+    #[test]
+    fn test_instance_name_unescaped_round_trip() {
+        for name in [
+            "simple",
+            "L.A.R.A Hub",
+            r"a\b",
+            r"a\.b",
+            "ends.",
+            r"ends\",
+            "Café 🌐",
+        ] {
+            let info = ServiceInfo::new(
+                "_test._tcp.local.",
+                name,
+                "host.local.",
+                "192.168.0.1",
+                5353,
+                None,
+            )
+            .unwrap();
+            assert_eq!(instance_name_unescaped(info.get_fullname()), name, "{name}");
+        }
     }
 
     #[cfg(test)]

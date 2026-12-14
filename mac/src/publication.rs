@@ -3,8 +3,6 @@
 use std::future::{Future, pending};
 use std::pin::Pin;
 
-use moq_tokio::moq_net;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Selection {
     Display {
@@ -131,14 +129,14 @@ enum Stage {
 
 pub(crate) enum Destination {
     Nearby(String),
-    Relay(crate::relay::PublishPrefix),
+    Relay(String),
 }
 
 impl Destination {
     fn path(self) -> Result<String, Failure> {
         match self {
             Self::Nearby(peer) => canonical_path(&peer),
-            Self::Relay(prefix) => Ok(prefix.broadcast_path()),
+            Self::Relay(path) => Ok(path),
         }
     }
 }
@@ -288,7 +286,7 @@ impl Owner {
 
 struct Publication {
     path: String,
-    broadcast: moq_net::broadcast::Producer,
+    route: moq_net::origin::Route,
     catalog: moq_mux::catalog::Producer,
     source: moq_video::capture::Source,
     source_size: (u32, u32),
@@ -306,6 +304,7 @@ impl Publication {
     }
 
     async fn start_video(self, span: tracing::Span) -> Result<ActivePublication, Failure> {
+        use moq_mux::catalog::Stream;
         use tracing::Instrument;
         let mut catalog = self
             .catalog
@@ -329,7 +328,7 @@ impl Publication {
                 next = catalog.next() => {
                     let next = next.map_err(|error| Failure::pipeline(error.to_string()))?
                         .ok_or_else(|| Failure::pipeline("The local video catalog closed before sharing started."))?;
-                    if !next.video.renditions.is_empty() { break; }
+                    if !next.value.video.renditions.is_empty() { break; }
                 }
             }
         }
@@ -351,11 +350,13 @@ impl Publication {
     ) -> Result<(), Failure> {
         let mut capture = moq_video::capture::Config::default();
         capture.source = self.source.clone();
-        capture.framerate = Some(moq_video::Rate::new(30, 1).expect("valid frame rate"));
-        capture.cursor = true;
+        capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
+        capture.cursor = moq_video::capture::Cursor::Drawn;
 
-        let mut encode = moq_video::encode::Options::default();
-        encode.codec = match self.format {
+        let mut options = moq_video::encode::Capture::default();
+        options.capture = capture;
+        options.on_demand = true;
+        options.codec = match self.format {
             crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
             crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
             #[cfg(feature = "software-codecs")]
@@ -365,38 +366,30 @@ impl Publication {
             #[cfg(feature = "software-codecs")]
             crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
         };
-        encode.kind = moq_video::encode::Kind::Auto;
+        options.backend = moq_video::encode::Backend::Auto;
 
-        let video_broadcast = self.broadcast.clone();
+        let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
-        let mut options = moq_video::encode::Capture::default();
-        options.capture = capture;
-        options.encode = encode;
         let format = self.format;
         let video: Running = Box::pin(async move {
             tracing::info!(codec = format.label(), "screen publication requested");
             let encode = async {
-                let (control, driver) =
-                    moq_video::encode::Control::new(video_broadcast, video_catalog, options)?;
-                let run = driver.run();
-                tokio::pin!(run);
-                tokio::select! {
-                    biased;
-                    result = &mut run => result,
-                    Ok(()) = stopped => {
-                        drop(control);
-                        run.await
-                    }
-                }
+                let (_publication, driver) =
+                    moq_video::encode::publish_capture(video_broadcast, video_catalog, options)?;
+                driver
+                    .run_until(async {
+                        let _ = stopped.await;
+                    })
+                    .await
             };
             encode.await.map_err(|error| {
                 tracing::warn!(%error, "screen publication ended");
                 let kind = match error {
-                    moq_video::Error::NoEncoder(_) => {
-                        Some(crate::video_format::EncoderFailure::Unavailable)
-                    }
                     moq_video::Error::EncoderBusy(_) => {
                         Some(crate::video_format::EncoderFailure::Busy)
+                    }
+                    moq_video::Error::NoEncoder(_) => {
+                        Some(crate::video_format::EncoderFailure::Unavailable)
                     }
                     _ => None,
                 };
@@ -427,24 +420,30 @@ impl Publication {
                 capture.sample_rate = Some(48_000);
                 capture.channels = Some(2);
 
-                let mut encode = moq_audio::encode::Options::default();
-                encode.settings.codec = moq_audio::encode::Codec::Opus;
-                encode.settings.sample_rate = 48_000;
-                encode.settings.layout = moq_audio::Layout::Stereo;
-                let mut options = moq_audio::encode::Capture::default();
-                options.capture = capture;
-                options.encode = encode;
-
-                let audio_broadcast = self.broadcast.clone();
+                let audio_broadcast = self.route.broadcast().clone();
                 let audio_catalog = self.catalog.clone();
                 Some(Box::pin(async move {
                     tracing::info!(codec = "Opus", "system audio publication requested");
-                    moq_audio::encode::publish_capture(audio_broadcast, audio_catalog, options)
-                        .await
-                        .map_err(|error| {
-                            tracing::warn!(%error, "system audio publication ended");
-                            "System audio is unavailable. Video sharing continues.".to_owned()
-                        })
+                    let audio = async {
+                        let input = moq_audio::capture::Producer::open(capture).await?;
+                        let mut options = moq_audio::encode::Capture::new(input.consume());
+                        options.encode.config.codec = moq_audio::encode::Codec::Opus;
+                        options.encode.config.sample_rate = 48_000;
+                        options.encode.config.layout = moq_audio::Layout::Stereo;
+                        let (_publication, driver) = moq_audio::encode::publish_capture(
+                            audio_broadcast,
+                            audio_catalog,
+                            options,
+                        )?;
+                        tokio::select! {
+                            result = input.run() => result,
+                            result = driver.run() => result,
+                        }
+                    };
+                    audio.await.map_err(|error| {
+                        tracing::warn!(%error, "system audio publication ended");
+                        "System audio is unavailable. Video sharing continues.".to_owned()
+                    })
                 }) as AudioRunning)
             }
             AudioPlan::Off | AudioPlan::Unavailable(_) => None,
@@ -486,7 +485,8 @@ async fn run_tracks(
 
 impl Drop for Publication {
     fn drop(&mut self) {
-        self.broadcast.close();
+        self.route.withdraw();
+        self.route.broadcast().close();
     }
 }
 
@@ -502,10 +502,13 @@ async fn prepare(
     let (source, source_size) = resolve(selection).await?;
     let audio = audio_plan(system_audio, supports_system_audio, &source);
     let path = destination.path()?;
-    let mut broadcast = origin.create_broadcast(&path).map_err(|error| {
-        tracing::warn!(%error, "could not create screen broadcast");
-        Failure::pipeline("Screen sharing could not create its local broadcast.")
-    })?;
+    let route = origin
+        .route(path.as_str(), moq_net::origin::RouteOptions::hidden())
+        .map_err(|error| {
+            tracing::warn!(%error, "could not create screen broadcast");
+            Failure::pipeline("Screen sharing could not create its local broadcast.")
+        })?;
+    let mut broadcast = route.broadcast().clone();
     let clock = moq_mux::Clock::new();
     let catalog = moq_mux::catalog::Producer::new(
         &mut broadcast,
@@ -515,16 +518,14 @@ async fn prepare(
         tracing::warn!(%error, "could not create screen catalog");
         Failure::pipeline("Screen sharing could not create its media catalog.")
     })?;
-    broadcast
-        .announce(moq_net::origin::Route::default())
-        .map_err(|error| {
-            tracing::warn!(%error, "could not announce screen broadcast");
-            Failure::pipeline("Screen sharing could not announce its local broadcast.")
-        })?;
+    route.announce().map_err(|error| {
+        tracing::warn!(%error, "could not announce screen broadcast");
+        Failure::pipeline("Screen sharing could not announce its local broadcast.")
+    })?;
     tracing::info!(?source_kind, "screen source prepared");
     Ok(Publication {
         path,
-        broadcast,
+        route,
         catalog,
         source,
         source_size,
@@ -541,7 +542,7 @@ fn audio_plan(
     if !requested {
         AudioPlan::Off
     } else if supported_selection
-        && matches!(source, moq_video::capture::Source::Display(Some(index)) if index == "0")
+        && matches!(source, moq_video::capture::Source::Display(display) if display.id.as_deref() == Some("0"))
     {
         AudioPlan::Capture
     } else {
@@ -560,7 +561,10 @@ async fn resolve(
                 tracing::warn!(%error, "could not enumerate displays");
                 Failure::source_unavailable()
             })?;
-            resolve_display(display_id, &displays).ok_or_else(Failure::source_unavailable)
+            let index = display_index(display_id, displays.iter().map(|d| d.name.as_str()))
+                .ok_or_else(Failure::source_unavailable)?;
+            let display = &displays[index];
+            Ok((display.source(), (display.width, display.height)))
         }
         Selection::Window { window_id, .. } => {
             let windows = moq_video::capture::windows().await.map_err(|error| {
@@ -576,15 +580,9 @@ async fn resolve(
     }
 }
 
-fn resolve_display(
-    display_id: u32,
-    displays: &[moq_video::capture::Display],
-) -> Option<(moq_video::capture::Source, (u32, u32))> {
-    let name = format!("Display {display_id}");
-    displays
-        .iter()
-        .find(|display| display.name == name)
-        .map(|display| (display.source(), (display.width, display.height)))
+fn display_index<'a>(display_id: u32, mut names: impl Iterator<Item = &'a str>) -> Option<usize> {
+    let expected = format!("Display {display_id}");
+    names.position(|name| name == expected)
 }
 
 fn canonical_path(local_peer_id: &str) -> Result<String, Failure> {
@@ -626,7 +624,7 @@ mod tests {
             .with_stderr(false),
         );
         let (origin, driver) = moq_net::origin::Producer::new(Default::default());
-        let _driver = tokio::spawn(moq_net::time::run(driver));
+        let _driver = tokio::spawn(moq_net::clock::run(driver));
         let consumer = origin.consume();
         let mut owner = Owner::default();
         owner.start(
@@ -647,7 +645,15 @@ mod tests {
                 _ => anyhow::bail!("test window did not announce"),
             };
             let receive = async {
-                let broadcast = consumer.routed_broadcast(&path).await?;
+                let mut routes = consumer.routes();
+                let event = routes
+                    .next()
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!("publication ended"))?;
+                anyhow::ensure!(event.announce.prefix.as_str() == path);
+                let broadcast = consumer
+                    .request(path.as_str(), event.announce.route.identity().clone())
+                    .await?;
                 let mut catalog = moq_mux::catalog::Consumer::<()>::new(
                     &broadcast,
                     moq_mux::catalog::CatalogFormat::Hang,
@@ -658,7 +664,7 @@ mod tests {
                         .next()
                         .await?
                         .ok_or_else(|| anyhow::anyhow!("catalog ended"))?;
-                    if let Some((name, config)) = entry.video.renditions.into_iter().next() {
+                    if let Some((name, config)) = entry.value.video.renditions.into_iter().next() {
                         let mut decoder = moq_video::decode::Consumer::new(
                             &broadcast,
                             &config,
@@ -666,10 +672,15 @@ mod tests {
                             Default::default(),
                         )
                         .await?;
-                        let frame = decoder
-                            .read()
-                            .await?
-                            .ok_or_else(|| anyhow::anyhow!("video ended"))?;
+                        let frame = loop {
+                            match decoder.read().await? {
+                                Some(moq_video::decode::Read::Frame(frame)) => break frame,
+                                Some(moq_video::decode::Read::End { .. }) | None => {
+                                    anyhow::bail!("video ended")
+                                }
+                                Some(_) => continue,
+                            }
+                        };
                         let record = moqcast_diagnostics::media::publication()
                             .expect("active local publisher");
                         anyhow::ensure!(record.backend.is_some(), "no scoped encoder observation");
@@ -715,29 +726,10 @@ mod tests {
 
     #[test]
     fn picker_display_id_resolves_to_the_current_capture_index() {
-        let displays = vec![
-            moq_video::capture::Display {
-                id: "0".to_owned(),
-                name: "Display 42".to_owned(),
-                width: 1728,
-                height: 1117,
-            },
-            moq_video::capture::Display {
-                id: "1".to_owned(),
-                name: "Display 84".to_owned(),
-                width: 1920,
-                height: 1080,
-            },
-        ];
-
-        assert_eq!(
-            resolve_display(84, &displays),
-            Some((
-                moq_video::capture::Source::Display(Some("1".to_owned())),
-                (1920, 1080)
-            ))
-        );
-        assert_eq!(resolve_display(7, &displays), None);
+        let displays = ["Display 42", "Display 84"];
+        assert_eq!(display_index(84, displays.into_iter()), Some(1));
+        assert_eq!(display_index(7, displays.into_iter()), None);
+        assert_eq!(display_index(84, displays.into_iter().rev()), Some(0));
     }
 
     #[test]
@@ -768,7 +760,9 @@ mod tests {
             audio_plan(
                 true,
                 true,
-                &moq_video::capture::Source::Display(Some("0".to_owned())),
+                &moq_video::capture::Source::Display(moq_video::capture::DisplaySelection::new(
+                    "0"
+                )),
             ),
             AudioPlan::Capture
         ));
@@ -776,7 +770,9 @@ mod tests {
             audio_plan(
                 true,
                 true,
-                &moq_video::capture::Source::Display(Some("1".to_owned())),
+                &moq_video::capture::Source::Display(moq_video::capture::DisplaySelection::new(
+                    "1"
+                )),
             ),
             AudioPlan::Unavailable(_)
         ));
@@ -784,7 +780,9 @@ mod tests {
             audio_plan(
                 true,
                 false,
-                &moq_video::capture::Source::Display(Some("0".to_owned())),
+                &moq_video::capture::Source::Display(moq_video::capture::DisplaySelection::new(
+                    "0"
+                )),
             ),
             AudioPlan::Unavailable(_)
         ));
@@ -814,5 +812,118 @@ mod tests {
 
         video_tx.send(Ok(())).expect("finish video");
         assert!(operation.await.is_ok());
+    }
+
+    // The diagnostics subscriber and media history belong to the whole process.
+    #[test]
+    fn publication_observations_follow_real_output() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "publication::tests::observe_synthetic_publication",
+                "--ignored",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(feature = "app")]
+    fn render_sharing_info(ctx: &eframe::egui::Context, width: u32) {
+        use eframe::egui;
+        let input = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::app::sharing_information(ui, false, false, false)
+        });
+        output.textures_delta.clear();
+        let size = format!("{width} × 96");
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == size)
+            }),
+            "missing sent size {size}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "runs in a separate process from publication_observations_follow_real_output"]
+    async fn observe_synthetic_publication() -> anyhow::Result<()> {
+        use moqcast_diagnostics::{BuildInfo, Config, media};
+        use tracing::Instrument;
+        let _diagnostics = moqcast_diagnostics::init(
+            Config::without_file(BuildInfo::new("test"), "in-memory check").with_stderr(false),
+        );
+        let session = media::Session::publish(9, media::Source::Window, false);
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
+        let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        #[cfg(feature = "app")]
+        let ctx = {
+            use eframe::egui;
+            let ctx = egui::Context::default();
+            egui::collapsing_header::CollapsingState::load_with_default_open(
+                &ctx,
+                egui::Id::new("publication-information"),
+                true,
+            )
+            .store(&ctx);
+            ctx
+        };
+        for width in [160, 320] {
+            let mut config =
+                moq_video::encode::Config::new(width, 96, moq_video::FrameRate::new(30, 1)?);
+            config.backend = moq_video::encode::Backend::Software;
+            let mut video = moq_video::encode::Producer::new(
+                &broadcast,
+                catalog.clone(),
+                moq_video::encode::Options::new(config),
+            )
+            .instrument(session.capture_span())
+            .await?;
+            let before = media::publication().unwrap();
+            assert_eq!(
+                before.published_size,
+                if width == 160 { None } else { Some((160, 96)) }
+            );
+            #[cfg(feature = "app")]
+            if width == 320 {
+                for _ in 0..3 {
+                    render_sharing_info(&ctx, 160);
+                }
+                assert!(!ctx.has_requested_repaint());
+            }
+            let size = moq_video::Size::new(width, 96);
+            let pixels = [0x77_u8, 0, 0, 255].repeat(size.pixels() as usize);
+            video
+                .write(moq_video::Frame::new(
+                    moq_net::Timestamp::from_micros(0)?,
+                    moq_video::Surface::rgba(&pixels, size)?,
+                ))
+                .instrument(session.capture_span())
+                .await?;
+            let record = media::publication().unwrap();
+            assert_eq!(record.published_codec, Some("H.264"));
+            assert_eq!(record.published_size, Some((width, 96)));
+            assert_eq!(record.backend, Some("openh264"));
+            assert_eq!(record.execution(), Some("software"));
+            #[cfg(feature = "app")]
+            if width == 320 {
+                assert!(
+                    ctx.has_requested_repaint(),
+                    "new output did not wake the sharing panel"
+                );
+                render_sharing_info(&ctx, 320);
+            }
+            drop(video.finish().await?);
+        }
+        session.stopped();
+        assert!(media::publication().is_none());
+        let _new = media::Session::publish(10, media::Source::Window, false);
+        assert!(media::publication().unwrap().awaiting_backend());
+        assert_eq!(media::publication().unwrap().published_size, None);
+        Ok(())
     }
 }
