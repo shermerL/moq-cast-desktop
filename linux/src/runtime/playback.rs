@@ -108,11 +108,12 @@ struct Selection {
 }
 
 impl Selection {
+    fn has_playable_audio(&self) -> bool {
+        matches!(self.audio, audio::Selection::Playable { .. })
+    }
+
     fn video_max_age(&self) -> Duration {
-        super::playback_audio_config::remote_video_max_age(matches!(
-            self.audio,
-            audio::Selection::Playable { .. }
-        ))
+        super::playback_audio_config::remote_video_max_age(self.has_playable_audio())
     }
 
     fn from_catalog(catalog: moq_mux::catalog::hang::Catalog<()>, current: Option<&Self>) -> Self {
@@ -635,7 +636,12 @@ pub(super) async fn run(
                                 unreachable!("frame disposition carries a frame")
                             };
                             let pts = Duration::try_from(decoded.timestamp)?;
-                            let _ = video_scheduler.push(pts, decoded);
+                            let _ = video_scheduler.push(
+                                pts,
+                                decoded,
+                                Instant::now(),
+                                selection.has_playable_audio(),
+                            );
                         }
                         VideoEventDisposition::Discontinuity => {
                             // The decoder has drained, but this subscription can resume.
@@ -856,7 +862,7 @@ mod tests {
             muted,
         );
         let exercise = async {
-            expect_budget(&mut video, Duration::ZERO).await;
+            expect_budget(&mut video, Duration::from_millis(33)).await;
             let mut encoder = Encoder::new(&config).unwrap();
             let surface =
                 moq_video::Surface::rgba(&vec![128; 160 * 96 * 4], config.size()).unwrap();
@@ -891,7 +897,7 @@ mod tests {
             assert!(first.subscription_changed().await.unwrap().is_none());
             set_audio(false, Some("next"));
             assert!(second.subscription_changed().await.unwrap().is_none());
-            expect_budget(&mut video, Duration::ZERO).await;
+            expect_budget(&mut video, Duration::from_millis(33)).await;
             assert_eq!(
                 latest
                     .borrow()
@@ -1040,7 +1046,7 @@ mod tests {
                 audio: true,
             }
         );
-        assert_eq!(current.video_max_age(), Duration::ZERO);
+        assert_eq!(current.video_max_age(), Duration::from_millis(33));
         assert_eq!(next.video_max_age(), Duration::from_millis(80));
     }
 
@@ -1054,7 +1060,7 @@ mod tests {
         catalog.audio.renditions.get_mut("a").unwrap().enabled = false;
         let silent = Selection::from_catalog(catalog.clone(), Some(&first));
         assert_eq!(silent.audio, audio::Selection::NotPublished);
-        assert_eq!(silent.video_max_age(), Duration::ZERO);
+        assert_eq!(silent.video_max_age(), Duration::from_millis(33));
         assert_eq!(
             media_changes(&first, &silent, true),
             MediaChanges {

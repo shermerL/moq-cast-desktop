@@ -667,3 +667,74 @@ async fn nearby_follows_a_resized_h264_track_before_and_after_first_frame() -> a
     })
     .await?
 }
+
+#[tokio::test]
+async fn audio_changes_retune_the_same_live_video_subscription() -> anyhow::Result<()> {
+    use moq_video::encode::{Encoder, Publisher};
+
+    async fn expect_budget(video: &mut net::track::Producer, max_ms: u64) -> anyhow::Result<()> {
+        let subscription = video.subscription_changed().await?.expect("video stopped");
+        assert_eq!(subscription.ranges.len(), 1);
+        assert_eq!(
+            subscription.ranges[0].start,
+            net::track::Start::Live {
+                min: Some(Duration::ZERO),
+                max: Some(Duration::from_millis(max_ms)),
+            }
+        );
+        Ok(())
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut watch = Watch::new();
+        let mut broadcast = net::broadcast::Info::new().produce();
+        let mut catalog =
+            moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default())?;
+        let config = video_config(160)?;
+        let mut video = broadcast
+            .create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+            .unwrap();
+        let mut publisher =
+            Publisher::new(video.clone(), catalog.reserve(), config.probe().await?)?;
+        let _audio = broadcast
+            .create_track("audio", catalog.track_info(hang::catalog::PRIORITY.audio))
+            .unwrap();
+
+        watch.start_relay(&broadcast);
+        expect_budget(&mut video, 33).await?;
+        let mut encoder = Encoder::new(&config)?;
+        let surface = moq_video::Surface::rgba(&vec![128; 160 * 96 * 4], config.size())?;
+        encoder.encode(&moq_video::Frame::new(
+            net::Timestamp::from_micros(0)?,
+            surface,
+        ))?;
+        encoder.flush()?;
+        while let Some(unit) = encoder.receive()? {
+            publisher.publish(&unit)?;
+        }
+        watch
+            .until(|e| matches!(e, PlaybackEvent::Started { .. }))
+            .await;
+        let identity = watch.frames.borrow().as_ref().unwrap().identity;
+
+        for (enabled, budget) in [(true, 80), (false, 33)] {
+            let mut opus =
+                hang::catalog::AudioConfig::new(hang::catalog::AudioCodec::Opus, 48_000, 2);
+            opus.enabled = enabled;
+            catalog.mutate(
+                |entry| {
+                    entry.audio.renditions.insert("audio".into(), opus);
+                },
+                None,
+            )?;
+            expect_budget(&mut video, budget).await?;
+            assert_eq!(watch.frames.borrow().as_ref().unwrap().identity, identity);
+        }
+
+        stop_watch(&mut watch.snapshot, &mut watch.player, &watch.frames).await;
+        assert!(video.subscription().is_none());
+        watch.directory.stop().await.map_err(anyhow::Error::msg)?;
+        Ok(())
+    })
+    .await?
+}

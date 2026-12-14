@@ -16,7 +16,7 @@ WGC 后端已合入 moq-dev main，鼠标由 WGC 的 cursor 设置控制。无�
 
 当前编码尺寸策略只在开始共享时按来源的当前原生尺寸验证。固定的 `moq-video` 会在窗口尺寸变化后于内部重开 WGC 和编码器，但没有向应用暴露重新校验动态尺寸的回调；因此本版本不承诺 resize 后仍持续满足 1920/QHD 上限，也不提供自动缩放。如需强制动态尺寸上限，需要另行评估下层尺寸约束或缩放支持，不能仅靠选源 UI 保证。
 
-依赖固定到 moq-dev main `925010b252f860bf3687df4ee1f4cb73b60791eb`，manifest、Cargo.lock 与构建来源保持一致。Windows 通过 Cargo patch 复用同基线的 `../linux/vendor/moq-video`；Media Foundation 解码器先协商输入及 NV12 输出类型，再开始流处理。缺少 HEVC 后端时，观看端自动尝试同一目录中的其他支持轨。采集接入上游 `encode::Capture`，实时播放从最新缓存组开始，保留音视频 80ms、纯视频 0ms 的 freshness budget。新基线仍需真机验证。已确认单显示器 Windows 11 25H2 整屏采集正常且鼠标可见；静止画面持续交付、首帧等待竞态、颜色、窗口关闭/最小化/恢复/resize、重复共享及混合 GPU 场景仍需相应真机验证。升级采集后端后请重新确认目标来源，旧 display/window id 不保证对应同一来源。
+依赖固定到 moq-dev main `925010b252f860bf3687df4ee1f4cb73b60791eb`，manifest、Cargo.lock 与构建来源保持一致。Windows 通过 Cargo patch 复用同基线的 `../linux/vendor/moq-video`；Media Foundation 解码器先协商输入及 NV12 输出类型，再开始流处理。缺少 HEVC 后端时，观看端自动尝试同一目录中的其他支持轨。采集接入上游 `encode::Capture`，实时播放从最新缓存组开始。纯视频订阅的最大延迟预算为 33 ms，有可播放音轨时为 80 ms。播放中增减可用音轨会更新预算，本地静音不改变预算。纯视频解码后立即交付最新帧，不额外等待视频时钟。33 ms 限制的是订阅时允许的延迟，与固定播放等待时间无关。新基线仍需真机验证。已确认单显示器 Windows 11 25H2 整屏采集正常且鼠标可见；静止画面持续交付、首帧等待竞态、颜色、窗口关闭/最小化/恢复/resize、重复共享及混合 GPU 场景仍需相应真机验证。升级采集后端后请重新确认目标来源，旧 display/window id 不保证对应同一来源。
 
 ## 启动桌面端
 
@@ -96,3 +96,7 @@ cargo build --manifest-path windows/Cargo.toml --locked --release
 目标文件和下载缓存可复用；运行成品无需另装软件视频库或命令行转码器。第三方通知保存在 `shared/software-codecs/licenses/`。
 
 AI 修订：gpt-6.3-astra（更新 SDK 与 mDNS 依赖来源）
+
+AI 修订：gpt-6.3-astra（纯视频订阅预算与音轨切换）
+
+AI 修订：gpt-6.3-astra（Windows 纯视频即时交付与订阅预算）

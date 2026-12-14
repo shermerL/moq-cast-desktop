@@ -896,7 +896,7 @@ mod selection_tests {
         assert!(silent == Selection::NotPublished);
         assert_eq!(
             super::super::video_max_age(silent.playable()),
-            Duration::ZERO
+            Duration::from_millis(33)
         );
 
         let pcm = AudioConfig::new(AudioCodec::Pcm, 48_000, 2);
