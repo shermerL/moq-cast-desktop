@@ -829,6 +829,26 @@ mod tests {
         assert!(status.success());
     }
 
+    #[cfg(feature = "app")]
+    fn render_sharing_info(ctx: &eframe::egui::Context, width: u32) {
+        use eframe::egui;
+        let input = egui::RawInput {
+            focused: false,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            crate::app::sharing_information(ui, false, false, false)
+        });
+        output.textures_delta.clear();
+        let size = format!("{width} × 96");
+        assert!(
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == size)
+            }),
+            "missing sent size {size}"
+        );
+    }
+
     #[tokio::test]
     #[ignore = "runs in a separate process from publication_observations_follow_real_output"]
     async fn observe_synthetic_publication() -> anyhow::Result<()> {
@@ -840,6 +860,18 @@ mod tests {
         let session = media::Session::publish(9, media::Source::Window, false);
         let mut broadcast = moq_net::broadcast::Info::new().produce();
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
+        #[cfg(feature = "app")]
+        let ctx = {
+            use eframe::egui;
+            let ctx = egui::Context::default();
+            egui::collapsing_header::CollapsingState::load_with_default_open(
+                &ctx,
+                egui::Id::new("publication-information"),
+                true,
+            )
+            .store(&ctx);
+            ctx
+        };
         for width in [160, 320] {
             let mut config =
                 moq_video::encode::Config::new(width, 96, moq_video::FrameRate::new(30, 1)?);
@@ -856,6 +888,13 @@ mod tests {
                 before.published_size,
                 if width == 160 { None } else { Some((160, 96)) }
             );
+            #[cfg(feature = "app")]
+            if width == 320 {
+                for _ in 0..3 {
+                    render_sharing_info(&ctx, 160);
+                }
+                assert!(!ctx.has_requested_repaint());
+            }
             let size = moq_video::Size::new(width, 96);
             let pixels = [0x77_u8, 0, 0, 255].repeat(size.pixels() as usize);
             video
@@ -870,6 +909,14 @@ mod tests {
             assert_eq!(record.published_size, Some((width, 96)));
             assert_eq!(record.backend, Some("openh264"));
             assert_eq!(record.execution(), Some("software"));
+            #[cfg(feature = "app")]
+            if width == 320 {
+                assert!(
+                    ctx.has_requested_repaint(),
+                    "new output did not wake the sharing panel"
+                );
+                render_sharing_info(&ctx, 320);
+            }
             drop(video.finish().await?);
         }
         session.stopped();

@@ -142,8 +142,16 @@ struct History {
     serial: u64,
     current: Option<Record>,
     ended: Option<Record>,
+    publication_wake: Option<Box<dyn FnOnce() + Send>>,
 }
 impl History {
+    fn publication(&self) -> Option<Record> {
+        self.current
+            .as_ref()
+            .filter(|r| !r.source.is_watch())
+            .cloned()
+    }
+
     fn start(&mut self, generation: u64, source: SessionSource, policy: &'static str) -> u64 {
         if let Some(old) = self.current.as_ref() {
             self.end(old.id, "replaced");
@@ -176,6 +184,7 @@ impl History {
             record.status = status;
             record.observed = now();
             self.ended = Some(record);
+            self.publication_wake = None;
         }
     }
 }
@@ -298,14 +307,20 @@ pub fn watch_record(generation: u64) -> Option<Record> {
 }
 /// Read the current local publication.
 pub fn publication() -> Option<Record> {
-    HISTORY
-        .lock()
-        .unwrap()
-        .current
-        .as_ref()
-        .filter(|r| !r.source.is_watch())
-        .cloned()
+    HISTORY.lock().unwrap().publication()
 }
+
+/// Read the current publication and arm the sharing panel for the next change.
+/// Repeated reads share one pending notification until the output changes or the session ends.
+pub fn publication_on_change(wake: impl FnOnce() + Send + 'static) -> Option<Record> {
+    let mut history = HISTORY.lock().unwrap();
+    let record = history.publication()?;
+    if history.publication_wake.is_none() {
+        history.publication_wake = Some(Box::new(wake));
+    }
+    Some(record)
+}
+
 pub(crate) fn snapshot() -> Value {
     let (current, ended, exported) = {
         let history = HISTORY.lock().unwrap();
@@ -376,21 +391,42 @@ impl Visit for FirstOutput {
 }
 impl FirstOutput {
     pub fn apply(self, id: u64, watch: bool) {
-        if let Some(r) = HISTORY
-            .lock()
-            .unwrap()
+        let mut history = HISTORY.lock().unwrap();
+        let Some(r) = history
             .current
             .as_mut()
             .filter(|r| r.id == id && r.source.is_watch() == watch)
-        {
-            if !watch {
-                r.observe_backend(self.backend);
-                r.published_codec = self.codec;
-                r.published_size = self.width.zip(self.height);
-            }
+        else {
+            return;
+        };
+        if watch {
             if self.backend.is_some() && self.backend == r.backend {
                 r.output_execution = self.execution;
             }
+            return;
+        }
+
+        let displayed = |r: &Record| {
+            (
+                r.published_codec,
+                r.published_size,
+                r.backend,
+                r.execution(),
+                r.awaiting_backend(),
+            )
+        };
+        let previous = displayed(r);
+        r.observe_backend(self.backend);
+        r.published_codec = self.codec;
+        r.published_size = self.width.zip(self.height);
+        if self.backend.is_some() {
+            r.output_execution = self.execution;
+        }
+        if previous != displayed(r)
+            && let Some(wake) = history.publication_wake.take()
+        {
+            drop(history);
+            wake();
         }
     }
 }
@@ -430,6 +466,49 @@ mod tests {
 
     // Media history is process-wide in the application and in this unit-test binary.
     static SESSION_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn publication_wakes_once_per_visible_change_and_never_for_a_replaced_session() {
+        let _lock = SESSION_TEST.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let observe = || {
+            let tx = tx.clone();
+            publication_on_change(move || tx.send(publication().unwrap().published_size).unwrap())
+        };
+        let output = |width| FirstOutput {
+            backend: Some("openh264"),
+            codec: Some("H.264"),
+            width: Some(width),
+            height: Some(96),
+            ..Default::default()
+        };
+
+        let first = Session::publish(1, Source::Window, false);
+        assert!(observe().unwrap().awaiting_backend());
+        output(160).apply(first.id, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((160, 96)));
+        assert_eq!(observe().unwrap().published_size, Some((160, 96)));
+        output(160).apply(first.id, false);
+        assert!(rx.try_recv().is_err());
+        output(320).apply(first.id, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((320, 96)));
+        assert_eq!(publication().unwrap().opens, 3);
+
+        observe().unwrap();
+        let next = Session::publish(1, Source::Display, false);
+        output(480).apply(next.id, false);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(observe().unwrap().published_size, Some((480, 96)));
+        first.stopped();
+        output(160).apply(first.id, false);
+        output(160).apply(next.id, true);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(publication().unwrap().published_size, Some((480, 96)));
+        output(640).apply(next.id, false);
+        assert_eq!(rx.try_recv().unwrap(), Some((640, 96)));
+        next.stopped();
+        assert!(observe().is_none());
+    }
 
     #[test]
     fn delayed_zip_write_keeps_the_session_at_destination_confirmation() {
