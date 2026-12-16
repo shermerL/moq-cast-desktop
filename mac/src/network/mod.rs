@@ -390,6 +390,7 @@ fn map_phase(phase: TransportPhase) -> PeerSession {
 }
 
 #[cfg(test)]
+#[path = "../../../shared/nearby-txt-tests.rs"]
 mod txt;
 
 #[cfg(test)]

@@ -19,6 +19,9 @@ mod tests {
     #[test]
     fn generated_record_matches_the_embedded_build_fields() {
         assert!(GENERATED_RECORD.contains(&format!("app_version={GENERATED_APP_VERSION}\n")));
+        assert!(GENERATED_DEPENDENCY_IDENTITY.ends_with(&format!(
+            ";vendored/moq-tokio@{GENERATED_MOQ_REVISION}+mdns-app-txt"
+        )));
         assert!(GENERATED_RECORD.contains(&format!("build_identity={GENERATED_BUILD_IDENTITY}\n")));
         assert!(
             GENERATED_RECORD.contains(&format!("source_identity={GENERATED_SOURCE_IDENTITY}\n"))

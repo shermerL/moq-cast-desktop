@@ -5,6 +5,10 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(test)]
+#[path = "../../shared/nearby-txt-tests.rs"]
+mod nearby_txt;
+
 #[path = "../../shared/task-cleanup.rs"]
 mod cleanup;
 

@@ -8,6 +8,8 @@ on:
       - "mac/**"
       - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/vendor/moq-tokio/**"
+      - "shared/nearby-txt-tests.rs"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -31,6 +33,8 @@ on:
       - "mac/**"
       - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/vendor/moq-tokio/**"
+      - "shared/nearby-txt-tests.rs"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -240,7 +244,7 @@ jobs:
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$plist")"
           test -f "$app/Contents/Resources/MoQCast.icns"
           for license in LICENSE-MIT LICENSE-APACHE; do
-            cmp "vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"
+            cmp "../shared/vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"
           done
           iconutil -c iconset -o "$RUNNER_TEMP/moqcast-package/MoQCast.iconset" \
             "$app/Contents/Resources/MoQCast.icns"

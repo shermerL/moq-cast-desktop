@@ -1,4 +1,4 @@
-//! Contract tests for the macOS mDNS extension. No daemon or network is needed.
+//! Contract tests for the Desktop mDNS extension. No daemon or network is needed.
 
 use mdns_sd::{ServiceInfo, TxtProperties};
 use moq_tokio::mdns::{ApplicationTxt, Config, TxtError};
@@ -7,7 +7,7 @@ use moq_tokio::secret::Secret;
 // Cargo does not run a dependency's unit tests with the application. Exercise the
 // private registration and selection code without exposing it on the SDK API.
 mod wire {
-    include!("../../vendor/moq-tokio/src/mdns/txt.rs");
+    include!("vendor/moq-tokio/src/mdns/txt.rs");
 }
 
 #[test]

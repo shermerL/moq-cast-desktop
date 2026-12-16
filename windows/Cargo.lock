@@ -3012,7 +3012,6 @@ dependencies = [
 [[package]]
 name = "moq-tokio"
 version = "0.22.0"
-source = "git+https://github.com/moq-dev/moq?rev=925010b252f860bf3687df4ee1f4cb73b60791eb#925010b252f860bf3687df4ee1f4cb73b60791eb"
 dependencies = [
  "bytes",
  "dns-lookup",
@@ -3150,6 +3149,7 @@ dependencies = [
  "clap",
  "eframe",
  "hang",
+ "mdns-sd",
  "moq-audio",
  "moq-mux",
  "moq-net",

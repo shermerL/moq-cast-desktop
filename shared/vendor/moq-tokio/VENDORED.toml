@@ -12,7 +12,7 @@ patch = "mdns-app-txt"
 # pointing sibling crates at the same Git revision. Omit workspace-only
 # dev dependencies, benches and lints. This crate is not for publication.
 #
-# Remove this macOS Cargo patch and its provenance marker once the pinned
+# Remove the Desktop Cargo patches and their provenance marker once the pinned
 # SDK supports equivalent optional TXT registration and per-event reads.
 # Restore the Git lock entry and verify legacy peers and the dependency graph.
 # The separate mdns-sd subtype patch has its own removal criteria.

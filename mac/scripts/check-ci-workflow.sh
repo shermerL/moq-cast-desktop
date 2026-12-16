@@ -64,7 +64,7 @@ require_text '"$RUNNER_TEMP/moqcast-binary/aarch64-apple-darwin/moqcast-build-in
 require_text '"$RUNNER_TEMP/moqcast-binary/x86_64-apple-darwin/moqcast-macos"'
 require_text '"$RUNNER_TEMP/moqcast-binary/x86_64-apple-darwin/moqcast-build-info.txt"'
 require_text "./scripts/package-app.sh"
-require_text 'cmp "vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"'
+require_text 'cmp "../shared/vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"'
 require_text "iconutil -c iconset"
 require_text 'lipo "$binary" -verify_arch arm64 x86_64'
 require_text 'codesign --verify --deep --strict "$app"'

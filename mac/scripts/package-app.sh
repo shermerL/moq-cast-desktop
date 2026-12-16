@@ -108,7 +108,7 @@ cp "$mac_directory/assets/icons/MoQCast.icns" "$app_directory/Contents/Resources
 mkdir -p "$app_directory/Contents/Resources/licenses"
 cp "$mac_directory"/../shared/software-codecs/licenses/*.txt "$app_directory/Contents/Resources/licenses/"
 for license in LICENSE-MIT LICENSE-APACHE; do
-    cp "$mac_directory/vendor/moq-tokio/$license" "$app_directory/Contents/Resources/licenses/moq-tokio-$license.txt"
+    cp "$mac_directory/../shared/vendor/moq-tokio/$license" "$app_directory/Contents/Resources/licenses/moq-tokio-$license.txt"
 done
 cp "$mac_directory/../shared/ui/assets/fonts/OFL.txt" "$app_directory/Contents/Resources/licenses/NotoSansSC-OFL.txt"
 cp "$mac_directory/../shared/ui/assets/fonts/SOURCE.md" "$app_directory/Contents/Resources/licenses/NotoSansSC-SOURCE.md"

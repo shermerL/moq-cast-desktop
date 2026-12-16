@@ -8,6 +8,8 @@ on:
       - "windows/**"
       - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/vendor/moq-tokio/**"
+      - "shared/nearby-txt-tests.rs"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -31,6 +33,8 @@ on:
       - "windows/**"
       - "linux/vendor/moq-video/**"
       - "shared/vendor/mdns-sd/**"
+      - "shared/vendor/moq-tokio/**"
+      - "shared/nearby-txt-tests.rs"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -181,7 +185,7 @@ jobs:
           if (-not $source.Success) {
             throw "MoQ dependency must use an exact GitHub revision"
           }
-          $expectedIdentity = "$($source.Groups[1].Value)@$($source.Groups[2].Value);vendored/moq-video@$($source.Groups[2].Value)"
+          $expectedIdentity = "$($source.Groups[1].Value)@$($source.Groups[2].Value);vendored/moq-video@$($source.Groups[2].Value);vendored/moq-tokio@$($source.Groups[2].Value)+mdns-app-txt"
           if ($facts["moq_revision"] -ne $source.Groups[2].Value -or $facts["dependency_identity"] -ne $expectedIdentity) {
             throw "dependency provenance does not match the manifest source"
           }
@@ -198,11 +202,14 @@ jobs:
           if ($subsystem -ne 2) {
             throw "$path uses PE subsystem $subsystem instead of Windows GUI (2)"
           }
-      - name: Include codec library notices
+      - name: Include third-party notices
         shell: bash
         run: |
           mkdir -p target/release/licenses
           cp ../shared/software-codecs/licenses/libaom.txt ../shared/software-codecs/licenses/libvpx.txt target/release/licenses/
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            cp "../shared/vendor/moq-tokio/$license" "target/release/licenses/moq-tokio-$license.txt"
+          done
       - name: Upload Windows desktop app
         uses: actions/upload-artifact@v4
         with:
@@ -211,5 +218,7 @@ jobs:
             windows/target/release/moqcast-windows.exe
             windows/target/release/licenses/libaom.txt
             windows/target/release/licenses/libvpx.txt
+            windows/target/release/licenses/moq-tokio-LICENSE-MIT.txt
+            windows/target/release/licenses/moq-tokio-LICENSE-APACHE.txt
           if-no-files-found: error
           retention-days: 14
