@@ -4,6 +4,7 @@ use crate::runtime::PeerSnapshot;
 
 fn peer(discovered: bool, session: PeerSession) -> PeerSnapshot {
     PeerSnapshot {
+        capabilities: None,
         bandwidth: Default::default(),
         ordinal: 1,
         discovered,

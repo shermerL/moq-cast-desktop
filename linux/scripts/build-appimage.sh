@@ -98,6 +98,7 @@ install -Dm644 vendor/libspa/LICENSE \
     "$APPDIR/usr/share/licenses/moqcast/libspa-LICENSE.txt"
 
 cp "$LINUX_DIR"/../shared/software-codecs/licenses/*.txt "$APPDIR/usr/share/licenses/moqcast/"
+cp "$LINUX_DIR/../shared/licenses/mdns-avcaps-MIT.txt" "$APPDIR/usr/share/licenses/moqcast/"
 
 ldd "$APPDIR/usr/bin/moq-cast-desktop" >"$APPDIR/usr/share/doc/moqcast/linked-libraries.txt"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 LDAI_OUTPUT="$APPIMAGE" "$LINUXDEPLOY" \

@@ -1,6 +1,14 @@
 //! MoQCast macOS application state and runtime ownership.
 
 #[cfg(feature = "network")]
+#[path = "../../shared/nearby-capabilities.rs"]
+mod nearby_capabilities;
+
+#[cfg(feature = "publish")]
+#[path = "../../shared/nearby-media.rs"]
+mod nearby_media;
+
+#[cfg(feature = "network")]
 #[path = "../../shared/task-cleanup.rs"]
 mod cleanup;
 

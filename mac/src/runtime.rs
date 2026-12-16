@@ -113,6 +113,7 @@ pub(crate) enum NearbyIssue {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerSnapshot {
+    pub(crate) capabilities: Option<mdns_avcaps::Capabilities>,
     pub(crate) bandwidth: moqcast_lan_state::bandwidth::View,
     pub(crate) ordinal: u64,
     pub(crate) discovered: bool,
@@ -1787,6 +1788,7 @@ fn apply_network_event(
     match event {
         NetworkEvent::Peer(peer) => {
             let view = PeerSnapshot {
+                capabilities: peer.capabilities,
                 bandwidth: peer.bandwidth,
                 ordinal: peer.ordinal,
                 discovered: peer.discovered,
@@ -1808,6 +1810,7 @@ fn apply_network_event(
             if has_available_screen(snapshot, &id) {
                 if let Some(peer) = snapshot.peers.get_mut(&id) {
                     peer.discovered = false;
+                    peer.capabilities = None;
                 }
             } else {
                 snapshot.peers.remove(&id);
@@ -1849,6 +1852,7 @@ fn apply_network_event(
                 snapshot.peers.insert(
                     peer_id.clone(),
                     PeerSnapshot {
+                        capabilities: None,
                         bandwidth: Default::default(),
                         ordinal,
                         discovered: false,
@@ -1870,6 +1874,9 @@ fn apply_network_event(
             }
         }
         NetworkEvent::DiscoveryStopped => {
+            for peer in snapshot.peers.values_mut() {
+                peer.capabilities = None;
+            }
             snapshot
                 .discovery
                 .apply(discovery_generation, DiscoveryPhase::Failed);
@@ -1993,6 +2000,7 @@ mod tests {
         snapshot.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: false,
@@ -2027,6 +2035,7 @@ mod tests {
         snapshot.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: false,
@@ -2549,6 +2558,7 @@ mod tests {
         snapshot.peers.insert(
             "remote-peer".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -2775,6 +2785,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Peer(network::PeerStatus {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "internal-peer".to_owned(),
                 ordinal: 1,
@@ -2800,6 +2811,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Peer(network::PeerStatus {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "internal-peer".to_owned(),
                 ordinal: 1,
@@ -2844,6 +2856,7 @@ mod tests {
             discovery,
             session,
             NetworkEvent::Peer(network::PeerStatus {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "passive-peer".to_owned(),
                 ordinal: 1,
@@ -2903,6 +2916,7 @@ mod tests {
         snapshot.peers.insert(
             "passive-peer".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: false,
@@ -2952,6 +2966,7 @@ mod tests {
         snapshot.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -2991,6 +3006,7 @@ mod tests {
         snapshot.peers.insert(
             "passive-peer".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -3017,6 +3033,7 @@ mod tests {
         snapshot.peers.insert(
             "passive-peer".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -3156,6 +3173,7 @@ mod tests {
         snapshot.peers.insert(
             "peer".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -3374,6 +3392,7 @@ mod tests {
         snapshot.peers.insert(
             "peer".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -3410,6 +3429,7 @@ mod tests {
         snapshot.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,
@@ -3773,6 +3793,7 @@ mod initial_scan_tests {
             s.peers.insert(
                 "peer".into(),
                 PeerSnapshot {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     ordinal: 1,
                     discovered,
@@ -3840,6 +3861,7 @@ mod initial_scan_tests {
         s.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: 1,
                 discovered: true,

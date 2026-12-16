@@ -53,6 +53,7 @@ impl PeerSession {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerStatus {
+    pub(crate) capabilities: Option<mdns_avcaps::Capabilities>,
     pub(crate) bandwidth: moqcast_lan_state::bandwidth::View,
     pub(crate) id: String,
     pub(crate) ordinal: u64,
@@ -125,9 +126,14 @@ impl Services {
         let bound = SessionFoundation::bind("[::]:0".parse().expect("valid listener bind"))?;
         let advertisement = bound.advertisement().clone();
         let app = "moqcast".parse::<mdns::App>().expect("valid LAN app name");
+        #[cfg(feature = "publish")]
+        let local = Some(crate::nearby_media::local());
+        #[cfg(not(feature = "publish"))]
+        let local = None;
+        let txt = crate::nearby_capabilities::registration(local);
         let discovery = mdns::Config::new(app, advertisement.addr.port())
             .with_fingerprint(advertisement.fingerprint)
-            .advertise()
+            .advertise_with_txt(txt)
             .await?;
         tracing::info!(
             stage = "discovery",
@@ -170,7 +176,7 @@ impl Services {
             }
 
             let input = tokio::select! {
-                event = self.discovery.recv(), if self.discovery_active => Input::Discovery(event),
+                event = self.discovery.recv_with_txt(), if self.discovery_active => Input::Discovery(event),
                 event = self.sessions.recv(), if self.sessions_active => Input::Session(event),
                 event = self.remote.recv(), if self.remote_active => Input::Remote(event),
                 else => return None,
@@ -201,11 +207,16 @@ impl Services {
 
     fn handle_input(&mut self, input: Input) {
         match input {
-            Input::Discovery(Some(mdns::Event::Found(peer))) => self.found(peer),
-            Input::Discovery(Some(mdns::Event::Lost(id))) => self.lost(&id),
+            Input::Discovery(Some((mdns::Event::Found(peer), txt))) => {
+                self.found(peer, crate::nearby_capabilities::read(&txt))
+            }
+            Input::Discovery(Some((mdns::Event::Lost(id), _))) => self.lost(&id),
             Input::Discovery(Some(_)) => {}
             Input::Discovery(None) => {
                 self.discovery_active = false;
+                for status in self.peers.values_mut() {
+                    status.capabilities = None;
+                }
                 self.pending.push_back(Event::DiscoveryStopped);
             }
             Input::Session(Some(SessionEvent::Transport(update))) => {
@@ -220,7 +231,7 @@ impl Services {
         }
     }
 
-    fn found(&mut self, peer: mdns::Peer) {
+    fn found(&mut self, peer: mdns::Peer, capabilities: Option<mdns_avcaps::Capabilities>) {
         let should_dial = self.discovery.should_dial(&peer.id);
         tracing::debug!(
             stage = "discovery",
@@ -233,6 +244,14 @@ impl Services {
         let found = PeerRecord::from_mdns(peer);
         let id = found.id.clone();
         let update = self.registry.found(found);
+        if update == PeerUpdate::Unchanged
+            && let Some(status) = self.peers.get_mut(&id)
+            && status.capabilities != capabilities
+        {
+            status.capabilities = capabilities;
+            self.pending.push_back(Event::Peer(status.clone()));
+            return;
+        }
         let record = self
             .registry
             .get(&id)
@@ -253,6 +272,7 @@ impl Services {
         };
         let previous = self.peers.get(&record.id).cloned();
         let mut status = PeerStatus {
+            capabilities,
             bandwidth: previous
                 .as_ref()
                 .map(|peer| peer.bandwidth.clone())
@@ -291,6 +311,7 @@ impl Services {
             return;
         };
         status.discovered = false;
+        status.capabilities = None;
         if retain_after_lost(&status) {
             self.peers.insert(id.to_owned(), status.clone());
             self.pending.push_back(Event::Peer(status));
@@ -344,7 +365,7 @@ impl Services {
 }
 
 enum Input {
-    Discovery(Option<mdns::Event>),
+    Discovery(Option<(mdns::Event, mdns::TxtSnapshot)>),
     Session(Option<SessionEvent>),
     Remote(Option<remote::Update>),
 }
@@ -402,6 +423,7 @@ mod tests {
 
     fn status(role: DialRole, session: PeerSession) -> PeerStatus {
         PeerStatus {
+            capabilities: None,
             bandwidth: Default::default(),
             id: "peer".to_owned(),
             ordinal: 1,
@@ -479,18 +501,31 @@ mod tests {
     async fn two_local_services_discover_and_open_one_direct_session() {
         let mut first = super::Services::start().await.expect("first services");
         let mut second = super::Services::start().await.expect("second services");
+        let ids = [
+            first.local_peer_id().to_owned(),
+            second.local_peer_id().to_owned(),
+        ];
+        let mut seen = [false; 2];
+        #[cfg(feature = "publish")]
+        let expected =
+            Some(mdns_avcaps::Capabilities::from_txt_value(crate::nearby_media::local()).unwrap());
+        #[cfg(not(feature = "publish"))]
+        let expected = None;
         let mut connected = false;
         let mut inbound = false;
 
         tokio::time::timeout(Duration::from_secs(15), async {
-            while !(connected && inbound) {
-                let event = tokio::select! {
-                    event = first.recv() => event,
-                    event = second.recv() => event,
-                }
-                .expect("service event");
-                match event {
-                    super::Event::Peer(peer) => {
+            while !(connected && inbound && seen == [true; 2]) {
+                let (remote, event) = tokio::select! {
+                    event = first.recv() => (1, event),
+                    event = second.recv() => (0, event),
+                };
+                match event.expect("service event") {
+                    super::Event::Peer(peer) if peer.id == ids[remote] => {
+                        if peer.discovered {
+                            assert_eq!(peer.capabilities, expected);
+                            seen[remote] = true;
+                        }
                         connected |= peer.session == PeerSession::Connected;
                     }
                     super::Event::InboundCount(count) => inbound |= count > 0,

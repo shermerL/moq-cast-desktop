@@ -1916,6 +1916,7 @@ mod tests {
             app.snapshot.peers.insert(
                 "peer".into(),
                 PeerView {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     id: "peer".into(),
                     candidates: vec![],
@@ -1978,6 +1979,7 @@ mod tests {
             app.snapshot.peers.insert(
                 "peer".into(),
                 PeerView {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     id: "peer".into(),
                     candidates: vec![],
@@ -2149,6 +2151,7 @@ mod tests {
         app.snapshot.peers.insert(
             "remote-peer".into(),
             PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "remote-peer".into(),
                 candidates: vec![],
@@ -2245,6 +2248,7 @@ mod tests {
             ..Default::default()
         };
         let p = PeerView {
+            capabilities: None,
             bandwidth: Default::default(),
             id: "peer".into(),
             candidates: vec![],
@@ -2426,6 +2430,7 @@ mod tests {
             ..Default::default()
         };
         let peer = PeerView {
+            capabilities: None,
             bandwidth: Default::default(),
             id: "peer".into(),
             candidates: vec![],
@@ -2553,6 +2558,7 @@ mod tests {
         app.snapshot.peers.insert(
             "aaaa00000012ab34".into(),
             PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "aaaa00000012ab34".into(),
                 candidates: vec![],
@@ -2620,6 +2626,7 @@ mod tests {
         app.snapshot.peers.insert(
             "bbbb0000007c2a91".into(),
             PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "bbbb0000007c2a91".into(),
                 candidates: vec![],

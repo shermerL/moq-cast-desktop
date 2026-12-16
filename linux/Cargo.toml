@@ -19,6 +19,7 @@ mdns-sd = { path = "../shared/vendor/mdns-sd" }
 libspa = { path = "vendor/libspa" }
 
 [dependencies]
+mdns-avcaps = "=0.1.0-rc.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.151"
 uuid = { version = "=1.27.0", features = ["v4"] }

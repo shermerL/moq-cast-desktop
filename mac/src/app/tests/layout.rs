@@ -43,6 +43,7 @@ fn snapshot(count: usize) -> AppSnapshot {
         s.peers.insert(
             format!("peer-{n:02}"),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 ordinal: n as u64 + 1,
                 discovered: true,
@@ -1464,6 +1465,7 @@ fn mac_nearby_idle_neutral_turn_off_and_short_ids_with_collision_and_narrow_view
     s.peers.insert(
         "aaaa00000012ab34".into(),
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             ordinal: 1,
             discovered: true,
@@ -1536,6 +1538,7 @@ fn mac_nearby_idle_neutral_turn_off_and_short_ids_with_collision_and_narrow_view
     s.peers.insert(
         "bbbb0000007c2a91".into(),
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             ordinal: 2,
             discovered: true,

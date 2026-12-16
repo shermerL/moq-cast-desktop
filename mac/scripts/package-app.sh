@@ -107,6 +107,7 @@ sed \
 cp "$mac_directory/assets/icons/MoQCast.icns" "$app_directory/Contents/Resources/MoQCast.icns"
 mkdir -p "$app_directory/Contents/Resources/licenses"
 cp "$mac_directory"/../shared/software-codecs/licenses/*.txt "$app_directory/Contents/Resources/licenses/"
+cp "$mac_directory/../shared/licenses/mdns-avcaps-MIT.txt" "$app_directory/Contents/Resources/licenses/"
 for license in LICENSE-MIT LICENSE-APACHE; do
     cp "$mac_directory/../shared/vendor/moq-tokio/$license" "$app_directory/Contents/Resources/licenses/moq-tokio-$license.txt"
 done

@@ -88,6 +88,7 @@ pub(crate) struct TransportView {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PeerView {
+    pub(crate) capabilities: Option<mdns_avcaps::Capabilities>,
     pub(crate) bandwidth: moqcast_lan_state::bandwidth::View,
     pub(crate) id: String,
     pub(crate) candidates: Vec<String>,
@@ -229,12 +230,34 @@ impl RuntimeSnapshot {
         self.lan_session_id = None;
     }
 
+    /// Returns true when a TXT-only change needs a repaint but no session work.
+    fn apply_announcement(
+        &mut self,
+        id: &str,
+        change: RegistryChange,
+        capabilities: Option<mdns_avcaps::Capabilities>,
+    ) -> bool {
+        if matches!(change, RegistryChange::IgnoredSelf) {
+            return false;
+        }
+        let unchanged = matches!(change, RegistryChange::Unchanged);
+        self.apply_registry(change);
+        // Never attribute a declaration to an abbreviated or redacted peer key.
+        let Some(current) = self.peers.get_mut(id) else {
+            return false;
+        };
+        let changed = current.capabilities != capabilities;
+        current.capabilities = capabilities;
+        unchanged && changed
+    }
+
     fn apply_registry(&mut self, change: RegistryChange) {
         match change {
             RegistryChange::Added(peer) | RegistryChange::Updated(peer) => self.upsert(peer),
             RegistryChange::Removed { id } => {
                 if let Some(peer) = self.peers.get_mut(&id) {
                     peer.present = false;
+                    peer.capabilities = None;
                     peer.candidates.clear();
                 }
                 self.prune_inactive_peer(&id);
@@ -300,6 +323,7 @@ impl RuntimeSnapshot {
                 peer.screen = screen;
             })
             .or_insert(PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: summary.id,
                 candidates: summary.candidates,
@@ -329,6 +353,7 @@ impl RuntimeSnapshot {
             self.peers
                 .entry(peer_id.clone())
                 .or_insert_with(|| PeerView {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     id: peer_id.clone(),
                     candidates: Vec::new(),
@@ -902,7 +927,7 @@ enum RuntimeInput {
     Command(Option<RuntimeCommand>),
     Discovery {
         generation: u64,
-        event: Option<mdns::Event>,
+        event: Option<(mdns::Event, mdns::TxtSnapshot)>,
     },
     Session {
         generation: u64,
@@ -943,7 +968,7 @@ async fn run(
             tokio::select! {
                 command = commands.recv() => RuntimeInput::Command(command),
                 update = relay.next(&mut snapshot.relay) => RuntimeInput::Relay(update),
-                event = services.discovery.recv() => RuntimeInput::Discovery { generation, event },
+                event = services.discovery.recv_with_txt() => RuntimeInput::Discovery { generation, event },
                 update = services.sessions.recv() => RuntimeInput::Session { generation, update },
                 update = services.remote.recv() => RuntimeInput::Remote { generation, update },
                 event = media_recv.recv() => RuntimeInput::Media(event),
@@ -1008,7 +1033,7 @@ async fn run(
                 if !service_owner.lifecycle.accepts(generation) {
                     continue;
                 }
-                let Some(event) = event else {
+                let Some((event, txt)) = event else {
                     if !snapshot.route.is_relay() {
                         stop_active_media(
                             &mut snapshot,
@@ -1048,7 +1073,14 @@ async fn run(
                             ignored_self = matches!(change, RegistryChange::IgnoredSelf),
                             "Nearby discovery delivered Found"
                         );
-                        snapshot.apply_registry(change);
+                        if snapshot.apply_announcement(
+                            &raw_id,
+                            change,
+                            crate::nearby_capabilities::read(&txt),
+                        ) {
+                            let _ = snapshots.send(snapshot.clone());
+                            continue;
+                        }
                         if should_dial {
                             auto_connect(&peer, &mut snapshot, &mut services.sessions).await;
                         } else if let Some(update) = services.sessions.disconnect(&raw_id).await {
@@ -1206,7 +1238,12 @@ async fn start_services(
         };
         discovery_config = discovery_config.with_secret(secret);
     }
-    let discovery = match discovery_config.advertise().await {
+    #[cfg(target_os = "windows")]
+    let local = Some(crate::nearby_media::local());
+    #[cfg(not(target_os = "windows"))]
+    let local = None;
+    let txt = crate::nearby_capabilities::registration(local);
+    let discovery = match discovery_config.advertise_with_txt(txt).await {
         Ok(discovery) => discovery,
         Err(_) => return Err("LAN discovery could not start."),
     };
@@ -2223,6 +2260,25 @@ mod tests {
             Some(first),
             "new discovery addresses must reach the dial owner while connecting"
         );
+    }
+
+    #[test]
+    fn a_capability_update_preserves_the_pending_transport_and_lost_clears_the_hint() {
+        let mut snapshot = RuntimeSnapshot::default();
+        let caps = Some(mdns_avcaps::Capabilities::new());
+        let added = RegistryChange::Added(peer("peer", "moqt://one:4443"));
+        assert!(!snapshot.apply_announcement("peer", added, caps));
+        snapshot.begin_auto_connect("peer");
+        let before = snapshot.peers["peer"].clone();
+        assert!(snapshot.apply_announcement("peer", RegistryChange::Unchanged, None));
+        assert_eq!(snapshot.peers["peer"].capabilities, None);
+        assert!(!snapshot.apply_announcement("other", RegistryChange::Unchanged, caps));
+        assert!(snapshot.apply_announcement("peer", RegistryChange::Unchanged, caps));
+        assert_eq!(snapshot.peers["peer"], before);
+        snapshot.apply_registry(RegistryChange::Removed {
+            id: "peer".to_owned(),
+        });
+        assert_eq!(snapshot.peers["peer"].capabilities, None);
     }
 
     #[test]

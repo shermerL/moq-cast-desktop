@@ -2990,6 +2990,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mdns-avcaps"
+version = "0.1.0-rc.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceca08c3d42305110c1921a261009b710f7650379c9af2336e49976c19d788c5"
+
+[[package]]
 name = "mdns-sd"
 version = "0.22.0"
 dependencies = [
@@ -3097,6 +3103,7 @@ dependencies = [
  "gethostname",
  "hang",
  "kio",
+ "mdns-avcaps",
  "mdns-sd",
  "moq-audio",
  "moq-mux",

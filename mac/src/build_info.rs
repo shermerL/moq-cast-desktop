@@ -88,6 +88,7 @@ mod tests {
                 .as_array()
                 .expect("network feature array"),
             &[
+                "dep:mdns-avcaps",
                 "dep:moq-net",
                 "dep:moq-tokio",
                 "dep:rind",

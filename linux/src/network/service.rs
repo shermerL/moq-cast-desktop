@@ -17,7 +17,11 @@ pub(crate) struct Event {
 }
 
 pub(crate) enum EventKind {
-    Found { peer: PeerRecord, should_dial: bool },
+    Found {
+        peer: PeerRecord,
+        should_dial: bool,
+        capabilities: Option<mdns_avcaps::Capabilities>,
+    },
     Lost(String),
     InitialScanFinished,
     DiscoveryStopped,
@@ -61,9 +65,14 @@ impl Services {
             .next()
             .ok_or(StartError::MissingFingerprint)?;
         let app = "moqcast".parse::<mdns::App>().expect("valid LAN app name");
+        #[cfg(target_os = "linux")]
+        let local = Some(crate::nearby_media::local());
+        #[cfg(not(target_os = "linux"))]
+        let local = None;
+        let txt = crate::nearby_capabilities::registration(local);
         let discovery = mdns::Config::new(app, port)
             .with_fingerprint(fingerprint)
-            .advertise()
+            .advertise_with_txt(txt)
             .await?;
         let local_id = discovery.id().to_owned();
         let credential = discovery.credential().to_owned();
@@ -142,10 +151,11 @@ async fn run_discovery(
     mut discovery: mdns::Discovery,
     events: mpsc::Sender<Event>,
 ) {
-    while let Some(event) = discovery.recv().await {
+    while let Some((event, txt)) = discovery.recv_with_txt().await {
         let kind = match event {
             mdns::Event::Found(peer) => EventKind::Found {
                 should_dial: discovery.should_dial(&peer.id),
+                capabilities: crate::nearby_capabilities::read(&txt),
                 peer: PeerRecord::from_mdns(peer),
             },
             mdns::Event::Lost(id) => EventKind::Lost(id),

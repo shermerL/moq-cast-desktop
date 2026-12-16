@@ -152,6 +152,7 @@ mod tests {
 
     fn peer() -> PeerSnapshot {
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             name: "Computer".into(),
             endpoints: vec![],

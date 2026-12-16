@@ -4,6 +4,13 @@
 #[path = "../../shared/nearby-txt-tests.rs"]
 mod nearby_txt;
 
+#[path = "../../shared/nearby-capabilities.rs"]
+mod nearby_capabilities;
+
+#[cfg(target_os = "linux")]
+#[path = "../../shared/nearby-media.rs"]
+mod nearby_media;
+
 #[path = "../../shared/task-cleanup.rs"]
 mod cleanup;
 

@@ -876,6 +876,7 @@ mod tests {
 
     fn peer(id: &str) -> PeerView {
         PeerView {
+            capabilities: None,
             bandwidth: Default::default(),
             id: id.to_owned(),
             candidates: Vec::new(),

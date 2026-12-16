@@ -1399,7 +1399,11 @@ impl Supervisor {
             return LoopAction::Unchanged;
         }
         match event.kind {
-            service::EventKind::Found { peer, should_dial } => {
+            service::EventKind::Found {
+                peer,
+                should_dial,
+                capabilities,
+            } => {
                 tracing::debug!(
                     stage = "discovery",
                     generation = event.generation,
@@ -1415,6 +1419,13 @@ impl Supervisor {
                     return LoopAction::Unchanged;
                 };
                 let update = peers.found(record);
+                if update == PeerUpdate::Unchanged
+                    && let Some(current) = self.state.peers.get_mut(&peer_id)
+                    && current.capabilities != capabilities
+                {
+                    current.capabilities = capabilities;
+                    return LoopAction::Changed;
+                }
                 // A record added after Lost can belong to a different listener
                 // even though the old outbound session is still healthy.
                 let replaced = update == PeerUpdate::Added
@@ -1428,6 +1439,9 @@ impl Supervisor {
                                 .same_advertisement(peers.get(&peer_id).expect("newly added peer"))
                         });
                 self.project_peer(&peer_id, should_dial);
+                if let Some(current) = self.state.peers.get_mut(&peer_id) {
+                    current.capabilities = capabilities;
+                }
                 if should_dial {
                     let active = self.mesh.outbound.get(&peer_id).is_some_and(|resources| {
                         resources.session.is_some() || resources.pending.is_some()
@@ -3298,6 +3312,7 @@ mod tests {
             .handle_service_event(service::Event {
                 generation: supervisor.discovery.generation,
                 kind: service::EventKind::Found {
+                    capabilities: None,
                     peer,
                     should_dial: true,
                 },
@@ -3312,6 +3327,30 @@ mod tests {
                 kind: service::EventKind::Lost(id.to_owned()),
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn a_capability_update_does_not_dial_or_change_session_state() {
+        let (mut supervisor, peer) = discovered_outbound();
+        let before = supervisor.state.peers[&peer.id].clone();
+        let caps = Some(mdns_avcaps::Capabilities::new());
+        for capabilities in [caps, None] {
+            supervisor
+                .handle_service_event(service::Event {
+                    generation: supervisor.discovery.generation,
+                    kind: service::EventKind::Found {
+                        capabilities,
+                        peer: peer.clone(),
+                        should_dial: true,
+                    },
+                })
+                .await;
+            let current = &supervisor.state.peers[&peer.id];
+            assert_eq!(current.capabilities, capabilities);
+            assert_eq!(current.transport, before.transport);
+            assert!(!supervisor.mesh.outbound.contains_key(&peer.id));
+        }
+        assert_eq!(supervisor.state.peers[&peer.id], before);
     }
 
     #[tokio::test]

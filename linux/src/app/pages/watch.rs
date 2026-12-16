@@ -158,6 +158,7 @@ mod tests {
         snapshot.peers.insert(
             "peer-a".to_owned(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 name: "Office display".to_owned(),
                 endpoints: Vec::new(),

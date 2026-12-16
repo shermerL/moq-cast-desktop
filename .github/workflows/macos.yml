@@ -10,6 +10,9 @@ on:
       - "shared/vendor/mdns-sd/**"
       - "shared/vendor/moq-tokio/**"
       - "shared/nearby-txt-tests.rs"
+      - "shared/nearby-capabilities.rs"
+      - "shared/nearby-media.rs"
+      - "shared/licenses/mdns-avcaps-MIT.txt"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -35,6 +38,9 @@ on:
       - "shared/vendor/mdns-sd/**"
       - "shared/vendor/moq-tokio/**"
       - "shared/nearby-txt-tests.rs"
+      - "shared/nearby-capabilities.rs"
+      - "shared/nearby-media.rs"
+      - "shared/licenses/mdns-avcaps-MIT.txt"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -243,6 +249,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices:0' "$plist")" = "_moq._udp"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$plist")"
           test -f "$app/Contents/Resources/MoQCast.icns"
+          cmp ../shared/licenses/mdns-avcaps-MIT.txt "$app/Contents/Resources/licenses/mdns-avcaps-MIT.txt"
           for license in LICENSE-MIT LICENSE-APACHE; do
             cmp "../shared/vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"
           done

@@ -10,6 +10,9 @@ on:
       - "shared/vendor/mdns-sd/**"
       - "shared/vendor/moq-tokio/**"
       - "shared/nearby-txt-tests.rs"
+      - "shared/nearby-capabilities.rs"
+      - "shared/nearby-media.rs"
+      - "shared/licenses/mdns-avcaps-MIT.txt"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -35,6 +38,9 @@ on:
       - "shared/vendor/mdns-sd/**"
       - "shared/vendor/moq-tokio/**"
       - "shared/nearby-txt-tests.rs"
+      - "shared/nearby-capabilities.rs"
+      - "shared/nearby-media.rs"
+      - "shared/licenses/mdns-avcaps-MIT.txt"
       - "shared/software-codecs/**"
       - "shared/build-provenance/**"
       - "shared/diagnostics/**"
@@ -207,6 +213,7 @@ jobs:
         run: |
           mkdir -p target/release/licenses
           cp ../shared/software-codecs/licenses/libaom.txt ../shared/software-codecs/licenses/libvpx.txt target/release/licenses/
+          cp ../shared/licenses/mdns-avcaps-MIT.txt target/release/licenses/
           for license in LICENSE-MIT LICENSE-APACHE; do
             cp "../shared/vendor/moq-tokio/$license" "target/release/licenses/moq-tokio-$license.txt"
           done
@@ -218,6 +225,7 @@ jobs:
             windows/target/release/moqcast-windows.exe
             windows/target/release/licenses/libaom.txt
             windows/target/release/licenses/libvpx.txt
+            windows/target/release/licenses/mdns-avcaps-MIT.txt
             windows/target/release/licenses/moq-tokio-LICENSE-MIT.txt
             windows/target/release/licenses/moq-tokio-LICENSE-APACHE.txt
           if-no-files-found: error
