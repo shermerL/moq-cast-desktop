@@ -120,6 +120,9 @@ jobs:
       - name: Test standalone codec check
         run: cargo test --locked --features codec-check --bin moqcast-codec-check
 
+      - name: Test Nearby discovery
+        run: cargo test --locked --no-default-features --features network --lib network::txt
+
       - name: Run no-default-features contract tests
         run: cargo test --locked --no-default-features --lib
       - name: Run default-feature Clippy
@@ -236,6 +239,9 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices:0' "$plist")" = "_moq._udp"
           test -n "$(/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$plist")"
           test -f "$app/Contents/Resources/MoQCast.icns"
+          for license in LICENSE-MIT LICENSE-APACHE; do
+            cmp "vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"
+          done
           iconutil -c iconset -o "$RUNNER_TEMP/moqcast-package/MoQCast.iconset" \
             "$app/Contents/Resources/MoQCast.icns"
           test -f "$RUNNER_TEMP/moqcast-package/MoQCast.iconset/icon_16x16.png"
@@ -256,7 +262,7 @@ jobs:
           moq_revision="$(sed -n 's/^moq_revision=//p' "$build_info")"
           test "$(printf '%s' "$moq_revision" | wc -c | tr -d ' ')" = "40"
           printf '%s' "$moq_revision" | grep -Eq '^[0-9a-f]{40}$'
-          grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision};vendored/moq-video@${moq_revision}" "$build_info"
+          grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision};vendored/moq-video@${moq_revision};vendored/moq-tokio@${moq_revision}+mdns-app-txt" "$build_info"
           test -f "$archive"
           test -f "$archive.sha256"
           cd "$(dirname "$archive")"

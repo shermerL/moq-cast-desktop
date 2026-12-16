@@ -42,6 +42,7 @@ require_text "name: Check formatting"
 require_text "run: cargo fmt --all --check"
 require_text "name: Run default-feature tests"
 require_text "cargo test --locked --all-targets"
+require_text "cargo test --locked --no-default-features --features network --lib network::txt"
 require_text "name: Run no-default-features contract tests"
 require_text "cargo test --locked --no-default-features --lib"
 require_text "name: Run default-feature Clippy"
@@ -63,11 +64,12 @@ require_text '"$RUNNER_TEMP/moqcast-binary/aarch64-apple-darwin/moqcast-build-in
 require_text '"$RUNNER_TEMP/moqcast-binary/x86_64-apple-darwin/moqcast-macos"'
 require_text '"$RUNNER_TEMP/moqcast-binary/x86_64-apple-darwin/moqcast-build-info.txt"'
 require_text "./scripts/package-app.sh"
+require_text 'cmp "vendor/moq-tokio/$license" "$app/Contents/Resources/licenses/moq-tokio-$license.txt"'
 require_text "iconutil -c iconset"
 require_text 'lipo "$binary" -verify_arch arm64 x86_64'
 require_text 'codesign --verify --deep --strict "$app"'
 require_text 'shasum -a 256 -c "$(basename "$archive").sha256"'
-require_text 'grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision};vendored/moq-video@${moq_revision}" "$build_info"'
+require_text 'grep -Fxq "dependency_identity=moq-dev/moq@${moq_revision};vendored/moq-video@${moq_revision};vendored/moq-tokio@${moq_revision}+mdns-app-txt" "$build_info"'
 reject_pattern 'MoQCast-macOS-binary-\*'
 reject_pattern '^[[:space:]]*uses: [^ ]+@v[0-9]'
 reject_pattern 'moq-dev/moq@[0-9a-f]{40}'

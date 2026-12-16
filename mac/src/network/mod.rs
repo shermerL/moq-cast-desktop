@@ -390,6 +390,9 @@ fn map_phase(phase: TransportPhase) -> PeerSession {
 }
 
 #[cfg(test)]
+mod txt;
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
