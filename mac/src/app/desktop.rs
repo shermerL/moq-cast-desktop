@@ -285,66 +285,69 @@ impl MoqCastApp {
             );
         }
         if let Some(peer_id) = self.detail_peer.clone() {
-            let response = egui::Modal::new(egui::Id::new("v2-device-details"))
-                .frame(p.dialog())
-                .show(root.ctx(), |ui| {
-                    ui.set_width((root.ctx().content_rect().width() - 96.0).min(412.0));
-                    let close = dialog_header(
-                        ui,
-                        self.text("设备详情", "Device details"),
-                        self.text("关闭设备详情", "Close device details"),
-                    )
-                    .clicked();
-                    egui::ScrollArea::vertical()
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .max_height((root.ctx().content_rect().height() - 220.0).max(120.0))
-                        .show(ui, |ui| {
-                            if let Some(peer) = snapshot.peers.get(&peer_id) {
-                                let display_ids = nearby_display_ids(snapshot);
-                                let view = PeerPresentation::from(peer);
-                                ui.label(
-                                    RichText::new(device_name(&peer_id, &display_ids, self.locale))
-                                        .size(19.0)
-                                        .variation(b"wght", 600.0),
-                                );
-                                ui.label(
-                                    RichText::new(remote_device_id_label(self.locale))
-                                        .color(p.muted),
-                                );
-                                ui.label(&peer_id).on_hover_text(
-                                    self.text("标识属于本次运行。", "Identifier for this run."),
-                                );
-                                ui.separator();
-                                ui.label(peer_line(view, self.locale));
-                                let estimate = peer.bandwidth.sample();
-                                moqcast_ui::v2::connection_estimates(
-                                    ui,
-                                    estimate.send_bps,
-                                    estimate.recv_bps,
-                                    match self.locale {
-                                        Locale::Chinese => moqcast_ui::PlayerInfoLocale::Chinese,
-                                        Locale::English => moqcast_ui::PlayerInfoLocale::English,
-                                    },
-                                );
-                                ui.label(screen_label(
-                                    screen_availability(&peer_id, &snapshot.remote_screens),
-                                    self.locale,
-                                ));
-                                crate::nearby_details::show(
-                                    ui,
-                                    peer.capabilities,
-                                    self.locale == Locale::Chinese,
-                                );
-                            } else {
-                                ui.label(self.text(
-                                    "设备已离开，当前没有可用信息。",
-                                    "The device is no longer available.",
-                                ));
-                            }
-                        });
-                    close
-                });
-            if response.should_close() || response.inner {
+            let chinese = self.locale == Locale::Chinese;
+            let name;
+            let summary = if let Some(peer) = snapshot.peers.get(&peer_id) {
+                let display_ids = nearby_display_ids(snapshot);
+                name = device_name(&peer_id, &display_ids, self.locale);
+                let view = PeerPresentation::from(peer);
+                let availability = screen_availability(&peer_id, &snapshot.remote_screens);
+                let owned = snapshot.media_owner == Some(MediaOwner::Watch)
+                    && snapshot.media_peer.as_deref() == Some(peer_id.as_str());
+                let (tone, status) = if owned {
+                    peer_status(availability, Some(snapshot.media.phase()), self.locale)
+                } else {
+                    let lan_status = view
+                        .facts(availability == ScreenAvailability::Available)
+                        .status();
+                    let tone = match lan_status {
+                        moqcast_lan_state::Status::Available
+                        | moqcast_lan_state::Status::Connected => StatusTone::Active,
+                        moqcast_lan_state::Status::Connecting => StatusTone::Busy,
+                        moqcast_lan_state::Status::Failed | moqcast_lan_state::Status::Rejected => {
+                            StatusTone::Error
+                        }
+                        _ => StatusTone::Neutral,
+                    };
+                    (tone, lan_status.label(chinese))
+                };
+                let notice = if !peer.discovered {
+                    Some(moqcast_ui::v2::PeerNotice {
+                        tone: StatusTone::Warning,
+                        text: self.text("设备不再可发现", "Device no longer discoverable"),
+                    })
+                } else if availability == ScreenAvailability::Withdrawn {
+                    Some(moqcast_ui::v2::PeerNotice {
+                        tone: StatusTone::Neutral,
+                        text: screen_label(availability, self.locale),
+                    })
+                } else {
+                    None
+                };
+                let estimate = peer.bandwidth.sample();
+                Some(crate::nearby_details::PeerSummary {
+                    name: &name,
+                    id: Some(&peer_id),
+                    status,
+                    tone,
+                    notice,
+                    capabilities: peer.capabilities,
+                    send_bps: estimate.send_bps,
+                    recv_bps: estimate.recv_bps,
+                })
+            } else {
+                None
+            };
+            if crate::nearby_details::show_modal(
+                root.ctx(),
+                &peer_id,
+                chinese,
+                summary,
+                self.text(
+                    "设备已离开，当前没有可用信息。",
+                    "The device is no longer available.",
+                ),
+            ) {
                 self.detail_peer = None;
             }
         }

@@ -736,10 +736,6 @@ fn peer_list_subtitle(locale: Locale, peer_id: &str) -> String {
     format!("{}: {peer_id}", remote_device_id_label(locale))
 }
 
-fn peer_line(peer: PeerPresentation, locale: Locale) -> &'static str {
-    peer.facts(false).status().label(locale == Locale::Chinese)
-}
-
 fn screen_label(screen: ScreenAvailability, locale: Locale) -> &'static str {
     match screen {
         ScreenAvailability::Unavailable => text(locale, "未共享", "Not shared"),

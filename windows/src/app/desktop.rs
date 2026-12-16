@@ -1247,53 +1247,39 @@ impl MoqCastApp {
             );
         }
         if let Some(id) = self.selected_peer.clone() {
-            let response = egui::Modal::new(egui::Id::new("v2-peer-details"))
-                .frame(p.dialog())
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 96.0).clamp(240.0, 412.0));
-                    let close = v2::dialog_header(
-                        ui,
-                        self.text("设备详情", "Device details"),
-                        self.text("关闭设备详情", "Close device details"),
-                    )
-                    .clicked();
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 220.0).max(80.0))
-                        .show(ui, |ui| {
-                            if let Some(peer) = self.snapshot.peers.get(&id) {
-                                ui.label(&id);
-                                let (tone, status) = row_status(self.locale, &self.snapshot, peer);
-                                v2::notice(ui, tone, status);
-                                let estimate = peer.bandwidth.sample();
-                                v2::connection_estimates(
-                                    ui,
-                                    estimate.send_bps,
-                                    estimate.recv_bps,
-                                    match self.locale {
-                                        Locale::Chinese => moqcast_ui::PlayerInfoLocale::Chinese,
-                                        Locale::English => moqcast_ui::PlayerInfoLocale::English,
-                                    },
-                                );
-                                crate::nearby_details::show(
-                                    ui,
-                                    peer.capabilities,
-                                    self.locale == Locale::Chinese,
-                                );
-                                if !peer.present {
-                                    ui.label(
-                                        self.text(
-                                            "设备不再可发现",
-                                            "Device no longer discoverable",
-                                        ),
-                                    );
-                                }
-                            } else {
-                                ui.label(self.text("设备已离开", "Device unavailable"));
-                            }
-                        });
-                    close
-                });
-            if response.should_close() || response.inner {
+            let chinese = self.locale == Locale::Chinese;
+            let name;
+            let summary = if let Some(peer) = self.snapshot.peers.get(&id) {
+                let display_ids = v2::NearbyDisplayIds::resolve(
+                    self.snapshot.local_id.as_deref(),
+                    self.snapshot.peers.keys().map(String::as_str),
+                );
+                name = peer_display_name(self.locale, &id, &display_ids);
+                let (tone, status) = row_status(self.locale, &self.snapshot, peer);
+                let estimate = peer.bandwidth.sample();
+                Some(crate::nearby_details::PeerSummary {
+                    name: &name,
+                    id: Some(&id),
+                    status,
+                    tone,
+                    notice: (!peer.present).then_some(v2::PeerNotice {
+                        tone: StatusTone::Warning,
+                        text: self.text("设备不再可发现", "Device no longer discoverable"),
+                    }),
+                    capabilities: peer.capabilities,
+                    send_bps: estimate.send_bps,
+                    recv_bps: estimate.recv_bps,
+                })
+            } else {
+                None
+            };
+            if crate::nearby_details::show_modal(
+                ctx,
+                &id,
+                chinese,
+                summary,
+                self.text("设备已离开", "Device unavailable"),
+            ) {
                 self.selected_peer = None;
             }
         }

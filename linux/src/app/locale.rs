@@ -70,13 +70,6 @@ impl Locale {
         }
     }
 
-    pub(super) fn discovery_found(self) -> &'static str {
-        match self {
-            Self::Chinese => "已发现",
-            Self::English => "Discovered",
-        }
-    }
-
     pub(super) fn discovery_lost(self) -> &'static str {
         match self {
             Self::Chinese => "发现已丢失",

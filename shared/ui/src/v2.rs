@@ -4,9 +4,14 @@ use egui::{Color32, Context, Frame, Margin, Response, RichText, Stroke, Ui, Vec2
 
 pub mod codecs;
 mod form;
+pub mod peer_details;
 pub use form::{
     TextField, disclosure, disclosure_with_badge, home_header, search_field, segmented, select,
     select_with_width, switch, switch_with_label,
+};
+pub use peer_details::{
+    BandwidthEstimates, CapabilityCell, PeerCapabilities, PeerDetails, PeerDetailsModal,
+    PeerDetailsState, PeerNotice, peer_details_modal,
 };
 
 /// Semantic colors for the S2 desktop shell.
@@ -3056,26 +3061,7 @@ pub fn connection_estimates(
     recv_bps: Option<u64>,
     locale: crate::PlayerInfoLocale,
 ) {
-    let chinese = matches!(locale, crate::PlayerInfoLocale::Chinese);
-    let format = |rate: Option<u64>| match rate {
-        Some(rate) => format!("{:.2} Mbps", rate as f64 / 1_000_000.0),
-        None => if chinese { "不可用" } else { "Unavailable" }.to_owned(),
-    };
-    ui.separator();
-    ui.label(if chinese { "连接带宽估计" } else { "Connection bandwidth estimate" })
-        .on_hover_text(if chinese { "本机发送与对端报告的接收方向估计。不是测速结果或剩余可用带宽；未关联的入站连接不显示。" } else { "Local send estimate and peer-reported receive estimate. Not a speed test or spare capacity; unattributed inbound connections are not shown." });
-    ui.label(format!(
-        "{}: {}",
-        if chinese { "发送" } else { "Send" },
-        format(send_bps)
-    ));
-    ui.label(format!(
-        "{}: {}",
-        if chinese { "接收" } else { "Receive" },
-        format(recv_bps)
-    ));
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(1));
+    peer_details::show_bandwidth(ui, BandwidthEstimates { send_bps, recv_bps }, locale);
 }
 
 mod watch;
