@@ -432,6 +432,8 @@ pub struct Discovery {
 	app: App,
 	/// Our own service instance, to recognize and skip our own record.
 	instance: String,
+	port: u16,
+	fingerprint: Option<String>,
 	/// Our identity for the [`should_dial`] tiebreaker: the node URL, or `instance`.
 	id: String,
 	/// The shared secret, when membership is restricted.
@@ -541,6 +543,8 @@ impl Discovery {
 		Ok(Self {
 			app: config.app,
 			instance,
+			port: config.port,
+			fingerprint: config.fingerprint,
 			id,
 			secret,
 			credential,
@@ -594,6 +598,13 @@ impl Discovery {
 						continue;
 					};
 					if instance == self.instance {
+						continue;
+					}
+					// DNS-SD can rename our instance on conflict. Only open discovery
+					// uses the advertised nonce as its credential. Signed proofs bind the name.
+					if self.secret.is_none()
+						&& txt::is_local_listener(&info, self.port, self.fingerprint.as_deref(), &self.credential)
+					{
 						continue;
 					}
 

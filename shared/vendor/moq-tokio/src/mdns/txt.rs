@@ -15,6 +15,17 @@ pub(super) const TXT_PROOF: &str = "a";
 const MAX_KEYS: usize = 8;
 const MAX_WIRE_BYTES: usize = 256;
 
+pub(super) fn is_local_listener(
+	service: &mdns_sd::ResolvedService,
+	port: u16,
+	fingerprint: Option<&str>,
+	nonce: &str,
+) -> bool {
+	service.port == port
+		&& service.get_property_val_str(TXT_NONCE) == Some(nonce)
+		&& service.get_property_val_str(TXT_FINGERPRINT) == fingerprint
+}
+
 /// Optional, unauthenticated DNS-SD attributes for a single discovery service.
 /// Never use these bytes to identify or authorize peers.
 #[derive(Default)]

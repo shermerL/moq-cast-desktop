@@ -11,6 +11,31 @@ mod wire {
 }
 
 #[test]
+fn local_listener_survives_conflict_renames_without_hiding_same_named_peers() {
+    let is_local = |name: &str, port, nonce: &str, fingerprint: &str| {
+        let service = ServiceInfo::new(
+            "_moq._udp.local.",
+            name,
+            "example.local.",
+            "192.0.2.1",
+            port,
+            &[("n", nonce), ("fp", fingerprint)][..],
+        )
+        .unwrap()
+        .as_resolved_service();
+        wire::is_local_listener(&service, 4443, Some("local-cert"), "local-nonce")
+    };
+
+    for name in ["example (2)", "example (3)", "example (312)"] {
+        assert!(is_local(name, 4443, "local-nonce", "local-cert"));
+        assert!(!is_local(name, 4443, "peer-nonce", "peer-cert"));
+        assert!(!is_local(name, 4443, "peer-nonce", "local-cert"));
+        assert!(!is_local(name, 4443, "local-nonce", "peer-cert"));
+        assert!(!is_local(name, 4444, "local-nonce", "local-cert"));
+    }
+}
+
+#[test]
 fn rejects_invalid_reserved_and_duplicate_keys_before_registration() {
     let mut txt = ApplicationTxt::default();
     for key in ["", "x=y", "é", "x\0", "x\x1f", "x\x7f", &"x".repeat(256)] {
