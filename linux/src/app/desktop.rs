@@ -540,6 +540,11 @@ impl MoqCastApp {
                                     PeerDiscoveryState::Found => self.locale.discovery_found(),
                                     PeerDiscoveryState::Lost => self.locale.discovery_lost(),
                                 });
+                                crate::nearby_details::show(
+                                    ui,
+                                    peer.capabilities,
+                                    self.locale == Locale::Chinese,
+                                );
                             } else {
                                 ui.label(self.text("设备已离开", "Device unavailable"));
                             }

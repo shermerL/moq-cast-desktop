@@ -330,6 +330,11 @@ impl MoqCastApp {
                                     screen_availability(&peer_id, &snapshot.remote_screens),
                                     self.locale,
                                 ));
+                                crate::nearby_details::show(
+                                    ui,
+                                    peer.capabilities,
+                                    self.locale == Locale::Chinese,
+                                );
                             } else {
                                 ui.label(self.text(
                                     "设备已离开，当前没有可用信息。",

@@ -4,6 +4,10 @@
 #[path = "../../shared/nearby-capabilities.rs"]
 mod nearby_capabilities;
 
+#[cfg(feature = "app")]
+#[path = "../../shared/nearby-details.rs"]
+mod nearby_details;
+
 #[cfg(feature = "publish")]
 #[path = "../../shared/nearby-media.rs"]
 mod nearby_media;

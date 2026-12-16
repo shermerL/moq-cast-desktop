@@ -12,6 +12,9 @@ mod nearby_txt;
 #[path = "../../shared/nearby-capabilities.rs"]
 mod nearby_capabilities;
 
+#[path = "../../shared/nearby-details.rs"]
+mod nearby_details;
+
 #[cfg(target_os = "windows")]
 #[path = "../../shared/nearby-media.rs"]
 mod nearby_media;

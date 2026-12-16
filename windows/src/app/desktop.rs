@@ -1274,6 +1274,11 @@ impl MoqCastApp {
                                         Locale::English => moqcast_ui::PlayerInfoLocale::English,
                                     },
                                 );
+                                crate::nearby_details::show(
+                                    ui,
+                                    peer.capabilities,
+                                    self.locale == Locale::Chinese,
+                                );
                                 if !peer.present {
                                     ui.label(
                                         self.text(
