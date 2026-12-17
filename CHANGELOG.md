@@ -4,6 +4,40 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.9.5 - 2026-12-17
+
+### 中文
+
+在 macOS、Windows 和 Linux 上统一采用 [moq-dev/moq](https://github.com/moq-dev/moq) 0.22.0 的传输和音视频组件。「附近设备」和 Relay 都使用这些内置组件来发送和接收共享画面与声音，无需另行安装 SDK。
+
+#### 更新
+
+- **纯视频播放。** 调整没有音轨时的播放时序，减少视频组切换时的停顿。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
+
+### English
+
+The macOS, Windows and Linux apps now use the same transport and media components from [moq-dev/moq](https://github.com/moq-dev/moq) 0.22.0. Nearby and Relay use these built-in components to send and receive video and audio. No separate SDK installation is required.
+
+#### Changes
+
+- **Video-only playback.** Adjusted playback timing for streams without audio to reduce stalls at video group boundaries.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
+
 ## 0.9.0 - 2026-12-10
 
 ### 中文
