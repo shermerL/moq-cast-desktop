@@ -3089,7 +3089,7 @@ dependencies = [
 
 [[package]]
 name = "moq-cast-desktop"
-version = "0.9.0"
+version = "0.9.5"
 dependencies = [
  "anyhow",
  "eframe",
