@@ -12,6 +12,10 @@ under `linux/vendor` is shared by macOS, Windows and Linux.
 
 ## Desktop changes
 
+- The VideoToolbox encoder disables frame reordering for every preset. For
+  H.264 it also signals zero reorder depth when the SPS has no bitstream
+  restriction and round-trips losslessly. Existing restrictions and incoming
+  streams are unchanged.
 - After a sink publishes its first access unit successfully, the producer
   reports the active codec, coded dimensions, encoder and any known execution
   mode to the publication span. Reopening the encoder starts a fresh observation.

@@ -604,12 +604,12 @@ fn annexb_from_sample(sample: &CMSampleBuffer, codec: Codec) -> Result<Option<(B
 				return Err(status);
 			}
 			if !ptr.is_null() && size > 0 {
-				append_annexb(&mut out, unsafe { slice::from_raw_parts(ptr, size) });
+				append_annexb(&mut out, codec, unsafe { slice::from_raw_parts(ptr, size) });
 			}
 		}
 	}
 	for nal in slices {
-		append_annexb(&mut out, nal);
+		append_annexb(&mut out, codec, nal);
 	}
 
 	Ok(Some((out.freeze(), is_keyframe)))
@@ -636,9 +636,63 @@ unsafe fn get_param_set(
 	}
 }
 
-fn append_annexb(out: &mut BytesMut, nal: &[u8]) {
+fn append_annexb(out: &mut BytesMut, codec: Codec, nal: &[u8]) {
+	if codec == Codec::H264
+		&& nal.first().is_some_and(|b| b & 0x1f == 7)
+		&& let Some(sps) = declare_decode_order(nal)
+	{
+		out.put_slice(&sps);
+		return;
+	}
 	out.put_slice(&[0, 0, 0, 1]);
 	out.put_slice(nal);
+}
+
+// Every session above requires AllowFrameReordering=false. Without an explicit limit,
+// some decoders still buffer pictures until the next keyframe. Only this encoder knows
+// that decode order is safe even when the SPS carries picture order counts.
+fn declare_decode_order(nal: &[u8]) -> Option<Vec<u8>> {
+	use kodecs_h264::{Restriction, Sps, Vui};
+
+	let mut sps = Sps::parse(nal, nal.len()).ok()?;
+	if sps.vui.as_ref().is_some_and(|vui| vui.restriction.is_some()) {
+		return None;
+	}
+	sps.check_decoder_scope().ok()?;
+
+	// Leave parameter sets with non-canonical syntax (e.g. scaling lists) untouched.
+	let ref_idc = nal[0] >> 5;
+	let mut out = Vec::new();
+	sps.write(ref_idc, &mut out).ok()?;
+	if out.get(4..)? != nal {
+		return None;
+	}
+
+	let vui = sps.vui.get_or_insert(Vui {
+		aspect_ratio: None,
+		overscan_appropriate: None,
+		video_signal: None,
+		chroma_loc: None,
+		timing: None,
+		nal_hrd: None,
+		vcl_hrd: None,
+		low_delay_hrd: false,
+		pic_struct_present: false,
+		restriction: None,
+	});
+	// Retain the inferred H.264 E.2.1 limits except for picture reordering.
+	vui.restriction = Some(Restriction {
+		motion_vectors_over_pic_boundaries: true,
+		max_bytes_per_pic_denom: 2,
+		max_bits_per_mb_denom: 1,
+		log2_max_mv_length_horizontal: 15,
+		log2_max_mv_length_vertical: 15,
+		max_num_reorder_frames: 0,
+		max_dec_frame_buffering: sps.max_dpb_frames,
+	});
+	out.clear();
+	sps.write(ref_idc, &mut out).ok()?;
+	Some(out)
 }
 
 /// Split a length-prefixed AVCC buffer into its NAL unit slices.
@@ -706,7 +760,123 @@ mod tests {
 	use super::*;
 	use crate::encode::Qp;
 	use crate::frame::I420;
+	use kodecs_h264::{PicOrderCnt, Sps, SpsMetadata, Timing};
 	use objc2_video_toolbox::VTSessionCopyProperty;
+
+	// VideoToolbox High profile, 640x360, POC type 0 with colour information.
+	const SPS: &[u8] = &[
+		0x27, 0x64, 0x00, 0x1e, 0xac, 0x56, 0x80, 0xa0, 0x2f, 0xf9, 0x66, 0xa0, 0x20, 0x20, 0x20, 0x40,
+	];
+
+	#[test]
+	fn h264_signals_decode_order_without_changing_the_picture_or_colour() {
+		let original = Sps::parse(SPS, SPS.len()).unwrap();
+		assert!(matches!(original.pic_order_cnt, PicOrderCnt::Lsb { .. }));
+		let mut out = BytesMut::new();
+		append_annexb(&mut out, Codec::H264, SPS);
+		assert_eq!(&out[..5], &[0, 0, 0, 1, SPS[0]]);
+		let mut actual = Sps::parse(&out[4..], out.len()).unwrap();
+		let restriction = actual.vui.as_mut().unwrap().restriction.take().unwrap();
+		assert_eq!(restriction.max_num_reorder_frames, 0);
+		assert_eq!(restriction.max_dec_frame_buffering, original.max_dpb_frames);
+		assert_eq!(actual, original);
+		let mut repeated = BytesMut::new();
+		append_annexb(&mut repeated, Codec::H264, &out[4..]);
+		assert_eq!(repeated, out);
+	}
+
+	#[test]
+	fn h264_adds_missing_vui_and_respects_an_existing_limit() {
+		let mut sps = Sps::parse(SPS, SPS.len()).unwrap();
+		sps.vui = None;
+		let mut input = Vec::new();
+		sps.write(3, &mut input).unwrap();
+		let out = declare_decode_order(&input[4..]).unwrap();
+		let mut updated = Sps::parse(&out[4..], out.len()).unwrap();
+		let mut vui = updated.vui.take().unwrap();
+		assert_eq!(updated, sps);
+		let limit = vui.restriction.as_mut().unwrap();
+		assert_eq!(limit.max_num_reorder_frames, 0);
+		limit.max_num_reorder_frames = 2;
+		updated.vui = Some(vui);
+		input.clear();
+		updated.write(3, &mut input).unwrap();
+		let mut preserved = BytesMut::new();
+		append_annexb(&mut preserved, Codec::H264, &input[4..]);
+		assert_eq!(&preserved[..], input);
+	}
+
+	#[test]
+	fn h264_preserves_existing_timing_and_does_not_rewrite_out_of_scope_sps() {
+		let mut sps = Sps::parse(SPS, SPS.len()).unwrap();
+		sps.vui.as_mut().unwrap().timing = Some(Timing {
+			num_units_in_tick: 1001,
+			time_scale: 60_000,
+			fixed_frame_rate: true,
+		});
+		let mut input = Vec::new();
+		sps.write(1, &mut input).unwrap();
+		let out = declare_decode_order(&input[4..]).unwrap();
+		let mut updated = Sps::parse(&out[4..], out.len()).unwrap();
+		updated.vui.as_mut().unwrap().restriction = None;
+		assert_eq!(updated, sps);
+
+		sps.transform_bypass = true;
+		input.clear();
+		sps.write(1, &mut input).unwrap();
+		let unsupported = Sps::parse(&input[4..], input.len()).unwrap();
+		assert!(unsupported.check_decoder_scope().is_err());
+		assert!(declare_decode_order(&input[4..]).is_none());
+	}
+
+	#[test]
+	fn h264_rewrite_leaves_other_nals_and_incomplete_parameter_sets_unchanged() {
+		let padded = [SPS, &[0]].concat();
+		for (codec, nal) in [
+			(Codec::H264, padded.as_slice()),
+			(Codec::H264, &SPS[..8]),
+			(Codec::H264, &[0x28, 0xef, 0x38, 0x80]),
+			(Codec::H264, &[0x65, 0x88, 0x84]),
+			(Codec::H265, SPS),
+		] {
+			let mut out = BytesMut::new();
+			append_annexb(&mut out, codec, nal);
+			assert_eq!(&out[..4], &[0, 0, 0, 1]);
+			assert_eq!(&out[4..], nal);
+		}
+	}
+
+	#[test]
+	fn reopening_at_a_new_size_signals_decode_order_on_initial_and_forced_keyframes() {
+		for (width, height) in [(640, 360), (1280, 720), (640, 360)] {
+			let config = Config {
+				codec: Codec::H264,
+				..Config::new(width, height, crate::FrameRate::new(30, 1).unwrap())
+			};
+			let mut encoder = VideoToolbox::new(&config).unwrap();
+			let size = config.size();
+			let surface = I420::new(size, vec![0x80; I420::len(size).unwrap()]).unwrap();
+			for index in 0..3 {
+				let timestamp = moq_net::Timestamp::from_micros(index * 33_333).unwrap();
+				let frame = Frame::new(timestamp, Surface::I420(surface.clone()));
+				let packets = encoder.encode_all(&frame, index == 2).unwrap();
+				assert_eq!(packets.len(), 1);
+				assert_eq!(packets[0].timestamp, timestamp);
+				if index == 1 {
+					continue;
+				}
+				assert!(packets[0].keyframe);
+				let mut payload = &packets[0].payload[..];
+				let nal = kodecs_h264::split_annex_b(&mut payload, usize::MAX).unwrap().unwrap();
+				let sps = SpsMetadata::parse(nal, nal.len()).unwrap();
+				assert_eq!((sps.width, sps.height), (width, height));
+				let limit = sps.vui.unwrap().and_then(|vui| vui.restriction);
+				let depth = limit.map(|restriction| restriction.max_num_reorder_frames);
+				assert_eq!(depth, Some(0), "{width}x{height} frame {index}");
+			}
+			assert!(encoder.flush_all().unwrap().is_empty());
+		}
+	}
 
 	struct Probe(CFRetained<VTCompressionSession>);
 
