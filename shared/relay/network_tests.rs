@@ -65,6 +65,7 @@ async fn relay_protocols_reopen_the_same_path_with_a_fresh_selection() {
         for (scheme, expected) in [
             ("moqt", moq_tokio::Transport::Quic),
             ("https", moq_tokio::Transport::WebTransport),
+            ("http", moq_tokio::Transport::WebTransport),
         ] {
             tokio::time::timeout(Duration::from_secs(15), async {
                 let config = Config::parse(&format!("{scheme}://{addr}/"), &pin).unwrap();
@@ -110,6 +111,50 @@ async fn relay_protocols_reopen_the_same_path_with_a_fresh_selection() {
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn http_bootstrap_fetches_only_the_fingerprint_then_connects_over_webtransport() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (addr, pin, server) = test_server::listen().await;
+        let http = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let respond = async {
+            let (mut socket, _) = http.accept().await.unwrap();
+            let mut lines = BufReader::new(&mut socket).lines();
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "GET /certificate.sha256 HTTP/1.1"
+            );
+            while let Some(line) = lines.next_line().await.unwrap() {
+                assert!(!line.contains("secret"));
+                if line.is_empty() {
+                    break;
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{pin}",
+                pin.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        };
+        let config = Config::parse(&format!("http://{addr}/?token=secret"), "").unwrap();
+        let mut owner = Owner::start(config).unwrap();
+        let (_, event) = tokio::join!(respond, owner.recv());
+        assert!(matches!(event, Event::Connected));
+        let RelayConnection::Connected(connection) = &owner.connection else {
+            panic!("expected a live connection");
+        };
+        assert_eq!(
+            connection.transport(),
+            Some(moq_tokio::Transport::WebTransport)
+        );
+        owner.close().await.unwrap();
+        server.abort();
+    })
+    .await
+    .expect("bounded HTTP bootstrap");
 }
 
 #[tokio::test]
@@ -174,7 +219,7 @@ async fn continuous_prefix_restarts_invalidate_only_the_replaced_selection() {
 #[tokio::test]
 async fn relay_closes_unobserved_dials_and_rejects_untrusted_or_mismatched_certificates() {
     let (addr, pin, server) = test_server::listen().await;
-    for scheme in ["moqt", "https"] {
+    for scheme in ["moqt", "https", "http"] {
         let address = format!("{scheme}://{addr}/");
         let pending = Owner::start(Config::parse(&address, &pin).unwrap()).unwrap();
         tokio::time::timeout(Duration::from_secs(5), pending.close())

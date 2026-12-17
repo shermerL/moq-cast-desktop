@@ -117,13 +117,14 @@ impl Config {
                 .host_str()
                 .expect("validated Relay host")
                 .to_ascii_lowercase(),
-            port: self.url.port().unwrap_or(443),
+            // Bind pins to the entered endpoint, including the HTTP bootstrap port.
+            port: self.url.port_or_known_default().unwrap_or(443),
         }
     }
 
     pub(crate) fn parse(address: &str, fingerprint: &str) -> Result<Self, ConfigError> {
         let url = url::Url::parse(address.trim()).map_err(|_| ConfigError::Url)?;
-        if !matches!(url.scheme(), "https" | "moqt")
+        if !matches!(url.scheme(), "http" | "https" | "moqt")
             || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
@@ -157,6 +158,10 @@ impl Config {
     fn client(&self, receive: moq_net::origin::Producer) -> Result<Client, String> {
         moq_tokio::crypto::install_default();
         let mut config = moq_tokio::client::Config::default();
+        if self.url.scheme() == "http" {
+            // HTTP is only for fingerprint discovery. Never race WebTransport with plaintext ws://.
+            config.connect.websocket.enabled = Some(false);
+        }
         if let Some(pin) = &self.fingerprint {
             config.connect.tls.fingerprint = vec![pin.clone()];
         }
@@ -431,13 +436,24 @@ mod tests {
     #[test]
     fn explicit_trust_and_private_url_boundaries() {
         for url in [
-            "http://localhost/",
+            "http://name:secret@localhost/",
+            "http://localhost/#secret",
             "moql://localhost/",
             "https://name:secret@localhost/",
             "https://localhost/#secret",
         ] {
             assert!(Config::parse(url, "").is_err());
         }
+        let http = Config::parse("http://localhost/room?token=secret", "").unwrap();
+        assert_eq!(http.summary(), "http://localhost");
+        assert_eq!(http.endpoint().port, 80);
+        assert!(
+            http.endpoint()
+                != Config::parse("http://localhost:443/", "")
+                    .unwrap()
+                    .endpoint()
+        );
+        assert!(Config::parse("http://localhost:4443/", "abcd").is_err());
         assert!(Config::parse("moqt://localhost:4443/test/?jwt=secret", "abcd").is_err());
         let c = Config::parse(
             "https://localhost:4443/private/?jwt=secret",
