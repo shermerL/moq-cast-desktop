@@ -87,7 +87,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: macos-cargo-${{ runner.arch }}-rust1.95.0-${{ hashFiles('mac/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
+          key: macos-cargo-${{ runner.arch }}-rust1.95.0-${{ hashFiles('mac/Cargo.lock', 'linux/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
           restore-keys: |
             macos-cargo-${{ runner.arch }}-rust1.95.0-
       - name: Verify shared diagnostics
@@ -112,6 +112,10 @@ jobs:
       - name: Prepare locked MoQ sources
         working-directory: .
         run: python3 .github/scripts/prepare-ci-moq-source.py mac/Cargo.lock
+
+      - name: Test VideoToolbox H.264 parameter sets
+        working-directory: linux/vendor/moq-video
+        run: cargo test --locked --no-default-features --lib -- encode::backend::videotoolbox::tests::h264_
 
       # Real mDNS and LAN smoke tests require a local network and remain a Mac/device acceptance gate.
       - name: Run default-feature tests
