@@ -20,6 +20,7 @@ pub(crate) struct LocalDevice<'a> {
 
 #[derive(Default)]
 pub(crate) struct Ui {
+    access: super::remember::Access,
     pub(crate) memory: crate::relay::remember::ServerMemory,
     address: String,
     pub(crate) prefix: String,
@@ -116,6 +117,7 @@ impl Ui {
     pub(crate) fn prefix_input(
         &mut self,
         ui: &mut egui::Ui,
+        relay: &Snapshot,
         chinese: bool,
         editable: bool,
     ) -> Option<PublishPrefix> {
@@ -129,7 +131,16 @@ impl Ui {
             error: invalid.then(|| text("请输入有效的相对前缀", "Enter a valid relative prefix")),
         })
         .show(ui, &mut self.prefix);
-        PublishPrefix::parse(&self.prefix)
+        let prefix = PublishPrefix::parse(&self.prefix)?;
+        if !relay.allows_prefix(&self.prefix) {
+            notice(
+                ui,
+                StatusTone::Error,
+                text("未获此路径发布权限", "No publication grant for this prefix"),
+            );
+            return None;
+        }
+        Some(prefix)
     }
 
     pub(crate) fn page(
@@ -217,8 +228,10 @@ impl Ui {
                 {
                     if phase == Phase::Connecting {
                         result = Some(ActionRequest::Command(Command::Disconnect(generation)));
-                    } else if !self.suppress_connect_gesture && !self.finish_address_edit() {
-                        match Config::parse(&self.address, &self.fingerprint) {
+                    } else if self.access.pro
+                        || (!self.suppress_connect_gesture && !self.finish_address_edit())
+                    {
+                        match self.access.config(&self.address, &self.fingerprint) {
                             Ok(config) => {
                                 result = Some(ActionRequest::Command(Command::Connect(config)))
                             }
@@ -250,7 +263,7 @@ impl Ui {
             ui,
             v2::RelayConnectedBar {
                 id: egui::Id::new("relay-connected-address-copy"),
-                status_label: text("已连接", "Connected"),
+                status_label: relay.access_label(chinese),
                 server: &relay.server,
                 copied_feedback: text("✓ 已复制到粘贴板", "✓ Copied to clipboard"),
                 copy_hint: text("点击复制服务器地址", "Click to copy server address"),
@@ -392,7 +405,11 @@ impl Ui {
                         } else {
                             text("观看", "Watch")
                         };
-                        if v2::action(ui, label, egui::vec2(128.0, 40.0), available || current)
+                        if ui
+                            .push_id((generation.value(), *revision), |ui| {
+                                v2::action(ui, label, egui::vec2(128.0, 40.0), available || current)
+                            })
+                            .inner
                             .clicked()
                         {
                             result = Some(if current {
@@ -446,7 +463,15 @@ impl Ui {
 
     fn connection_fields(&mut self, ui: &mut egui::Ui, chinese: bool, editable: bool) {
         let text = |zh, en| if chinese { zh } else { en };
+        self.access.show(ui, chinese, editable, &mut self.error);
+        if self.access.pro {
+            return;
+        }
         let error = self.error.map(|error| match error {
+            ConfigError::Authorization | ConfigError::Expired => text(
+                "请在 MoQ Pro 中粘贴授权",
+                "Paste authorization in MoQ Pro instead",
+            ),
             ConfigError::Url => text("请输入有效的服务器地址", "Enter a valid server URL"),
             ConfigError::Scheme => text(
                 "使用 https:// 或 moqt:// 地址，不包含用户名或 # 片段",
@@ -644,6 +669,58 @@ mod tests {
             .1;
         }
         action
+    }
+
+    #[test]
+    fn pro_link_is_masked_and_never_uses_the_manual_endpoint() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let state = Snapshot::default();
+        let mut form = Ui {
+            address: "moqt://private.example/".into(),
+            fingerprint: "ab".repeat(32),
+            ..Default::default()
+        };
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.YWJj";
+        frame(&mut form, &ctx, &state, vec![], false);
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("relay-address")));
+        frame(
+            &mut form,
+            &ctx,
+            &state,
+            vec![egui::Event::Paste(jwt.into())],
+            false,
+        );
+        assert_eq!(form.address, "moqt://private.example/");
+        assert_eq!(form.error, Some(ConfigError::Authorization));
+        click(&mut form, &ctx, &state, "MoQ Pro");
+        assert!(form.access.pro);
+        let link = format!("https://cdn.moq.pro/project?jwt={jwt}");
+        ctx.memory_mut(|m| m.request_focus(egui::Id::new("moq-pro-authorization")));
+        let (out, _) = frame(
+            &mut form,
+            &ctx,
+            &state,
+            vec![egui::Event::Paste(link)],
+            false,
+        );
+        assert!(!format!("{:?}", out.platform_output.accesskit_update).contains(jwt));
+        assert!(
+            !out.shapes.iter().any(
+                |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text.contains(jwt))
+            )
+        );
+        let Some(ActionRequest::Command(Command::Connect(config))) =
+            click(&mut form, &ctx, &state, "Connect")
+        else {
+            panic!("expected a Pro connection")
+        };
+        assert_eq!(config.summary(), "https://cdn.moq.pro");
+        assert!(!format!("{config:?}").contains(jwt));
+        assert!(click(&mut form, &ctx, &state, "Connect").is_none());
+        click(&mut form, &ctx, &state, "Self-hosted");
+        assert_eq!(form.address, "moqt://private.example/");
+        assert_eq!(form.fingerprint, "ab".repeat(32));
     }
 
     #[test]

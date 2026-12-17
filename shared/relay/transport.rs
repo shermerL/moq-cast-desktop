@@ -1,4 +1,6 @@
+include!("pro.rs");
 use moq_tokio::{Client, Connecting, Connection};
+use std::time::SystemTime;
 use std::{collections::BTreeMap, future::Future, pin::Pin};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +55,7 @@ pub struct Snapshot {
     pub(crate) entries: BTreeMap<String, u64>,
     pub(crate) error: Option<String>,
     pub(crate) version: Option<String>,
+    pub(crate) grant: Option<moq_net::auth::Grant>,
     pub(crate) watch_request: u64,
     pub(crate) publish_request: u64,
 }
@@ -65,6 +68,7 @@ impl Default for Snapshot {
             entries: BTreeMap::new(),
             error: None,
             version: None,
+            grant: None,
             watch_request: 0,
             publish_request: 0,
         }
@@ -84,6 +88,7 @@ impl Snapshot {
 pub struct Config {
     url: url::Url,
     fingerprint: Option<String>,
+    credential: Option<pro::Credential>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +96,8 @@ pub(crate) enum ConfigError {
     Url,
     Scheme,
     Fingerprint,
+    Authorization,
+    Expired,
 }
 
 impl std::fmt::Debug for Config {
@@ -131,6 +138,12 @@ impl Config {
         {
             return Err(ConfigError::Scheme);
         }
+        if url.host_str().is_some_and(|host| {
+            host.trim_end_matches('.')
+                .eq_ignore_ascii_case("cdn.moq.pro")
+        }) {
+            return Err(ConfigError::Authorization);
+        }
         let fingerprint = fingerprint.trim();
         if !fingerprint.is_empty() {
             moq_tokio::tls::parse_fingerprint(fingerprint).map_err(|_| ConfigError::Fingerprint)?;
@@ -138,6 +151,7 @@ impl Config {
         Ok(Self {
             url,
             fingerprint: (!fingerprint.is_empty()).then(|| fingerprint.to_owned()),
+            credential: None,
         })
     }
 
@@ -160,10 +174,18 @@ impl Config {
         if let Some(pin) = &self.fingerprint {
             config.connect.tls.fingerprint = vec![pin.clone()];
         }
-        config
+        if self.credential.is_some() {
+            // Offering legacy versions also enables the SDK's URL credential fallback.
+            config.connect.version = vec!["moq-lite-07".parse().expect("pinned Lite version")];
+            config.connect.goaway.redirect = moq_tokio::Redirect::Ignore;
+        }
+        let mut client = config
             .init()
-            .map(|client| client.with_subscriber(receive).with_reconnect(false))
-            .map_err(|_| "Could not initialize the relay client or certificate trust".to_owned())
+            .map_err(|_| "Could not initialize the relay client or certificate trust".to_owned())?;
+        if let Some(credential) = &self.credential {
+            client = client.with_credentials(vec![credential.token.clone()]);
+        }
+        Ok(client.with_subscriber(receive).with_reconnect(false))
     }
 }
 
@@ -185,6 +207,8 @@ pub(crate) struct Owner {
     driver: tokio::task::JoinHandle<()>,
     client: Client,
     connection: RelayConnection,
+    expiry: Option<SystemTime>,
+    grant: Option<moq_net::auth::Grant>,
     origin: moq_net::origin::Producer,
     publish: moq_net::origin::Producer,
     announcements: moq_net::origin::Routes,
@@ -194,6 +218,13 @@ pub(crate) struct Owner {
 
 impl Owner {
     pub(crate) fn start(config: Config) -> Result<Self, String> {
+        if config
+            .credential
+            .as_ref()
+            .is_some_and(|c| c.expiry <= SystemTime::now())
+        {
+            return Err("MoQ Pro authorization expired. Enter a new token.".into());
+        }
         let (origin, driver) = moq_net::origin::Producer::new(moq_net::origin::Config::default());
         // Presence alone misses replacement of a stream at the same prefix.
         let announcements = origin.consume().routes();
@@ -213,6 +244,8 @@ impl Owner {
             driver,
             client,
             connection,
+            expiry: config.credential.map(|c| c.expiry),
+            grant: None,
             origin,
             publish,
             announcements,
@@ -222,21 +255,81 @@ impl Owner {
     }
 
     pub(crate) async fn recv(&mut self) -> Event {
-        let connection = match &self.connection {
-            RelayConnection::Connecting(pending) => {
-                // Dropping recv in a select must leave the same dial available to close.
-                return match pending.clone().await {
-                    Ok(connection) => {
-                        tracing::info!(transport = ?connection.transport(), version = ?connection.version(), "relay connected");
-                        self.connection = RelayConnection::Connected(connection);
-                        Event::Connected
-                    }
-                    Err(error) => Event::Closed(connection_error(&error)),
-                };
-            }
-            RelayConnection::Connected(connection) => connection,
+        let Some(expiry) = self.expiry else {
+            return self.receive().await;
+        };
+        let Ok(remaining) = expiry.duration_since(SystemTime::now()) else {
+            return Event::Closed("MoQ Pro authorization expired. Enter a new token.".into());
         };
         tokio::select! {
+            biased;
+            _ = tokio::time::sleep(remaining) => Event::Closed("MoQ Pro authorization expired. Enter a new token.".into()),
+            event = self.receive() => event,
+        }
+    }
+
+    async fn receive(&mut self) -> Event {
+        if let RelayConnection::Connecting(pending) = &self.connection {
+            let connection = match pending.clone().await {
+                Ok(c) => c,
+                Err(error) => return Event::Closed(connection_error(&error)),
+            };
+            tracing::info!(transport = ?connection.transport(), version = ?connection.version(), "relay connected");
+            self.connection = RelayConnection::Connected(connection);
+            if self.expiry.is_none() {
+                return Event::Connected;
+            }
+        }
+        let RelayConnection::Connected(connection) = &self.connection else {
+            unreachable!()
+        };
+        // The connection stays owned even when a command cancels the AUTH wait.
+        if self.expiry.is_some() && self.grant.is_none() {
+            if connection
+                .version()
+                .is_none_or(|v| v.as_str() != "moq-lite-07")
+            {
+                return Event::Closed("MoQ Pro requires moq-lite-07".into());
+            }
+            let mut watch = connection.auth().grant();
+            let grant = match watch.peek() {
+                Some(grant) => grant,
+                None => tokio::select! {
+                    result = watch.changed() => match result {
+                        Ok(Some(grant)) => grant,
+                        _ => return Event::Closed("MoQ Pro authorization failed. Check the token and project.".into()),
+                    },
+                    _ = connection.closed() => return Event::Closed("MoQ Pro disconnected before authorization.".into()),
+                },
+            };
+            if grant.publish.is_empty() && grant.subscribe.is_empty() {
+                return Event::Closed("MoQ Pro did not grant access to this path.".into());
+            }
+            if let Some(expires) = grant.expires {
+                let deadline = SystemTime::from(expires);
+                if deadline <= SystemTime::now() {
+                    return Event::Closed(
+                        "MoQ Pro authorization expired. Enter a new token.".into(),
+                    );
+                }
+                self.expiry = self.expiry.map(|expiry| expiry.min(deadline));
+            }
+            self.grant = Some(grant);
+            return Event::Connected;
+        }
+        let authorization_ended = async {
+            let Some(expected) = &self.grant else {
+                return std::future::pending::<()>().await;
+            };
+            // Recheck before waiting: a previous recv may have been cancelled.
+            let mut watch = connection.auth().grant();
+            if watch.peek().as_ref() == Some(expected) {
+                let _ = watch.changed().await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = authorization_ended => Event::Closed("MoQ Pro authorization changed or ended. Reconnect with a valid token.".into()),
             result = connection.closed() => Event::Closed(match result {
                 Ok(()) => "Relay disconnected".into(),
                 Err(error) => connection_error(&error),
@@ -248,6 +341,25 @@ impl Owner {
         }
     }
 
+    pub(crate) fn grant(&self) -> Option<moq_net::auth::Grant> {
+        self.grant.clone()
+    }
+
+    fn authorized(&self, allowed: impl FnOnce(&moq_net::auth::Grant) -> bool) -> bool {
+        let Some(expiry) = self.expiry else {
+            return true;
+        };
+        let RelayConnection::Connected(connection) = &self.connection else {
+            return false;
+        };
+        expiry > SystemTime::now()
+            && connection
+                .auth()
+                .grant()
+                .peek()
+                .is_some_and(|g| Some(&g) == self.grant.as_ref() && allowed(&g))
+    }
+
     pub(crate) fn publish_origin(
         &self,
         path: &str,
@@ -255,6 +367,9 @@ impl Owner {
         let RelayConnection::Connected(connection) = &self.connection else {
             return Err("Relay is not connected.");
         };
+        if !self.authorized(|g| g.publish.matches(path)) {
+            return Err("MoQ Pro has not authorized this publication path.");
+        }
         // Lite-07 closes the entire session for an announcement outside the
         // grant. Older versions without AUTH leave that check to the relay.
         if let Some(grant) = connection.auth().grant().peek() {
@@ -297,6 +412,9 @@ impl Owner {
     pub(crate) fn apply(&mut self, snapshot: &mut Snapshot, event: moq_net::origin::RouteEvent) {
         use moq_net::origin::RouteKind;
         let path = event.announce.prefix.to_string();
+        if !self.authorized(|g| g.subscribe.matches(&path)) {
+            return;
+        }
         let identity = event.announce.route.identity();
         let current = self.routes.get(&path).filter(|(_, old)| old == identity);
         let available = match event.kind {
@@ -332,7 +450,9 @@ impl Owner {
 
     pub(crate) fn request(&self, selection: &Selection) -> Option<Request> {
         let (revision, identity) = self.routes.get(&selection.path)?;
-        if *revision != selection.revision {
+        if *revision != selection.revision
+            || !self.authorized(|g| g.subscribe.matches(&selection.path))
+        {
             return None;
         }
         let request = self

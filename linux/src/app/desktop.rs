@@ -396,8 +396,12 @@ impl MoqCastApp {
                         };
                         let relay_draft = relay && snapshot.media == MediaState::Idle;
                         let prefix = (relay && !relay_draft).then(|| {
-                            self.relay_ui
-                                .prefix_input(ui, self.locale == Locale::Chinese, !active)
+                            self.relay_ui.prefix_input(
+                                ui,
+                                &snapshot.relay,
+                                self.locale == Locale::Chinese,
+                                !active,
+                            )
                         });
                         if relay
                             && snapshot.media == MediaState::Publishing
@@ -415,6 +419,7 @@ impl MoqCastApp {
                                     let mut prefix_ui = |ui: &mut egui::Ui, editable: bool| {
                                         self.relay_ui.prefix_input(
                                             ui,
+                                            &snapshot.relay,
                                             locale == Locale::Chinese,
                                             editable,
                                         )

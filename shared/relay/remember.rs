@@ -5,6 +5,130 @@ use moqcast_ui::v2;
 
 const KEY: &str = "moqcast.relay.server.v1";
 
+// Kept outside ServerMemory: no restore/save path and no manual server or pin.
+#[derive(Default)]
+pub(crate) struct Access {
+    pub pro: bool,
+    secret: String,
+    scope: String,
+}
+
+impl Access {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        chinese: bool,
+        editable: bool,
+        error: &mut Option<ConfigError>,
+    ) {
+        let text = |zh, en| if chinese { zh } else { en };
+        // A bare token pasted into a manual URL (even at the end of a query)
+        // must not be painted, remembered by Undo or sent to the manual host.
+        let public_field = ui.memory(|m| {
+            ["relay-address", "relay-fingerprint", "moq-pro-scope"]
+                .iter()
+                .any(|id| m.has_focus(egui::Id::new(*id)))
+        });
+        if editable && public_field {
+            ui.input_mut(|input| {
+                input.events.retain(|event| {
+                    if let egui::Event::Paste(value) = event
+                        && super::pro::sensitive_paste(value)
+                    {
+                        *error = Some(ConfigError::Authorization);
+                        return false;
+                    }
+                    true
+                })
+            });
+        }
+        ui.add_enabled_ui(editable, |ui| {
+            let before = self.pro;
+            v2::segmented(
+                ui,
+                &mut self.pro,
+                &[
+                    (false, text("自建 Relay", "Self-hosted")),
+                    (true, "MoQ Pro"),
+                ],
+            );
+            if self.pro != before {
+                self.secret.clear();
+                self.scope.clear();
+                *error = None;
+            }
+            if !self.pro {
+                return;
+            }
+            ui.label("https://cdn.moq.pro");
+            let mut output = egui::TextEdit::singleline(&mut self.secret)
+                .id(egui::Id::new("moq-pro-authorization"))
+                .password(true)
+                .desired_width(f32::INFINITY)
+                .hint_text(text(
+                    "短期 JWT 或完整授权链接",
+                    "Short-lived JWT or authorization link",
+                ))
+                .show(ui);
+            output.state.clear_undoer();
+            output.state.store(ui.ctx(), output.response.id);
+            let scope = egui::TextEdit::singleline(&mut self.scope)
+                .id(egui::Id::new("moq-pro-scope"))
+                .desired_width(f32::INFINITY)
+                .hint_text(text(
+                    "可选：项目/房间（默认使用授权路径）",
+                    "Optional: project/room (defaults to token or link path)",
+                ))
+                .show(ui);
+            if output.response.changed() || scope.response.changed() {
+                *error = None;
+            }
+            if let Some(e) = error {
+                let message = if *e == ConfigError::Expired {
+                    text(
+                        "授权已过期，请使用新令牌",
+                        "Authorization expired. Enter a new token.",
+                    )
+                } else {
+                    text(
+                        "请提供有效的限时 JWT 和唯一项目路径，或本站授权链接",
+                        "Enter a short-lived JWT and one project path, or a MoQ Pro link.",
+                    )
+                };
+                ui.colored_label(ui.visuals().error_fg_color, message);
+            }
+        });
+    }
+
+    pub fn config(&mut self, address: &str, pin: &str) -> Result<Config, ConfigError> {
+        if self.pro {
+            let config = Config::pro(&std::mem::take(&mut self.secret), &self.scope)?;
+            self.scope.clear();
+            Ok(config)
+        } else {
+            Config::parse(address, pin)
+        }
+    }
+}
+
+impl super::Snapshot {
+    pub(crate) fn access_label(&self, chinese: bool) -> &'static str {
+        let text = |zh, en| if chinese { zh } else { en };
+        match &self.grant {
+            None => text("已连接", "Connected"),
+            Some(g) if g.publish.is_empty() => text("仅观看", "Watch only"),
+            Some(g) if g.subscribe.is_empty() => text("仅发布", "Publish only"),
+            Some(_) => text("发布和观看", "Publish and watch"),
+        }
+    }
+
+    pub(crate) fn allows_prefix(&self, value: &str) -> bool {
+        self.grant.as_ref().is_none_or(|g| {
+            super::PublishPrefix::parse(value).is_some_and(|p| g.publish.matches(&p.0))
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ServerMemory {
     record: Option<String>,
@@ -307,6 +431,41 @@ mod tests {
             (ServerMemory::default(), String::new(), String::new(), None);
         memory.restore(Some(storage), &mut address, &mut pin, &mut endpoint);
         (memory, address, pin, endpoint)
+    }
+
+    #[test]
+    fn pro_does_not_inherit_a_manual_server_or_pin() {
+        let mut access = Access {
+            pro: true,
+            secret: "eyJhbGciOiJIUzI1NiJ9.eyJleHAiOjQxMDI0NDQ4MDB9.YWJj".into(),
+            scope: "project".into(),
+        };
+        let address = "moqt://manual.example/room?jwt=manual";
+        let config = access.config(address, "not a pin").unwrap();
+        assert!(access.secret.is_empty());
+        assert_eq!(config.summary(), "https://cdn.moq.pro");
+        assert!(config.fingerprint.is_none());
+        assert!(config.url.query().is_none());
+        assert!(access.config(address, "").is_err());
+        access.pro = false;
+        let manual = access.config(address, "").unwrap();
+        assert!(manual.credential.is_none());
+        assert_eq!(manual.url.query(), Some("jwt=manual"));
+    }
+
+    #[test]
+    fn publication_ui_requires_the_granted_subtree() {
+        let mut state = super::super::Snapshot::default();
+        let mut grant = moq_net::auth::Grant::all();
+        grant.publish = Default::default();
+        state.grant = Some(grant.clone());
+        assert_eq!(state.access_label(false), "Watch only");
+        assert!(!state.allows_prefix("screen"));
+        grant.publish.insert("room/device".parse().unwrap());
+        state.grant = Some(grant);
+        assert!(state.allows_prefix("room/device/screen"));
+        assert!(!state.allows_prefix("room/device2/screen"));
+        assert!(!state.allows_prefix("room"));
     }
 
     #[test]

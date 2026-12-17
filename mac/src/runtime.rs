@@ -1050,6 +1050,7 @@ async fn run(
                     .lifecycle
                     .apply(generation, relay::Phase::Connected);
                 snapshot.relay.version = relay_owner.as_ref().and_then(relay::Owner::version);
+                snapshot.relay.grant = relay_owner.as_ref().and_then(relay::Owner::grant);
                 tracing::info!(version = ?snapshot.relay.version, "Relay connection established");
             }
             RuntimeInput::Relay(relay::Event::Announcement(event)) => {
@@ -1320,6 +1321,7 @@ async fn close_relay(
     errors.result("connection", owner.take().unwrap().close().await);
     snapshot.relay.entries.clear();
     snapshot.relay.version = None;
+    snapshot.relay.grant = None;
     snapshot.relay.error = errors.finish().err();
     snapshot
         .relay

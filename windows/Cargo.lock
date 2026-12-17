@@ -3147,6 +3147,7 @@ name = "moqcast-windows"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "eframe",
  "hang",

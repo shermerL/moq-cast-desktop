@@ -85,6 +85,8 @@ Each receiver controls its own playback volume and mute state. Stop the current 
 
 ### Share through a relay
 
+**MoQ Pro:** On the Relay page select **MoQ Pro**. Paste a short-lived JWT into the masked field. The app connects only to `https://cdn.moq.pro`. The token's `root` suggests the project path; optionally enter a path such as `project/room`. Alternatively, paste a complete `https://cdn.moq.pro/project/room?jwt=…` link and leave the path field blank. Use the existing publication prefix relative to that path (for example `screen`). Each share gets a new ID. The relay's live grant determines which shares appear and where you can publish. Watching starts only when you choose a share. Authorization changes, expiry or disconnection require an explicit reconnect. Tokens are not saved. Use **Self-hosted** for your own server and its optional certificate fingerprint.
+
 1. Open Relay on both computers. Enter the server’s `moqt://` or `https://` address and connect. If the server uses a self-signed certificate, enter the SHA-256 certificate fingerprint you verified with its administrator.
 2. On the publishing computer, select a screen or window, enable system audio if needed, and start sharing. On Linux with X11, select a display.
 3. On the viewing computer, choose the broadcast in the Relay list and start watching. Returning to the list keeps playback running. Stopping playback leaves the connection open so you can choose another broadcast.

@@ -610,6 +610,7 @@ impl MoqCastApp {
                             ui.set_width(ui.available_width());
                             let prefix = self.relay_ui.prefix_input(
                                 ui,
+                                &self.snapshot.relay,
                                 self.locale == Locale::Chinese,
                                 editable,
                             );

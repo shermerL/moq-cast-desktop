@@ -93,6 +93,7 @@ impl Link {
                     state.lifecycle.apply(generation, Phase::Connected);
                     tracing::info!(relay_generation = generation.value(), "manual relay connected");
                     state.version = owner.version();
+                    state.grant = owner.grant();
                     Update::Directory
                 }
                 Event::Announcement(event) => {
@@ -122,6 +123,7 @@ impl Link {
         };
         state.entries.clear();
         state.version = None;
+        state.grant = None;
         state.lifecycle.begin(if state.error.is_some() {
             Phase::Failed
         } else {

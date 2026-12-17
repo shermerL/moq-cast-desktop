@@ -7,6 +7,7 @@ use moqcast_ui::v2::{Action, ActionTone, Palette, StatusTone, notice};
 
 #[derive(Default)]
 pub(super) struct Ui {
+    access: crate::relay::remember::Access,
     pub(super) memory: crate::relay::remember::ServerMemory,
     address: String,
     pub(super) prefix: String,
@@ -273,7 +274,7 @@ impl MoqCastApp {
                             {
                                 self.text("正在断开", "Disconnecting")
                             } else {
-                                self.text("已连接", "Connected")
+                                snapshot.relay.access_label(self.locale == Locale::Chinese)
                             },
                             server: &snapshot.relay.server,
                             copied_feedback: self.text("✓ 已复制到粘贴板", "✓ Copied to clipboard"),
@@ -335,7 +336,23 @@ impl MoqCastApp {
             snapshot.relay.lifecycle.phase(),
             Phase::Disconnected | Phase::Failed
         ) && self.relay_ui.pending.is_none();
+        self.relay_ui.access.show(
+            ui,
+            self.locale == Locale::Chinese,
+            editable,
+            &mut self.relay_ui.error,
+        );
+        if self.relay_ui.access.pro {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.connection_action(ui, snapshot, editable);
+            });
+            return;
+        }
         let error = self.relay_ui.error.map(|error| match error {
+            ConfigError::Authorization | ConfigError::Expired => self.text(
+                "请在 MoQ Pro 中粘贴授权",
+                "Paste authorization in MoQ Pro instead",
+            ),
             ConfigError::Url => self.text("请输入有效的服务器地址", "Enter a valid server URL"),
             ConfigError::Scheme => self.text(
                 "使用 https:// 或 moqt:// 地址，不包含用户名或 # 片段",
@@ -488,10 +505,17 @@ impl MoqCastApp {
         };
         if response.clicked() {
             if editable {
-                if self.relay_ui.suppress_connect_gesture || self.relay_ui.finish_address_edit() {
+                if !self.relay_ui.access.pro
+                    && (self.relay_ui.suppress_connect_gesture
+                        || self.relay_ui.finish_address_edit())
+                {
                     return;
                 }
-                match Config::parse(&self.relay_ui.address, &self.relay_ui.fingerprint) {
+                match self
+                    .relay_ui
+                    .access
+                    .config(&self.relay_ui.address, &self.relay_ui.fingerprint)
+                {
                     Ok(config) => {
                         self.command_error = !self.runtime.connect_relay(config);
                         if !self.command_error {
@@ -625,7 +649,7 @@ impl MoqCastApp {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let current = snapshot.media_owner == Some(MediaOwner::Watch)
                                 && snapshot.media_source == MediaSource::Relay(selection.clone());
-                            if (Action {
+                            let action = Action {
                                 label: if current {
                                     self.text("返回播放", "Return to player")
                                 } else {
@@ -639,9 +663,13 @@ impl MoqCastApp {
                                         && !self.picker_pending
                                         && snapshot.can_watch_relay(&selection)),
                                 tone: ActionTone::Primary,
-                            })
-                            .show(ui)
-                            .clicked()
+                            };
+                            if ui
+                                .push_id((selection.generation.value(), *revision), |ui| {
+                                    action.show(ui)
+                                })
+                                .inner
+                                .clicked()
                             {
                                 if current {
                                     self.page = Page::Watch;

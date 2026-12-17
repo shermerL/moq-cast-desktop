@@ -3036,6 +3036,7 @@ name = "moqcast-macos"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "block2 0.6.2",
  "eframe",
  "hang",

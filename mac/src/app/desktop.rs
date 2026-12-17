@@ -876,7 +876,11 @@ impl MoqCastApp {
                                         self.text("更改来源…", "Change source…")
                                     },
                                     size: vec2(136.0, 36.0),
-                                    enabled: editable && ready && !self.picker_pending,
+                                    enabled: editable
+                                        && ready
+                                        && !self.picker_pending
+                                        && (!relay
+                                            || snapshot.relay.allows_prefix(&self.relay_ui.prefix)),
                                     tone: ActionTone::Neutral,
                                 })
                                 .show(ui)
@@ -918,6 +922,11 @@ impl MoqCastApp {
                             ))
                         } else if self.relay_ui.publish_pending.is_some() {
                             Some(self.text("正在开始共享，请稍候", "Starting sharing; please wait"))
+                        } else if relay && !snapshot.relay.allows_prefix(&self.relay_ui.prefix) {
+                            Some(self.text(
+                                "请输入获准发布的路径前缀",
+                                "Enter an authorized publication prefix",
+                            ))
                         } else if self.capture_permission != CapturePermission::Allowed {
                             Some(self.text(
                                 "请先授予屏幕录制权限",
