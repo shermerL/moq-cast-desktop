@@ -338,8 +338,8 @@ impl MoqCastApp {
         let error = self.relay_ui.error.map(|error| match error {
             ConfigError::Url => self.text("请输入有效的服务器地址", "Enter a valid server URL"),
             ConfigError::Scheme => self.text(
-                "使用 https:// 或 moqt:// 地址，不包含用户名或 # 片段",
-                "Use https:// or moqt:// without user information or a fragment",
+                "使用 moqt://、https:// 或 http://，不含用户名或 # 片段",
+                "Use moqt://, https:// or http:// without user information or a fragment",
             ),
             ConfigError::Fingerprint => self.text(
                 "证书指纹须为 SHA-256 十六进制值",
@@ -398,8 +398,8 @@ impl MoqCastApp {
                 self.relay_ui.error == Some(ConfigError::Fingerprint),
                 |ui| {
                     let label = self.text(
-                        "SHA-256 证书指纹（留空使用系统信任）",
-                        "SHA-256 certificate pin (empty for system trust)",
+                        "SHA-256 证书指纹（可选）",
+                        "SHA-256 certificate pin (optional)",
                     );
                     if (moqcast_ui::v2::TextField {
                         id: egui::Id::new("relay-fingerprint"),
@@ -684,6 +684,7 @@ mod tests {
     fn pin_follows_tls_endpoint_across_completed_edits() {
         for changed in [
             "https://example.com/a",
+            "http://example.com/a",
             "moqt://peer.example/b",
             "moqt://example.com:4443/a",
         ] {

@@ -269,14 +269,25 @@ impl ServerMemory {
         if let Some(error) = error {
             v2::notice(ui, v2::StatusTone::Error, error);
         }
-        if let Ok(config) = Config::parse(address, "")
-            && (!matches!(config.url.path(), "" | "/") || config.url.query().is_some())
-        {
-            ui.weak(if chinese {
-                "路径和查询参数仅用于本次连接。"
-            } else {
-                "Paths and query parameters are used for this connection only."
-            });
+        if let Ok(config) = Config::parse(address, "") {
+            if config.url.scheme() == "http" && pin.trim().is_empty() {
+                v2::notice(
+                    ui,
+                    v2::StatusTone::Warning,
+                    if chinese {
+                        "每次连接都通过明文 HTTP 获取指纹，无法验证来源。仅在可信网络使用，或填写已核实的指纹。"
+                    } else {
+                        "Each connection fetches an unverified fingerprint over HTTP. Use a trusted network or enter a verified pin."
+                    },
+                );
+            }
+            if !matches!(config.url.path(), "" | "/") || config.url.query().is_some() {
+                ui.weak(if chinese {
+                    "路径和查询参数仅用于本次连接。"
+                } else {
+                    "Paths and query parameters are used for this connection only."
+                });
+            }
         }
         result
     }
@@ -372,10 +383,18 @@ mod tests {
             storage.get_string(KEY).as_deref(),
             Some("moqt://relay.test:4443")
         );
+        let pin = "ab".repeat(32);
+        memory
+            .save("http://relay.test:4443/demo?token=abc", &pin)
+            .unwrap();
+        memory.flush(Some(&mut storage));
+        let (_, address, restored_pin, _) = reopen(&storage);
+        assert_eq!(address, "http://relay.test:4443");
+        assert_eq!(restored_pin, pin);
         for record in [
             "moqt://user:secret@relay.test",
             "https://relay.test/private",
-            "http://relay.test",
+            "http://relay.test?token=abc",
             "https://relay.test\nbad-pin",
         ] {
             storage.set_string(KEY, record.into());
