@@ -1,0 +1,19 @@
+name = "moq-tokio"
+version = "0.22.0"
+repository = "https://github.com/moq-dev/moq"
+revision = "925010b252f860bf3687df4ee1f4cb73b60791eb"
+source_path = "rs/moq-tokio"
+license = "MIT OR Apache-2.0"
+patch = "mdns-app-txt"
+
+# The src tree is from the revision above, with changes confined to
+# src/mdns.rs and src/mdns/txt.rs. Keep the upstream licenses and rustfmt
+# configuration. Expand workspace dependencies from the root Cargo.toml,
+# pointing sibling crates at the same Git revision. Omit workspace-only
+# dev dependencies, benches and lints. This crate is not for publication.
+#
+# Remove the Desktop Cargo patches and their provenance marker once the pinned
+# SDK supports equivalent optional TXT registration, per-event reads and
+# filtering of our own announcements after DNS-SD conflict renaming.
+# Restore the Git lock entry and verify legacy peers and the dependency graph.
+# The separate mdns-sd subtype patch has its own removal criteria.

@@ -484,68 +484,76 @@ impl MoqCastApp {
             );
         });
         ui.add_space(12.0);
-        palette.card().inner_margin(16).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if off || peers.is_empty() {
-                ui.add_space(16.0);
-                ui.vertical_centered(|ui| {
-                    let (icon, _) = ui.allocate_exact_size(vec2(42.0, 34.0), egui::Sense::hover());
-                    v2::monitor(ui, icon, palette.muted);
-                    ui.label(if off {
-                        self.text("发现同一网络的设备", "Discover devices on the same network")
-                    } else {
-                        self.text("暂无附近设备", "No nearby devices")
+        palette
+            .card()
+            .inner_margin(v2::NearbyList::margin(metrics.compact))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if off || peers.is_empty() {
+                    ui.add_space(16.0);
+                    ui.vertical_centered(|ui| {
+                        let (icon, _) =
+                            ui.allocate_exact_size(vec2(42.0, 34.0), egui::Sense::hover());
+                        v2::monitor(ui, icon, palette.muted);
+                        ui.label(if off {
+                            self.text("发现同一网络的设备", "Discover devices on the same network")
+                        } else {
+                            self.text("暂无附近设备", "No nearby devices")
+                        });
                     });
-                });
-                ui.add_space(16.0);
-                return;
-            }
-            egui::ScrollArea::vertical()
-                .id_salt("v2-nearby-peers")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for peer in &peers {
-                        let current = owns_playback(&self.snapshot, peer);
-                        let (tone, status) = row_status(self.locale, &self.snapshot, peer);
-                        let code = display_ids.code(&peer.id);
-                        let name = peer_display_name(self.locale, &peer.id, &display_ids);
-                        let subtitle = format!("{}: {code}", remote_device_id_label(self.locale));
-                        let response = v2::nearby_row(
-                            ui,
-                            v2::NearbyRow {
-                                id: egui::Id::new(("peer", &peer.id)),
-                                name: &name,
-                                subtitle: &subtitle,
-                                status,
-                                tone,
-                                current: current && self.snapshot.view.phase == ViewPhase::Viewing,
-                                watch_label: self.locale.watch(),
-                                watch_enabled: !current
-                                    && can_watch(
-                                        &self.snapshot,
-                                        peer,
-                                        self.nearby_turn_off_pending,
-                                    ),
-                                details_label: self.text("设备详情", "Device details"),
-                                compact: metrics.compact,
-                            },
-                        );
-                        if response.details {
-                            self.selected_peer = Some(peer.id.clone());
+                    ui.add_space(16.0);
+                    return;
+                }
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical()
+                    .id_salt("v2-nearby-peers")
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        let mut rows = v2::NearbyList::default();
+                        for peer in &peers {
+                            let current = owns_playback(&self.snapshot, peer);
+                            let (tone, status) = row_status(self.locale, &self.snapshot, peer);
+                            let code = display_ids.code(&peer.id);
+                            let name = peer_display_name(self.locale, &peer.id, &display_ids);
+                            let subtitle =
+                                format!("{}: {code}", remote_device_id_label(self.locale));
+                            let response = rows.row(
+                                ui,
+                                v2::NearbyRow {
+                                    id: egui::Id::new(("peer", &peer.id)),
+                                    name: &name,
+                                    subtitle: &subtitle,
+                                    status,
+                                    tone,
+                                    current: current
+                                        && self.snapshot.view.phase == ViewPhase::Viewing,
+                                    watch_label: self.locale.watch(),
+                                    watch_enabled: !current
+                                        && can_watch(
+                                            &self.snapshot,
+                                            peer,
+                                            self.nearby_turn_off_pending,
+                                        ),
+                                    details_label: self.text("设备详情", "Device details"),
+                                    compact: metrics.compact,
+                                },
+                            );
+                            if response.details {
+                                self.selected_peer = Some(peer.id.clone());
+                            }
+                            if response.watch
+                                && let Some(intent) = self.nearby_watch_intent(
+                                    &self.snapshot,
+                                    peer.id.clone(),
+                                    crate::screen_path::for_peer(&peer.id),
+                                )
+                            {
+                                self.request_media(intent);
+                            }
                         }
-                        if response.watch
-                            && let Some(intent) = self.nearby_watch_intent(
-                                &self.snapshot,
-                                peer.id.clone(),
-                                crate::screen_path::for_peer(&peer.id),
-                            )
-                        {
-                            self.request_media(intent);
-                        }
-                        ui.add_space(8.0);
-                    }
-                });
-        });
+                    });
+            });
     }
     fn screen_share(&mut self, ui: &mut egui::Ui) {
         let p = Palette::for_ui(ui);
@@ -1247,48 +1255,39 @@ impl MoqCastApp {
             );
         }
         if let Some(id) = self.selected_peer.clone() {
-            let response = egui::Modal::new(egui::Id::new("v2-peer-details"))
-                .frame(p.dialog())
-                .show(ctx, |ui| {
-                    ui.set_width((ctx.content_rect().width() - 96.0).clamp(240.0, 412.0));
-                    let close = v2::dialog_header(
-                        ui,
-                        self.text("设备详情", "Device details"),
-                        self.text("关闭设备详情", "Close device details"),
-                    )
-                    .clicked();
-                    egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 220.0).max(80.0))
-                        .show(ui, |ui| {
-                            if let Some(peer) = self.snapshot.peers.get(&id) {
-                                ui.label(&id);
-                                let (tone, status) = row_status(self.locale, &self.snapshot, peer);
-                                v2::notice(ui, tone, status);
-                                let estimate = peer.bandwidth.sample();
-                                v2::connection_estimates(
-                                    ui,
-                                    estimate.send_bps,
-                                    estimate.recv_bps,
-                                    match self.locale {
-                                        Locale::Chinese => moqcast_ui::PlayerInfoLocale::Chinese,
-                                        Locale::English => moqcast_ui::PlayerInfoLocale::English,
-                                    },
-                                );
-                                if !peer.present {
-                                    ui.label(
-                                        self.text(
-                                            "设备不再可发现",
-                                            "Device no longer discoverable",
-                                        ),
-                                    );
-                                }
-                            } else {
-                                ui.label(self.text("设备已离开", "Device unavailable"));
-                            }
-                        });
-                    close
-                });
-            if response.should_close() || response.inner {
+            let chinese = self.locale == Locale::Chinese;
+            let name;
+            let summary = if let Some(peer) = self.snapshot.peers.get(&id) {
+                let display_ids = v2::NearbyDisplayIds::resolve(
+                    self.snapshot.local_id.as_deref(),
+                    self.snapshot.peers.keys().map(String::as_str),
+                );
+                name = peer_display_name(self.locale, &id, &display_ids);
+                let (tone, status) = row_status(self.locale, &self.snapshot, peer);
+                let estimate = peer.bandwidth.sample();
+                Some(crate::nearby_details::PeerSummary {
+                    name: &name,
+                    id: Some(&id),
+                    status,
+                    tone,
+                    notice: (!peer.present).then_some(v2::PeerNotice {
+                        tone: StatusTone::Warning,
+                        text: self.text("设备不再可发现", "Device no longer discoverable"),
+                    }),
+                    capabilities: peer.capabilities,
+                    send_bps: estimate.send_bps,
+                    recv_bps: estimate.recv_bps,
+                })
+            } else {
+                None
+            };
+            if crate::nearby_details::show_modal(
+                ctx,
+                &id,
+                chinese,
+                summary,
+                self.text("设备已离开", "Device unavailable"),
+            ) {
                 self.selected_peer = None;
             }
         }
@@ -1916,6 +1915,7 @@ mod tests {
             app.snapshot.peers.insert(
                 "peer".into(),
                 PeerView {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     id: "peer".into(),
                     candidates: vec![],
@@ -1978,6 +1978,7 @@ mod tests {
             app.snapshot.peers.insert(
                 "peer".into(),
                 PeerView {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     id: "peer".into(),
                     candidates: vec![],
@@ -2149,6 +2150,7 @@ mod tests {
         app.snapshot.peers.insert(
             "remote-peer".into(),
             PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "remote-peer".into(),
                 candidates: vec![],
@@ -2245,6 +2247,7 @@ mod tests {
             ..Default::default()
         };
         let p = PeerView {
+            capabilities: None,
             bandwidth: Default::default(),
             id: "peer".into(),
             candidates: vec![],
@@ -2426,6 +2429,7 @@ mod tests {
             ..Default::default()
         };
         let peer = PeerView {
+            capabilities: None,
             bandwidth: Default::default(),
             id: "peer".into(),
             candidates: vec![],
@@ -2553,6 +2557,7 @@ mod tests {
         app.snapshot.peers.insert(
             "aaaa00000012ab34".into(),
             PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "aaaa00000012ab34".into(),
                 candidates: vec![],
@@ -2620,6 +2625,7 @@ mod tests {
         app.snapshot.peers.insert(
             "bbbb0000007c2a91".into(),
             PeerView {
+                capabilities: None,
                 bandwidth: Default::default(),
                 id: "bbbb0000007c2a91".into(),
                 candidates: vec![],

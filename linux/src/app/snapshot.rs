@@ -169,6 +169,7 @@ pub struct DiscoveredPeer {
 /// Combined discovery, transport, and screen state for one known peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerSnapshot {
+    pub(crate) capabilities: Option<mdns_avcaps::Capabilities>,
     pub(crate) bandwidth: moqcast_lan_state::bandwidth::View,
     /// Human-readable peer label.
     pub name: String,
@@ -345,6 +346,7 @@ impl AppSnapshot {
                 current.screen.clone_from(&screen);
             })
             .or_insert_with(|| PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 name: peer.name,
                 endpoints: peer.endpoints,
@@ -363,6 +365,7 @@ impl AppSnapshot {
     pub fn mark_peer_lost(&mut self, peer_id: &str) {
         if let Some(peer) = self.peers.get_mut(peer_id) {
             peer.discovery = PeerDiscoveryState::Lost;
+            peer.capabilities = None;
             peer.endpoints.clear();
         }
         self.prune_inactive_peer(peer_id);
@@ -438,6 +441,7 @@ impl AppSnapshot {
             self.peers
                 .entry(peer_id.clone())
                 .or_insert_with(|| PeerSnapshot {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     name: peer_id.clone(),
                     endpoints: Vec::new(),
@@ -661,6 +665,7 @@ impl AppSnapshot {
     fn mark_all_peers_lost(&mut self) {
         for peer in self.peers.values_mut() {
             peer.discovery = PeerDiscoveryState::Lost;
+            peer.capabilities = None;
             peer.endpoints.clear();
         }
         self.prune_inactive_peers();

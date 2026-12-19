@@ -38,7 +38,7 @@ mod tests {
         assert_eq!(
             GENERATED_DEPENDENCY_IDENTITY,
             format!(
-                "moq-dev/moq@{GENERATED_MOQ_REVISION};vendored/moq-video@{GENERATED_MOQ_REVISION}"
+                "moq-dev/moq@{GENERATED_MOQ_REVISION};vendored/moq-video@{GENERATED_MOQ_REVISION};vendored/moq-tokio@{GENERATED_MOQ_REVISION}+mdns-app-txt"
             )
         );
     }
@@ -88,6 +88,7 @@ mod tests {
                 .as_array()
                 .expect("network feature array"),
             &[
+                "dep:mdns-avcaps",
                 "dep:moq-net",
                 "dep:moq-tokio",
                 "dep:rind",

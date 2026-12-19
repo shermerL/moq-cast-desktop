@@ -1,5 +1,19 @@
 //! MoQCast Desktop application state, UI, and runtime ownership.
 
+#[cfg(test)]
+#[path = "../../shared/nearby-txt-tests.rs"]
+mod nearby_txt;
+
+#[path = "../../shared/nearby-capabilities.rs"]
+mod nearby_capabilities;
+
+#[path = "../../shared/nearby-details.rs"]
+mod nearby_details;
+
+#[cfg(target_os = "linux")]
+#[path = "../../shared/nearby-media.rs"]
+mod nearby_media;
+
 #[path = "../../shared/task-cleanup.rs"]
 mod cleanup;
 

@@ -21,5 +21,8 @@ mod tests {
         )));
         assert!(GENERATED_RECORD.contains("moq_video_source=vendored\n"));
         assert!(GENERATED_DEPENDENCY_IDENTITY.contains(";vendored/moq-video@"));
+        assert!(GENERATED_DEPENDENCY_IDENTITY.ends_with(&format!(
+            ";vendored/moq-tokio@{GENERATED_MOQ_REVISION}+mdns-app-txt"
+        )));
     }
 }

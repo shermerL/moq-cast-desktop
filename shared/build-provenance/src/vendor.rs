@@ -2,6 +2,8 @@
 
 use super::*;
 
+const TOKIO_PATCH: &str = "mdns-app-txt";
+
 #[derive(Debug)]
 pub(super) struct Vendor {
     revision: String,
@@ -26,9 +28,10 @@ impl Vendor {
             .find_map(|(alias, item)| {
                 (dependency_string(item, "package").unwrap_or(alias) == "moq-video").then_some(item)
             });
-        let video_patch = manifest
+        let moq_patch = manifest
             .get("patch")
-            .and_then(|patch| patch.get("https://github.com/moq-dev/moq"))
+            .and_then(|patch| patch.get("https://github.com/moq-dev/moq"));
+        let video_patch = moq_patch
             .and_then(|patch| patch.get("moq-video"))
             .and_then(|item| dependency_string(item, "path"));
         let video_directory = match (
@@ -57,6 +60,19 @@ impl Vendor {
             ));
         }
         validate_path_lock(lock, "moq-video", &video_inputs.app_version)?;
+
+        let tokio_path = moq_patch
+            .and_then(|patch| patch.get("moq-tokio"))
+            .and_then(|item| dependency_string(item, "path"));
+        if tokio_path != Some("../shared/vendor/moq-tokio") {
+            return Err(Error::new("missing or unrecognized moq-tokio vendor patch"));
+        }
+        validate_tokio(
+            &read("../shared/vendor/moq-tokio/VENDORED.toml")?,
+            &read("../shared/vendor/moq-tokio/Cargo.toml")?,
+            lock,
+            inputs,
+        )?;
 
         let libspa_version = if video_patch.is_some() {
             None
@@ -114,7 +130,10 @@ impl Vendor {
     }
 
     pub(super) fn dependency_suffix(&self) -> String {
-        format!(";vendored/moq-video@{}", self.revision)
+        format!(
+            ";vendored/moq-video@{0};vendored/moq-tokio@{0}+{TOKIO_PATCH}",
+            self.revision
+        )
     }
 
     pub(super) fn record(&self) -> String {
@@ -128,6 +147,41 @@ impl Vendor {
             self.revision, libspa, self.features
         )
     }
+}
+
+fn validate_tokio(
+    metadata: &str,
+    manifest: &str,
+    lock: &str,
+    inputs: &DependencyInputs,
+) -> Result<(), Error> {
+    let metadata = metadata
+        .parse::<DocumentMut>()
+        .map_err(|error| Error::new(format!("invalid moq-tokio vendor record: {error}")))?;
+    let field = |key: &str| metadata.get(key).and_then(Item::as_str);
+    let tokio = DependencyInputs::parse(manifest, lock)?;
+    let manifest = manifest
+        .parse::<DocumentMut>()
+        .map_err(|error| Error::new(format!("invalid moq-tokio manifest: {error}")))?;
+    let package = &manifest["package"];
+    if field("name") != Some("moq-tokio")
+        || field("repository") != Some("https://github.com/moq-dev/moq")
+        || field("source_path") != Some("rs/moq-tokio")
+        || field("license") != Some("MIT OR Apache-2.0")
+        || field("revision") != Some(&inputs.revision)
+        || field("version") != Some(&tokio.app_version)
+        || field("patch") != Some(TOKIO_PATCH)
+        || package.get("name").and_then(Item::as_str) != field("name")
+        || package.get("repository").and_then(Item::as_str) != field("repository")
+        || package.get("license").and_then(Item::as_str) != field("license")
+        || tokio.repository_identity != inputs.repository_identity
+        || tokio.revision != inputs.revision
+    {
+        return Err(Error::new(
+            "vendored moq-tokio does not match the application MoQ baseline",
+        ));
+    }
+    validate_path_lock(lock, "moq-tokio", &tokio.app_version)
 }
 
 fn validate_video_metadata(metadata: &str, inputs: &DependencyInputs) -> Result<String, Error> {
@@ -173,11 +227,17 @@ fn validate_path_lock(lock: &str, name: &str, version: &str) -> Result<(), Error
     let matches = packages
         .iter()
         .filter(|package| {
+            // The Desktop patch must replace the only copy of the connection stack.
+            // Other patches are scoped to the recorded package version.
             package.get("name").and_then(Item::as_str) == Some(name)
-                && package.get("version").and_then(Item::as_str) == Some(version)
+                && (name == "moq-tokio"
+                    || package.get("version").and_then(Item::as_str) == Some(version))
         })
         .collect::<Vec<_>>();
-    if matches.len() != 1 || matches[0].contains_key("source") {
+    if matches.len() != 1
+        || matches[0].get("version").and_then(Item::as_str) != Some(version)
+        || matches[0].contains_key("source")
+    {
         return Err(Error::new(format!(
             "Cargo.lock must resolve {name} {version} from the local vendor path"
         )));
@@ -188,6 +248,65 @@ fn validate_path_lock(lock: &str, name: &str, version: &str) -> Result<(), Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_platforms_record_the_patched_tokio_source() {
+        for platform in ["mac", "windows", "linux"] {
+            let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(platform);
+            let manifest = read_utf8(&directory.join("Cargo.toml")).unwrap();
+            let lock = read_utf8(&directory.join("Cargo.lock")).unwrap();
+            let inputs = DependencyInputs::parse(&manifest, &lock).unwrap();
+            let vendor = Vendor::load(&directory, &manifest, &lock, &inputs)
+                .unwrap()
+                .unwrap();
+            let expected = format!(
+                ";vendored/moq-video@{0};vendored/moq-tokio@{0}+mdns-app-txt",
+                inputs.revision
+            );
+            assert_eq!(vendor.dependency_suffix(), expected, "{platform}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_misplaced_or_ambiguous_tokio_patch() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mac");
+        let manifest = read_utf8(&directory.join("Cargo.toml")).unwrap();
+        let lock = read_utf8(&directory.join("Cargo.lock")).unwrap();
+        let inputs = DependencyInputs::parse(&manifest, &lock).unwrap();
+        let wrong_path = manifest.replace("../shared/vendor/moq-tokio", "other/moq-tokio");
+        assert!(Vendor::load(&directory, &wrong_path, &lock, &inputs).is_err());
+        let registry = lock.replace(
+            "name = \"moq-tokio\"",
+            "name = \"moq-tokio\"\nsource = \"registry+https://example.invalid\"",
+        );
+        assert!(Vendor::load(&directory, &manifest, &registry, &inputs).is_err());
+        let duplicate =
+            format!("{lock}\n[[package]]\nname = \"moq-tokio\"\nversion = \"0.23.0\"\n");
+        assert!(Vendor::load(&directory, &manifest, &duplicate, &inputs).is_err());
+    }
+
+    #[test]
+    fn rejects_stale_tokio_source_and_patch_identity() {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mac");
+        let manifest = read_utf8(&directory.join("Cargo.toml")).unwrap();
+        let lock = read_utf8(&directory.join("Cargo.lock")).unwrap();
+        let inputs = DependencyInputs::parse(&manifest, &lock).unwrap();
+        let metadata =
+            read_utf8(&directory.join("../shared/vendor/moq-tokio/VENDORED.toml")).unwrap();
+        let tokio = read_utf8(&directory.join("../shared/vendor/moq-tokio/Cargo.toml")).unwrap();
+        for wrong in [
+            metadata.replace(&inputs.revision, &"a".repeat(40)),
+            metadata.replace("mdns-app-txt", "other"),
+            metadata.replace("rs/moq-tokio", "rs/moq-video"),
+        ] {
+            assert!(validate_tokio(&wrong, &tokio, &lock, &inputs).is_err());
+        }
+        let stale = tokio.replace(&inputs.revision, &"a".repeat(40));
+        assert!(validate_tokio(&metadata, &stale, &lock, &inputs).is_err());
+    }
+
     #[test]
     fn actual_linux_inputs_produce_vendor_and_feature_records() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../linux");

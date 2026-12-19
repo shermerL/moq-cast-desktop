@@ -576,6 +576,7 @@ mod tests {
             let mut accepted = PendingConnection {
                 record: record.clone(),
                 status: PeerStatus {
+                    capabilities: None,
                     bandwidth: Default::default(),
                     id: record.id.clone(),
                     ordinal: 1,

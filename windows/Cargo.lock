@@ -2822,6 +2822,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b"
 
 [[package]]
+name = "mdns-avcaps"
+version = "0.1.0-rc.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ceca08c3d42305110c1921a261009b710f7650379c9af2336e49976c19d788c5"
+
+[[package]]
 name = "mdns-sd"
 version = "0.22.0"
 dependencies = [
@@ -3012,7 +3018,6 @@ dependencies = [
 [[package]]
 name = "moq-tokio"
 version = "0.22.0"
-source = "git+https://github.com/moq-dev/moq?rev=925010b252f860bf3687df4ee1f4cb73b60791eb#925010b252f860bf3687df4ee1f4cb73b60791eb"
 dependencies = [
  "bytes",
  "dns-lookup",
@@ -3150,6 +3155,8 @@ dependencies = [
  "clap",
  "eframe",
  "hang",
+ "mdns-avcaps",
+ "mdns-sd",
  "moq-audio",
  "moq-mux",
  "moq-net",

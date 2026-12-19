@@ -500,53 +500,42 @@ impl MoqCastApp {
             );
         }
         if let Some(id) = self.selected_peer.clone() {
-            let result = egui::Modal::new(egui::Id::new("v2-peer-details"))
-                .frame(p.dialog())
-                .show(root.ctx(), |ui| {
-                    ui.set_width((root.ctx().content_rect().width() - 96.0).clamp(240.0, 412.0));
-                    let close = v2::dialog_header(
-                        ui,
-                        self.locale.device_details(),
-                        self.text("关闭设备详情", "Close device details"),
-                    )
-                    .clicked();
-                    egui::ScrollArea::vertical()
-                        .max_height((root.ctx().content_rect().height() - 220.0).max(80.0))
-                        .show(ui, |ui| {
-                            if let Some(peer) = snapshot.peers.get(&id) {
-                                let display_ids = nearby_display_ids(snapshot);
-                                let title = if peer.name.trim().is_empty() || peer.name == id {
-                                    display_ids
-                                        .fallback_peer_name(&id, self.locale == Locale::Chinese)
-                                } else {
-                                    peer.name.clone()
-                                };
-                                ui.label(&title);
-                                ui.label(RichText::new(&id).small().color(p.muted));
-                                let (_, status) =
-                                    pages::nearby::peer_status(snapshot, &id, peer, self.locale);
-                                ui.label(status);
-                                let estimate = peer.bandwidth.sample();
-                                v2::connection_estimates(
-                                    ui,
-                                    estimate.send_bps,
-                                    estimate.recv_bps,
-                                    match self.locale {
-                                        Locale::Chinese => moqcast_ui::PlayerInfoLocale::Chinese,
-                                        Locale::English => moqcast_ui::PlayerInfoLocale::English,
-                                    },
-                                );
-                                ui.label(match peer.discovery {
-                                    PeerDiscoveryState::Found => self.locale.discovery_found(),
-                                    PeerDiscoveryState::Lost => self.locale.discovery_lost(),
-                                });
-                            } else {
-                                ui.label(self.text("设备已离开", "Device unavailable"));
-                            }
-                        });
-                    close
-                });
-            if result.should_close() || result.inner {
+            let chinese = self.locale == Locale::Chinese;
+            let title;
+            let summary = if let Some(peer) = snapshot.peers.get(&id) {
+                let display_ids = nearby_display_ids(snapshot);
+                title = if peer.name.trim().is_empty() || peer.name == id {
+                    display_ids.fallback_peer_name(&id, chinese)
+                } else {
+                    peer.name.clone()
+                };
+                let (tone, status) = pages::nearby::peer_status(snapshot, &id, peer, self.locale);
+                let estimate = peer.bandwidth.sample();
+                Some(crate::nearby_details::PeerSummary {
+                    name: &title,
+                    id: Some(&id),
+                    status,
+                    tone,
+                    notice: (peer.discovery == PeerDiscoveryState::Lost).then_some(
+                        v2::PeerNotice {
+                            tone: StatusTone::Warning,
+                            text: self.locale.discovery_lost(),
+                        },
+                    ),
+                    capabilities: peer.capabilities,
+                    send_bps: estimate.send_bps,
+                    recv_bps: estimate.recv_bps,
+                })
+            } else {
+                None
+            };
+            if crate::nearby_details::show_modal(
+                root.ctx(),
+                &id,
+                chinese,
+                summary,
+                self.text("设备已离开", "Device unavailable"),
+            ) {
                 self.selected_peer = None;
             }
         }

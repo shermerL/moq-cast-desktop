@@ -285,61 +285,69 @@ impl MoqCastApp {
             );
         }
         if let Some(peer_id) = self.detail_peer.clone() {
-            let response = egui::Modal::new(egui::Id::new("v2-device-details"))
-                .frame(p.dialog())
-                .show(root.ctx(), |ui| {
-                    ui.set_width((root.ctx().content_rect().width() - 96.0).min(412.0));
-                    let close = dialog_header(
-                        ui,
-                        self.text("设备详情", "Device details"),
-                        self.text("关闭设备详情", "Close device details"),
-                    )
-                    .clicked();
-                    egui::ScrollArea::vertical()
-                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                        .max_height((root.ctx().content_rect().height() - 220.0).max(120.0))
-                        .show(ui, |ui| {
-                            if let Some(peer) = snapshot.peers.get(&peer_id) {
-                                let display_ids = nearby_display_ids(snapshot);
-                                let view = PeerPresentation::from(peer);
-                                ui.label(
-                                    RichText::new(device_name(&peer_id, &display_ids, self.locale))
-                                        .size(19.0)
-                                        .variation(b"wght", 600.0),
-                                );
-                                ui.label(
-                                    RichText::new(remote_device_id_label(self.locale))
-                                        .color(p.muted),
-                                );
-                                ui.label(&peer_id).on_hover_text(
-                                    self.text("标识属于本次运行。", "Identifier for this run."),
-                                );
-                                ui.separator();
-                                ui.label(peer_line(view, self.locale));
-                                let estimate = peer.bandwidth.sample();
-                                moqcast_ui::v2::connection_estimates(
-                                    ui,
-                                    estimate.send_bps,
-                                    estimate.recv_bps,
-                                    match self.locale {
-                                        Locale::Chinese => moqcast_ui::PlayerInfoLocale::Chinese,
-                                        Locale::English => moqcast_ui::PlayerInfoLocale::English,
-                                    },
-                                );
-                                ui.label(screen_label(
-                                    screen_availability(&peer_id, &snapshot.remote_screens),
-                                    self.locale,
-                                ));
-                            } else {
-                                ui.label(self.text(
-                                    "设备已离开，当前没有可用信息。",
-                                    "The device is no longer available.",
-                                ));
-                            }
-                        });
-                    close
-                });
-            if response.should_close() || response.inner {
+            let chinese = self.locale == Locale::Chinese;
+            let name;
+            let summary = if let Some(peer) = snapshot.peers.get(&peer_id) {
+                let display_ids = nearby_display_ids(snapshot);
+                name = device_name(&peer_id, &display_ids, self.locale);
+                let view = PeerPresentation::from(peer);
+                let availability = screen_availability(&peer_id, &snapshot.remote_screens);
+                let owned = snapshot.media_owner == Some(MediaOwner::Watch)
+                    && snapshot.media_peer.as_deref() == Some(peer_id.as_str());
+                let (tone, status) = if owned {
+                    peer_status(availability, Some(snapshot.media.phase()), self.locale)
+                } else {
+                    let lan_status = view
+                        .facts(availability == ScreenAvailability::Available)
+                        .status();
+                    let tone = match lan_status {
+                        moqcast_lan_state::Status::Available
+                        | moqcast_lan_state::Status::Connected => StatusTone::Active,
+                        moqcast_lan_state::Status::Connecting => StatusTone::Busy,
+                        moqcast_lan_state::Status::Failed | moqcast_lan_state::Status::Rejected => {
+                            StatusTone::Error
+                        }
+                        _ => StatusTone::Neutral,
+                    };
+                    (tone, lan_status.label(chinese))
+                };
+                let notice = if !peer.discovered {
+                    Some(moqcast_ui::v2::PeerNotice {
+                        tone: StatusTone::Warning,
+                        text: self.text("设备不再可发现", "Device no longer discoverable"),
+                    })
+                } else if availability == ScreenAvailability::Withdrawn {
+                    Some(moqcast_ui::v2::PeerNotice {
+                        tone: StatusTone::Neutral,
+                        text: screen_label(availability, self.locale),
+                    })
+                } else {
+                    None
+                };
+                let estimate = peer.bandwidth.sample();
+                Some(crate::nearby_details::PeerSummary {
+                    name: &name,
+                    id: Some(&peer_id),
+                    status,
+                    tone,
+                    notice,
+                    capabilities: peer.capabilities,
+                    send_bps: estimate.send_bps,
+                    recv_bps: estimate.recv_bps,
+                })
+            } else {
+                None
+            };
+            if crate::nearby_details::show_modal(
+                root.ctx(),
+                &peer_id,
+                chinese,
+                summary,
+                self.text(
+                    "设备已离开，当前没有可用信息。",
+                    "The device is no longer available.",
+                ),
+            ) {
                 self.detail_peer = None;
             }
         }
@@ -430,22 +438,33 @@ impl MoqCastApp {
                             };
                         }
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let (_, rect) = ui.allocate_space(vec2(28.0, 32.0));
+                            let icon_size = if relay {
+                                vec2(28.0, 32.0)
+                            } else {
+                                let compact = moqcast_ui::v2::Metrics::for_width(
+                                    ui.ctx().content_rect().width(),
+                                )
+                                .compact;
+                                ui.add_space(if compact { 2.0 } else { 8.0 });
+                                ui.spacing_mut().item_spacing.x = if compact { 12.0 } else { 18.0 };
+                                vec2(40.0, 36.0)
+                            };
+                            let (_, rect) = ui.allocate_space(icon_size);
                             monitor(ui, rect, p.muted);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
-                                ui.add(
-                                    egui::Label::new(RichText::new(name).size(15.0).strong())
-                                        .truncate(),
-                                )
-                                .on_hover_text(
-                                    local_device_description(
+                                let name_label = if relay {
+                                    RichText::new(name).size(15.0).strong()
+                                } else {
+                                    RichText::new(name).size(16.0).variation(b"wght", 600.0)
+                                };
+                                ui.add(egui::Label::new(name_label).truncate())
+                                    .on_hover_text(local_device_description(
                                         self.locale,
                                         name,
                                         local_status(snapshot, self.locale),
                                         snapshot.local_peer_id.as_deref(),
-                                    ),
-                                );
+                                    ));
                                 let prefix = owns && relay && !self.relay_ui.prefix.is_empty();
                                 let detail = if prefix {
                                     format!("{status} · {}", self.relay_ui.prefix)
@@ -550,138 +569,138 @@ impl MoqCastApp {
             );
         });
         ui.add_space(12.0);
-        let row_height = if compact { 76.0 } else { 88.0 };
+        let card = p
+            .card()
+            .inner_margin(moqcast_ui::v2::NearbyList::margin(compact));
+        let inset = card.total_margin().sum().y;
         let desired_height = if snapshot.peers.is_empty() {
             216.0
         } else {
-            snapshot.peers.len() as f32 * row_height + 36.0
+            snapshot.peers.len() as f32 * moqcast_ui::v2::NearbyList::ROW_HEIGHT + inset
         };
         let height = desired_height.min(ui.available_height().clamp(100.0, 440.0));
-        p.card()
-            .inner_margin(egui::Margin::symmetric(if compact { 18 } else { 24 }, 18))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_min_height(height - 38.0);
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let list_height = (height - 38.0).max(40.0);
-                egui::ScrollArea::vertical()
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                    )
-                    .id_salt("s2-nearby-list")
-                    .max_height(list_height)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if snapshot.peers.is_empty() {
-                            // The wide shell leaves less height at the minimum window size.
-                            ui.add_space(((list_height - 98.0) / 2.0).max(0.0));
-                            ui.vertical_centered(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(56.0, 42.0), Sense::hover());
-                                let (tone, _) = discovery_status(
-                                    snapshot,
-                                    self.nearby_action_pending.map(|pending| pending.action),
-                                    self.locale,
-                                );
-                                monitor(ui, rect, tone.color(p));
-                                let title = match snapshot.discovery.phase() {
-                                    DiscoveryPhase::Stopped => {
-                                        self.text("附近设备已关闭", "Nearby is off")
-                                    }
-                                    DiscoveryPhase::Failed => self
-                                        .text("暂时无法搜索设备", "Device discovery unavailable"),
-                                    DiscoveryPhase::Starting => {
-                                        self.text("正在开启附近设备", "Starting Nearby")
-                                    }
-                                    _ => self.text("暂无附近设备", "No nearby devices"),
-                                };
-                                ui.label(
-                                    RichText::new(title)
-                                        .size(17.0)
-                                        .variation(b"wght", 500.0)
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    RichText::new(match snapshot.discovery.phase() {
-                                        DiscoveryPhase::Stopped => self.text(
-                                            "开启后可发现同一网络的设备",
-                                            "Turn on Nearby to discover devices on your network",
-                                        ),
-                                        DiscoveryPhase::Failed => self.text(
-                                            "查看上方提示，恢复后重新开启附近设备",
-                                            "Check the notice above, then turn on Nearby again",
-                                        ),
-                                        DiscoveryPhase::Starting => {
-                                            self.text("请稍候", "Please wait")
-                                        }
-                                        _ => self.text(
-                                            "在同一网络的其他设备上打开 MoQCast",
-                                            "Open MoQCast on another device on this network",
-                                        ),
-                                    })
-                                    .size(13.0)
-                                    .color(p.muted),
-                                );
-                            });
-                        }
-                        let display_ids = nearby_display_ids(snapshot);
-                        for (id, peer) in &snapshot.peers {
-                            let _ = peer;
-                            let availability = screen_availability(id, &snapshot.remote_screens);
-                            let path = crate::contract::screen_path(id);
-                            let owned = snapshot.media_owner == Some(MediaOwner::Watch)
-                                && snapshot.media_peer.as_deref() == Some(id.as_str());
-                            let current = owned && snapshot.media.phase() == MediaPhase::Watching;
-                            let (tone, status) = peer_status(
-                                availability,
-                                owned.then_some(snapshot.media.phase()),
+        let list_height = (height - inset).max(40.0);
+        card.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_min_height(list_height);
+            ui.spacing_mut().item_spacing.y = 0.0;
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+            egui::ScrollArea::vertical()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .id_salt("s2-nearby-list")
+                .max_height(list_height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if snapshot.peers.is_empty() {
+                        // The wide shell leaves less height at the minimum window size.
+                        ui.add_space(((list_height - 98.0) / 2.0).max(0.0));
+                        ui.vertical_centered(|ui| {
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(56.0, 42.0), Sense::hover());
+                            let (tone, _) = discovery_status(
+                                snapshot,
+                                self.nearby_action_pending.map(|pending| pending.action),
                                 self.locale,
                             );
-                            let name = device_name(id, &display_ids, self.locale);
-                            let code = display_ids.code(id);
-                            let subtitle = if compact {
-                                status.to_owned()
-                            } else {
-                                peer_list_subtitle(self.locale, &code)
-                            };
-                            let response = moqcast_ui::v2::nearby_row(
-                                ui,
-                                moqcast_ui::v2::NearbyRow {
-                                    id: egui::Id::new(id),
-                                    name: &name,
-                                    subtitle: &subtitle,
-                                    status,
-                                    tone,
-                                    current,
-                                    watch_label: if owned {
-                                        self.text("返回播放", "Return")
-                                    } else {
-                                        self.text("观看", "Watch")
-                                    },
-                                    watch_enabled: owned
-                                        || (self.nearby_action_pending.is_none()
-                                            && self.relay_ui.watch_pending.is_none()
-                                            && !self.picker_pending
-                                            && snapshot.can_watch(id, &path)),
-                                    details_label: self.text("设备详情", "Device details"),
-                                    compact,
-                                },
-                            );
-                            if response.details {
-                                self.detail_peer = Some(id.clone());
-                            }
-                            if response.watch {
-                                if owned {
-                                    self.page = Page::Watch;
-                                } else if let Some(intent) =
-                                    self.nearby_watch_intent(snapshot, id.clone(), path)
-                                {
-                                    self.request_media(intent, snapshot);
+                            monitor(ui, rect, tone.color(p));
+                            let title = match snapshot.discovery.phase() {
+                                DiscoveryPhase::Stopped => {
+                                    self.text("附近设备已关闭", "Nearby is off")
                                 }
+                                DiscoveryPhase::Failed => {
+                                    self.text("暂时无法搜索设备", "Device discovery unavailable")
+                                }
+                                DiscoveryPhase::Starting => {
+                                    self.text("正在开启附近设备", "Starting Nearby")
+                                }
+                                _ => self.text("暂无附近设备", "No nearby devices"),
+                            };
+                            ui.label(
+                                RichText::new(title)
+                                    .size(17.0)
+                                    .variation(b"wght", 500.0)
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                RichText::new(match snapshot.discovery.phase() {
+                                    DiscoveryPhase::Stopped => self.text(
+                                        "开启后可发现同一网络的设备",
+                                        "Turn on Nearby to discover devices on your network",
+                                    ),
+                                    DiscoveryPhase::Failed => self.text(
+                                        "查看上方提示，恢复后重新开启附近设备",
+                                        "Check the notice above, then turn on Nearby again",
+                                    ),
+                                    DiscoveryPhase::Starting => self.text("请稍候", "Please wait"),
+                                    _ => self.text(
+                                        "在同一网络的其他设备上打开 MoQCast",
+                                        "Open MoQCast on another device on this network",
+                                    ),
+                                })
+                                .size(13.0)
+                                .color(p.muted),
+                            );
+                        });
+                    }
+                    let display_ids = nearby_display_ids(snapshot);
+                    let mut rows = moqcast_ui::v2::NearbyList::default();
+                    for (id, peer) in &snapshot.peers {
+                        let _ = peer;
+                        let availability = screen_availability(id, &snapshot.remote_screens);
+                        let path = crate::contract::screen_path(id);
+                        let owned = snapshot.media_owner == Some(MediaOwner::Watch)
+                            && snapshot.media_peer.as_deref() == Some(id.as_str());
+                        let current = owned && snapshot.media.phase() == MediaPhase::Watching;
+                        let (tone, status) = peer_status(
+                            availability,
+                            owned.then_some(snapshot.media.phase()),
+                            self.locale,
+                        );
+                        let name = device_name(id, &display_ids, self.locale);
+                        let code = display_ids.code(id);
+                        let subtitle = if compact {
+                            status.to_owned()
+                        } else {
+                            peer_list_subtitle(self.locale, &code)
+                        };
+                        let response = rows.row(
+                            ui,
+                            moqcast_ui::v2::NearbyRow {
+                                id: egui::Id::new(id),
+                                name: &name,
+                                subtitle: &subtitle,
+                                status,
+                                tone,
+                                current,
+                                watch_label: if owned {
+                                    self.text("返回播放", "Return")
+                                } else {
+                                    self.text("观看", "Watch")
+                                },
+                                watch_enabled: owned
+                                    || (self.nearby_action_pending.is_none()
+                                        && self.relay_ui.watch_pending.is_none()
+                                        && !self.picker_pending
+                                        && snapshot.can_watch(id, &path)),
+                                details_label: self.text("设备详情", "Device details"),
+                                compact,
+                            },
+                        );
+                        if response.details {
+                            self.detail_peer = Some(id.clone());
+                        }
+                        if response.watch {
+                            if owned {
+                                self.page = Page::Watch;
+                            } else if let Some(intent) =
+                                self.nearby_watch_intent(snapshot, id.clone(), path)
+                            {
+                                self.request_media(intent, snapshot);
                             }
                         }
-                    });
-            });
+                    }
+                });
+        });
     }
 
     fn s2_settings(&mut self, ui: &mut egui::Ui) {

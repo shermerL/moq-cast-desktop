@@ -86,6 +86,10 @@ for size in 16 24 32 48 64 128 256 512; do
 done
 install -Dm644 assets/fonts/LICENSE-NOTO \
     "$APPDIR/usr/share/licenses/moqcast/Noto-Sans-CJK-OFL.txt"
+for license in LICENSE-MIT LICENSE-APACHE; do
+    install -Dm644 "$LINUX_DIR/../shared/vendor/moq-tokio/$license" \
+        "$APPDIR/usr/share/licenses/moqcast/moq-tokio-$license.txt"
+done
 install -Dm644 vendor/moq-video/LICENSE-APACHE \
     "$APPDIR/usr/share/licenses/moqcast/moq-video-LICENSE-APACHE.txt"
 install -Dm644 vendor/moq-video/LICENSE-MIT \
@@ -94,6 +98,7 @@ install -Dm644 vendor/libspa/LICENSE \
     "$APPDIR/usr/share/licenses/moqcast/libspa-LICENSE.txt"
 
 cp "$LINUX_DIR"/../shared/software-codecs/licenses/*.txt "$APPDIR/usr/share/licenses/moqcast/"
+cp "$LINUX_DIR/../shared/licenses/mdns-avcaps-MIT.txt" "$APPDIR/usr/share/licenses/moqcast/"
 
 ldd "$APPDIR/usr/bin/moq-cast-desktop" >"$APPDIR/usr/share/doc/moqcast/linked-libraries.txt"
 ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 LDAI_OUTPUT="$APPIMAGE" "$LINUXDEPLOY" \

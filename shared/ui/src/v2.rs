@@ -4,9 +4,14 @@ use egui::{Color32, Context, Frame, Margin, Response, RichText, Stroke, Ui, Vec2
 
 pub mod codecs;
 mod form;
+pub mod peer_details;
 pub use form::{
     TextField, disclosure, disclosure_with_badge, home_header, search_field, segmented, select,
     select_with_width, switch, switch_with_label,
+};
+pub use peer_details::{
+    BandwidthEstimates, CapabilityCell, PeerCapabilities, PeerDetails, PeerDetailsModal,
+    PeerDetailsState, PeerNotice, peer_details_modal,
 };
 
 /// Semantic colors for the S2 desktop shell.
@@ -301,20 +306,35 @@ pub struct Action<'a> {
     pub tone: ActionTone,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActionPlacement {
+    Standard,
+    RelayConnect,
+    NearbyWatch,
+}
+
 impl Action<'_> {
     /// Renders an action using the active S2 theme.
     pub fn show(self, ui: &mut Ui) -> Response {
-        self.paint(ui, None)
+        self.paint(ui, ActionPlacement::Standard)
     }
 
     /// Renders the Relay Connect button with a 36pt outer frame inside a 40pt hit target.
     pub fn show_relay_connect(self, ui: &mut Ui) -> Response {
-        self.paint(ui, Some(36.0))
+        self.paint(ui, ActionPlacement::RelayConnect)
     }
 
-    fn paint(self, ui: &mut Ui, visual_height: Option<f32>) -> Response {
+    fn paint(self, ui: &mut Ui, placement: ActionPlacement) -> Response {
         let p = Palette::for_ui(ui);
+        let enabled = self.enabled && ui.is_enabled();
+        let watch = placement == ActionPlacement::NearbyWatch;
         let (foreground, fill, border, focus_ring) = match self.tone {
+            _ if watch && !enabled => (
+                p.muted,
+                p.surface.lerp_to_gamma(p.muted, 0.09),
+                p.border,
+                p.accent,
+            ),
             ActionTone::Accent => (p.accent, p.surface, p.accent, p.accent),
             ActionTone::Primary => (p.accent, p.soft, p.accent, p.accent),
             ActionTone::Neutral => (p.text, p.hover, p.neutral_border(), p.accent),
@@ -324,7 +344,9 @@ impl Action<'_> {
             action_width(ui, self.label, self.size.x.max(40.0)),
             self.size.y.max(40.0),
         );
-        let enabled = self.enabled && ui.is_enabled();
+        if watch && !enabled {
+            ui.visuals_mut().disabled_alpha = 1.0;
+        }
         ui.add_enabled_ui(self.enabled, |ui| {
             let sense = if enabled {
                 egui::Sense::click()
@@ -332,11 +354,10 @@ impl Action<'_> {
                 egui::Sense::hover()
             };
             let (hit_rect, response) = ui.allocate_exact_size(hit_size, sense);
-            let visual_rect = match visual_height {
-                Some(height) if height < hit_rect.height() => {
-                    hit_rect.shrink2(egui::vec2(0.0, (hit_rect.height() - height) * 0.5))
-                }
-                _ => hit_rect,
+            let visual_rect = if placement == ActionPlacement::RelayConnect {
+                hit_rect.shrink2(egui::vec2(0.0, (hit_rect.height() - 36.0) * 0.5))
+            } else {
+                hit_rect
             };
             let hovered = enabled && response.hovered();
             let pressed = enabled && response.is_pointer_button_down_on();
@@ -363,6 +384,11 @@ impl Action<'_> {
                     egui::StrokeKind::Outside,
                 );
             }
+            let foreground = if watch && (hovered || pressed) {
+                p.text
+            } else {
+                foreground
+            };
             let max_text_width =
                 (visual_rect.width() - 2.0 * ui.spacing().button_padding.x).max(1.0);
             let galley = egui::WidgetText::from(action_text(self.label, foreground)).into_galley(
@@ -510,7 +536,8 @@ struct RowRects {
 }
 
 fn row_rects(row: egui::Rect, compact: bool, action_width: f32) -> RowRects {
-    let gap = if compact { 12.0 } else { 24.0 };
+    let gap = if compact { 12.0 } else { 16.0 };
+    let row = row.shrink2(egui::vec2(f32::from(row_padding(compact)), 0.0));
     let details = egui::Rect::from_center_size(
         egui::pos2(row.right() - 20.0, row.center().y),
         egui::vec2(40.0, 40.0),
@@ -522,7 +549,7 @@ fn row_rects(row: egui::Rect, compact: bool, action_width: f32) -> RowRects {
     );
     let status = egui::Rect::from_min_max(
         egui::pos2(
-            watch.left() - gap - if compact { 0.0 } else { 128.0 },
+            watch.left() - gap - if compact { 0.0 } else { 176.0 },
             row.top(),
         ),
         egui::pos2(watch.left() - gap, row.bottom()),
@@ -557,160 +584,207 @@ fn label_at(ui: &mut Ui, rect: egui::Rect, label: egui::Label) -> Response {
     .inner
 }
 
-/// Renders an accessible, bounded row without changing the source-picker list API.
+fn row_padding(compact: bool) -> i8 {
+    if compact { 12 } else { 16 }
+}
+
+/// Draws a single device outside a list.
 pub fn nearby_row(ui: &mut Ui, spec: NearbyRow<'_>) -> RowResponse {
-    let p = Palette::for_ui(ui);
-    let mut actions = RowResponse::default();
-    let subtitle = if spec.compact {
-        spec.status
-    } else {
-        spec.subtitle
-    };
-    ui.push_id(spec.id, |ui| {
-        let (row, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), if spec.compact { 76.0 } else { 88.0 }),
-            egui::Sense::hover(),
-        );
-        let rects = row_rects(row, spec.compact, action_width(ui, spec.watch_label, 0.0));
-        if spec.current {
-            ui.painter().rect_filled(row.shrink(2.0), 6, p.soft);
-        }
-        ui.painter().line_segment(
-            [row.left_bottom(), row.right_bottom()],
-            Stroke::new(1.0, p.border),
-        );
-        let response = ui.interact(
-            rects.identity,
-            ui.id().with("identity"),
-            egui::Sense::click(),
-        );
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                format!("{}: {}", spec.details_label, spec.name),
-            )
-        });
-        if response.enabled() && (response.hovered() || response.is_pointer_button_down_on()) {
-            let amount = if response.is_pointer_button_down_on() {
-                0.28
+    NearbyList::default().row(ui, spec)
+}
+
+/// Per-pass layout for the visible rows of one Nearby list.
+#[derive(Default)]
+pub struct NearbyList {
+    previous_plain_bottom: Option<f32>,
+}
+
+impl NearbyList {
+    /// Height of one device, including its vertical padding.
+    pub const ROW_HEIGHT: f32 = 74.0;
+
+    /// The card and row padding together match the local device card horizontally.
+    pub fn margin(compact: bool) -> Margin {
+        let inset = if compact { 18 } else { 24 };
+        Margin::symmetric(inset - row_padding(compact), 8)
+    }
+
+    /// Draws a device, separating adjacent plain rows without outlining highlights.
+    pub fn row(&mut self, ui: &mut Ui, spec: NearbyRow<'_>) -> RowResponse {
+        let p = Palette::for_ui(ui);
+        let mut actions = RowResponse::default();
+        let subtitle = if spec.compact {
+            spec.status
+        } else {
+            spec.subtitle
+        };
+        ui.push_id(spec.id, |ui| {
+            let (row, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), Self::ROW_HEIGHT),
+                egui::Sense::hover(),
+            );
+            let rects = row_rects(row, spec.compact, action_width(ui, spec.watch_label, 0.0));
+            let response = ui.interact(
+                rects.identity,
+                ui.id().with("identity"),
+                egui::Sense::click(),
+            );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::WidgetType::Button,
+                    true,
+                    format!("{}: {}", spec.details_label, spec.name),
+                )
+            });
+            let name_left = rects.identity.left() + if spec.compact { 52.0 } else { 58.0 };
+            let hovered = ui.is_enabled()
+                && ui.rect_contains_pointer(row)
+                && (spec.watch_enabled || !ui.rect_contains_pointer(rects.watch));
+            let fill = if response.is_pointer_button_down_on() {
+                Some(p.surface.lerp_to_gamma(p.accent, 0.14))
+            } else if spec.current && hovered {
+                Some(p.soft.lerp_to_gamma(p.accent, 0.06))
+            } else if spec.current {
+                Some(p.soft)
+            } else if hovered {
+                Some(p.hover)
             } else {
-                0.18
+                None
             };
-            ui.painter().rect_filled(
-                rects.identity.shrink(3.0),
-                6,
-                p.surface.lerp_to_gamma(p.accent, amount),
-            );
-        }
-        if response.has_focus() {
-            ui.painter().rect_stroke(
-                rects.identity.shrink(2.0),
-                6,
-                Stroke::new(2.0, p.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        actions.details = response.clicked();
-        if response.has_focus() {
-            response.scroll_to_me(None);
-        }
-        monitor(
-            ui,
-            egui::Rect::from_center_size(
-                egui::pos2(row.left() + 16.0, row.center().y),
-                egui::vec2(32.0, 40.0),
-            ),
-            p.muted,
-        );
-        let name_rect = egui::Rect::from_min_max(
-            egui::pos2(row.left() + 56.0, row.center().y - 25.0),
-            egui::pos2(rects.identity.right() - 4.0, row.center().y + 2.0),
-        );
-        label_at(
-            ui,
-            name_rect,
-            egui::Label::new(
-                RichText::new(spec.name)
-                    .size(17.0)
-                    .variation(b"wght", 600.0),
-            )
-            .selectable(false)
-            .truncate()
-            .halign(egui::Align::Min),
-        );
-        let subtitle_rect = egui::Rect::from_min_max(
-            egui::pos2(name_rect.left(), row.center().y + 5.0),
-            egui::pos2(name_rect.right(), row.center().y + 25.0),
-        );
-        label_at(
-            ui,
-            subtitle_rect,
-            egui::Label::new(RichText::new(subtitle).size(13.0).color(if spec.compact {
-                spec.tone.color(p)
-            } else {
-                p.muted
-            }))
-            .selectable(false)
-            .truncate()
-            .halign(egui::Align::Min),
-        );
-        response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{}\n{}", spec.name, subtitle));
-        if !spec.compact {
-            if spec.tone == StatusTone::Busy {
-                ui.scope_builder(
-                    egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
-                        egui::pos2(rects.status.left(), row.center().y - 6.0),
-                        egui::vec2(12.0, 12.0),
-                    )),
-                    |ui| spec.tone.indicator(ui),
+            if let Some(fill) = fill {
+                ui.painter()
+                    .rect_filled(row.shrink2(egui::vec2(0.0, 2.0)), 8, fill);
+            } else if let Some(bottom) = self.previous_plain_bottom {
+                ui.painter().hline(
+                    name_left..=rects.details.right(),
+                    (bottom + row.top()) * 0.5,
+                    Stroke::new(1.0, p.border),
                 );
             }
-            let mut status_rect = rects.status;
-            if spec.tone == StatusTone::Busy {
-                status_rect.min.x += 18.0;
+            self.previous_plain_bottom = fill.is_none().then_some(row.bottom());
+            if response.has_focus() {
+                ui.painter().rect_stroke(
+                    rects.identity.expand2(egui::vec2(4.0, -5.0)),
+                    6,
+                    Stroke::new(2.0, p.accent),
+                    egui::StrokeKind::Inside,
+                );
             }
+            actions.details = response.clicked();
+            if response.has_focus() {
+                response.scroll_to_me(None);
+            }
+            monitor(
+                ui,
+                egui::Rect::from_center_size(
+                    egui::pos2(rects.identity.left() + 20.0, row.center().y),
+                    egui::vec2(36.0, 44.0),
+                ),
+                p.muted,
+            );
+            let name_rect = egui::Rect::from_min_max(
+                egui::pos2(name_left, row.center().y - 25.0),
+                egui::pos2(rects.identity.right() - 4.0, row.center().y + 2.0),
+            );
             label_at(
                 ui,
-                status_rect,
+                name_rect,
                 egui::Label::new(
-                    RichText::new(spec.status)
-                        .size(15.0)
-                        .color(spec.tone.color(p)),
+                    RichText::new(spec.name)
+                        .size(17.0)
+                        .variation(b"wght", 600.0),
                 )
                 .selectable(false)
                 .truncate()
                 .halign(egui::Align::Min),
             );
-        }
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rects.watch), |ui| {
-            let response = Action {
-                label: spec.watch_label,
-                size: rects.watch.size(),
-                enabled: spec.watch_enabled,
-                tone: ActionTone::Primary,
+            let subtitle_rect = egui::Rect::from_min_max(
+                egui::pos2(name_rect.left(), row.center().y + 5.0),
+                egui::pos2(name_rect.right(), row.center().y + 25.0),
+            );
+            label_at(
+                ui,
+                subtitle_rect,
+                egui::Label::new(RichText::new(subtitle).size(13.0).color(if spec.compact {
+                    spec.tone.color(p)
+                } else {
+                    p.muted
+                }))
+                .selectable(false)
+                .truncate()
+                .halign(egui::Align::Min),
+            );
+            response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{}\n{}", spec.name, subtitle));
+            if !spec.compact {
+                let busy = spec.tone == StatusTone::Busy;
+                let mut status_rect = rects.status;
+                if busy {
+                    status_rect.min.x += 18.0;
+                }
+                let status = ui
+                    .scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(status_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(spec.status)
+                                        .size(15.0)
+                                        .color(spec.tone.color(p)),
+                                )
+                                .selectable(false)
+                                .truncate()
+                                .halign(egui::Align::Max),
+                            )
+                        },
+                    )
+                    .inner;
+                if busy {
+                    ui.scope_builder(
+                        egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+                            egui::pos2(status.rect.left() - 18.0, row.center().y - 6.0),
+                            egui::vec2(12.0, 12.0),
+                        )),
+                        |ui| spec.tone.indicator(ui),
+                    );
+                }
             }
-            .show(ui);
-            if response.has_focus() {
-                response.scroll_to_me(None);
-            }
-            actions.watch = response.clicked();
-        });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rects.details), |ui| {
-            let response = icon_button(ui, Icon::Information, spec.details_label);
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, spec.details_label)
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rects.watch), |ui| {
+                let response = Action {
+                    label: spec.watch_label,
+                    size: rects.watch.size(),
+                    enabled: spec.watch_enabled,
+                    tone: ActionTone::Primary,
+                }
+                .paint(ui, ActionPlacement::NearbyWatch);
+                if response.has_focus() {
+                    response.scroll_to_me(None);
+                }
+                actions.watch = response.clicked();
             });
-            if response.has_focus() {
-                response.scroll_to_me(None);
-            }
-            actions.details |= response.clicked();
-            response.on_hover_text(spec.details_label);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rects.details), |ui| {
+                let response = toolbar_icon_button(
+                    ui,
+                    Icon::Information,
+                    spec.details_label,
+                    rects.details.width(),
+                    Palette {
+                        hover: p.surface.lerp_to_gamma(p.accent, 0.14),
+                        ..p
+                    },
+                    false,
+                );
+                if response.has_focus() {
+                    response.scroll_to_me(None);
+                }
+                actions.details |= response.clicked();
+            });
         });
-    });
-    actions
+        actions
+    }
 }
 
 #[cfg(test)]
@@ -973,7 +1047,7 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(
                     width.min(1240.0) - 2.0 * f32::from(m.inset) - card_padding,
-                    88.0,
+                    NearbyList::ROW_HEIGHT,
                 ),
             );
             let r = row_rects(row, m.compact, 128.0);
@@ -983,6 +1057,121 @@ mod tests {
             assert!(row.contains_rect(r.watch));
             assert!(row.contains_rect(r.details));
             assert!(r.details.height() >= 40.0);
+        }
+    }
+
+    #[test]
+    fn nearby_highlights_span_the_row_and_separators_only_join_plain_rows() {
+        for dark in [false, true] {
+            let ctx = Context::default();
+            install(&ctx);
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            let palette = Palette::new(dark);
+            let render = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(740.0, 400.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |root| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(root, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let mut list = NearbyList::default();
+                                for row in 0..4 {
+                                    list.row(
+                                        ui,
+                                        NearbyRow {
+                                            id: egui::Id::new(row),
+                                            name: "Device",
+                                            subtitle: "Device ID",
+                                            status: if row == 2 {
+                                                "Watching"
+                                            } else {
+                                                "Not sharing"
+                                            },
+                                            tone: StatusTone::Neutral,
+                                            current: row == 2,
+                                            watch_label: "Watch",
+                                            watch_enabled: false,
+                                            details_label: "Details",
+                                            compact: false,
+                                        },
+                                    );
+                                }
+                            });
+                    },
+                );
+                output.textures_delta.clear();
+                output
+            };
+            let rest = render(vec![]);
+            let watch_center = row_rects(
+                egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(740.0, NearbyList::ROW_HEIGHT),
+                ),
+                false,
+                128.0,
+            )
+            .watch
+            .center();
+            let disabled_text = rest
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Watch" => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(disabled_text.distance(watch_center) <= 1.0);
+            let dividers = |out: &egui::FullOutput| {
+                out.shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::LineSegment { points, .. }
+                            if points[1].x - points[0].x > 500.0 =>
+                        {
+                            Some(*points)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                dividers(&rest),
+                [[egui::pos2(74.0, 74.0), egui::pos2(724.0, 74.0)]]
+            );
+            let highlighted = |out: &egui::FullOutput, color| {
+                out.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Rect(r) if r.fill == color && r.rect.width() == 740.0)
+            })
+            };
+            assert!(highlighted(&rest, palette.soft));
+            let disabled = render(vec![egui::Event::PointerMoved(watch_center)]);
+            assert!(!highlighted(&disabled, palette.hover));
+            assert_eq!(dividers(&disabled), dividers(&rest));
+            for x in [110.0, 705.0] {
+                let hover = render(vec![egui::Event::PointerMoved(egui::pos2(x, 44.0))]);
+                assert!(highlighted(&hover, palette.hover));
+                assert!(highlighted(&hover, palette.soft));
+                assert!(dividers(&hover).is_empty());
+                assert_eq!(
+                    hover.platform_output.cursor_icon,
+                    egui::CursorIcon::PointingHand
+                );
+            }
         }
     }
 
@@ -3056,26 +3245,7 @@ pub fn connection_estimates(
     recv_bps: Option<u64>,
     locale: crate::PlayerInfoLocale,
 ) {
-    let chinese = matches!(locale, crate::PlayerInfoLocale::Chinese);
-    let format = |rate: Option<u64>| match rate {
-        Some(rate) => format!("{:.2} Mbps", rate as f64 / 1_000_000.0),
-        None => if chinese { "不可用" } else { "Unavailable" }.to_owned(),
-    };
-    ui.separator();
-    ui.label(if chinese { "连接带宽估计" } else { "Connection bandwidth estimate" })
-        .on_hover_text(if chinese { "本机发送与对端报告的接收方向估计。不是测速结果或剩余可用带宽；未关联的入站连接不显示。" } else { "Local send estimate and peer-reported receive estimate. Not a speed test or spare capacity; unattributed inbound connections are not shown." });
-    ui.label(format!(
-        "{}: {}",
-        if chinese { "发送" } else { "Send" },
-        format(send_bps)
-    ));
-    ui.label(format!(
-        "{}: {}",
-        if chinese { "接收" } else { "Receive" },
-        format(recv_bps)
-    ));
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(1));
+    peer_details::show_bandwidth(ui, BandwidthEstimates { send_bps, recv_bps }, locale);
 }
 
 mod watch;

@@ -11,11 +11,15 @@ members = [".", "vendor/moq-video"]
 default-members = ["."]
 exclude = ["vendor/libspa"]
 
+[patch."https://github.com/moq-dev/moq"]
+moq-tokio = { path = "../shared/vendor/moq-tokio" }
+
 [patch.crates-io]
 mdns-sd = { path = "../shared/vendor/mdns-sd" }
 libspa = { path = "vendor/libspa" }
 
 [dependencies]
+mdns-avcaps = "=0.1.0-rc.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.151"
 uuid = { version = "=1.27.0", features = ["v4"] }
@@ -43,6 +47,7 @@ moq-video = { path = "vendor/moq-video", default-features = false, features = ["
 pipewire = "0.10"
 
 [dev-dependencies]
+mdns-sd = "0.22"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["macros", "test-util"] }
 zip = { version = "8.6.0", default-features = false }

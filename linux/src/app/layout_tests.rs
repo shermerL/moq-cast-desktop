@@ -180,6 +180,7 @@ fn nearby_identity_is_visible_without_opening_details() {
     snapshot.peers.insert(
         "remote-peer".into(),
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             name: "Remote device".into(),
             endpoints: vec![],
@@ -248,6 +249,7 @@ fn nearby_highlights_only_playing_not_preparing_or_stopping() {
         s.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 name: "Computer".into(),
                 endpoints: vec![],
@@ -329,6 +331,7 @@ fn check_pending_off(page: Page) {
         s.peers.insert(
             "peer".into(),
             PeerSnapshot {
+                capabilities: None,
                 bandwidth: Default::default(),
                 name: "Computer".into(),
                 endpoints: vec![],
@@ -861,6 +864,7 @@ fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids()
     s.peers.insert(
         "aaaa00000012ab34".into(),
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             name: "aaaa00000012ab34".into(),
             endpoints: vec![],
@@ -875,6 +879,7 @@ fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids()
     s.peers.insert(
         "cccc00000099ff00".into(),
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             name: "会议室电脑".into(),
             endpoints: vec![],
@@ -967,6 +972,7 @@ fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids()
     s.peers.insert(
         "bbbb0000007c2a91".into(),
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             name: "bbbb0000007c2a91".into(),
             endpoints: vec![],

@@ -14,6 +14,7 @@ moqcast-build-provenance = { path = "../shared/build-provenance" }
 winresource = "=0.1.31"
 
 [dependencies]
+mdns-avcaps = "=0.1.0-rc.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.151"
 uuid = { version = "=1.26.0", features = ["v4"] }
@@ -60,6 +61,7 @@ moq-audio = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf368
 moq-video = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false, features = ["capture"] }
 
 [dev-dependencies]
+mdns-sd = "0.22"
 hang = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
 moq-mux = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
 tempfile = "3.27.0"
@@ -70,6 +72,7 @@ toml_edit = { version = "0.25.13", default-features = false, features = ["parse"
 mdns-sd = { path = "../shared/vendor/mdns-sd" }
 
 [patch."https://github.com/moq-dev/moq"]
+moq-tokio = { path = "../shared/vendor/moq-tokio" }
 moq-video = { path = "../linux/vendor/moq-video" }
 
 [features]

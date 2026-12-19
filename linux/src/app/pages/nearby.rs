@@ -74,9 +74,10 @@ pub(in crate::app) fn show(
     });
     ui.add_space(12.0);
     p.card()
-        .inner_margin(egui::Margin::symmetric(if compact { 18 } else { 24 }, 18))
+        .inner_margin(v2::NearbyList::margin(compact))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             egui::ScrollArea::vertical()
                 .id_salt("v2-nearby-list")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
@@ -99,6 +100,8 @@ pub(in crate::app) fn show(
                         });
                         ui.add_space(24.0);
                     }
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut rows = v2::NearbyList::default();
                     for (id, peer) in visible_peers {
                         let current = owns_playback(snapshot, id);
                         let (tone, status) = peer_status(snapshot, id, peer, locale);
@@ -115,7 +118,7 @@ pub(in crate::app) fn show(
                         } else {
                             status.to_owned()
                         };
-                        let response = v2::nearby_row(
+                        let response = rows.row(
                             ui,
                             v2::NearbyRow {
                                 id: egui::Id::new(("v2-peer", id)),
@@ -137,7 +140,6 @@ pub(in crate::app) fn show(
                         if response.watch {
                             result = Some(NearbyAction::Watch(id.clone()));
                         }
-                        ui.add_space(8.0);
                     }
                 });
         });
@@ -152,6 +154,7 @@ mod tests {
 
     fn peer() -> PeerSnapshot {
         PeerSnapshot {
+            capabilities: None,
             bandwidth: Default::default(),
             name: "Computer".into(),
             endpoints: vec![],
