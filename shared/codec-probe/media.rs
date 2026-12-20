@@ -309,3 +309,44 @@ pub(crate) fn check(
         Err(e) => Outcome::Interrupted(Interruption::Incomplete(format!("{e:#}"))),
     }
 }
+
+#[cfg(all(test, target_os = "windows", feature = "software-codecs"))]
+#[test]
+fn windows_auto_prefers_media_foundation_for_vp9_and_av1() -> Result<()> {
+    let native = decode::Backend::Named("mediafoundation".into());
+    assert!(!decode::is_integrated(decode::Codec::Vp8, &native));
+    for (format, fallback) in [(VideoFormat::Vp9, "vpx"), (VideoFormat::Av1, "libaom")] {
+        assert!(decode::is_integrated(format.decoder_codec(), &native));
+        let software = decode_vector(format, decode::Backend::Software)?;
+        assert_eq!(software.backend, fallback);
+        assert_eq!(software.execution, Some(Execution::Software));
+
+        let (_, _, codec) = vectors::vector(format);
+        let catalog = hang::catalog::VideoConfig::new(codec.parse::<hang::catalog::VideoCodec>()?);
+        let mut options = decode::Config::new();
+        options.backend = decode::Backend::Hardware;
+        let expected = match decode::Decoder::new(&catalog, &options) {
+            Ok(decoder) => {
+                assert_eq!(decoder.name(), "mediafoundation");
+                "mediafoundation"
+            }
+            Err(moq_video::Error::NoDecoder(_)) => fallback,
+            Err(error) => return Err(error.into()),
+        };
+        options.backend = decode::Backend::Auto;
+        let automatic = decode::Decoder::new(&catalog, &options)?;
+        assert_eq!(automatic.name(), expected);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "windows", feature = "software-codecs"))]
+#[test]
+#[ignore = "requires working D3D11 decoders for both VP9 and AV1"]
+fn media_foundation_decodes_vp9_and_av1_reference_pictures() -> Result<()> {
+    for format in [VideoFormat::Vp9, VideoFormat::Av1] {
+        let native = decode_vector(format, decode::Backend::Hardware)?;
+        assert_eq!(native.backend, "mediafoundation");
+    }
+    Ok(())
+}

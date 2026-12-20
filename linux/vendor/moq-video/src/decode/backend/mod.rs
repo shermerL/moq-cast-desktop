@@ -9,11 +9,9 @@
 //! [`open`] picks the best backend for a [`Codec`] and [`Config`], trying
 //! hardware candidates (platform-gated: VideoToolbox on macOS and iOS, Media Foundation
 //! / DXVA on Windows, MediaCodec on Android, NVDEC, VAAPI, then V4L2 on Linux) before
-//! the software decoders this build enables (OpenH264 for H.264, libvpx for VP8
-//! and VP9), exactly like the encode side. Only backends that support the
-//! requested codec are considered: there is no software H.265 or AV1 decoder, so
-//! those tracks have no fallback below the hardware path. VP8 / VP9 backends
-//! take one coded frame per call.
+//! the software decoders this build enables (OpenH264 for H.264, libaom for
+//! AV1 and libvpx for VP8 and VP9). H.265 has no software fallback. VP8 / VP9
+//! backends take one coded frame per call.
 //!
 //! A backend that fails to open either refuses the [`Stream`] or faults. A
 //! refusal is [`Error::UnsupportedCodec`]: the device answered that it cannot
@@ -266,7 +264,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(target_os = "windows")]
 	Candidate {
 		name: mediafoundation::NAME,
-		supports: |c| matches!(c, Codec::H264 | Codec::H265),
+		supports: |c| mediafoundation::input_subtype(c).is_some(),
 		open: mediafoundation::MediaFoundation::open,
 		drives: Drives::Own,
 	},

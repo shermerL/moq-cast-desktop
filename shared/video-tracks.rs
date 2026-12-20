@@ -407,16 +407,19 @@ mod tests {
         check_software_retry("av01.0.04M.08", "libaom");
     }
 
-    #[cfg(all(
-        feature = "software-codecs",
-        any(target_os = "macos", target_os = "windows")
-    ))]
+    #[cfg(all(feature = "software-codecs", target_os = "windows"))]
+    #[test]
+    fn media_foundation_startup_failure_retries_vp9_and_av1_in_software_once() {
+        check_software_retry("vp09.00.40.08", "vpx");
+        check_software_retry("av01.0.08M.08", "libaom");
+    }
+
+    #[cfg(all(feature = "software-codecs", target_os = "macos"))]
     #[test]
     fn av1_software_startup_failure_does_not_retry_the_same_decoder() {
         use moq_video::decode;
 
         let screen = VideoConfig::new("av01.0.04M.08".parse::<VideoCodec>().unwrap());
-        // This SDK has no AV1 candidate for VideoToolbox or Media Foundation.
         assert!(!decode::is_integrated(
             decode::Codec::Av1,
             &decode::Backend::Hardware

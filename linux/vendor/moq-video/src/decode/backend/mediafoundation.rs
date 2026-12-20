@@ -1,18 +1,12 @@
-//! Hardware H.264 / H.265 decode backend via the Media Foundation decoder MFT +
-//! DXVA.
+//! Media Foundation decoding through a synchronous MFT with a D3D11 device
+//! manager. Enumerating only hardware MFTs would miss decoders that use DXVA
+//! through the manager. A texture proves GPU residency, not where the codec ran.
 //!
-//! The inverse of the encode Media Foundation backend, and the Windows
-//! counterpart to the VideoToolbox decode backend. Unlike encoders, the
-//! GPU vendors (NVIDIA especially) don't ship standalone async hardware decoder
-//! MFTs; the portable hardware path is the Microsoft decoder MFT driven
-//! synchronously with a Direct3D11 device manager bound to it, which routes the
-//! actual decode to DXVA (NVDEC / Intel / AMD). We require that device: if it
-//! can't be created (a GPU-less host), `open` fails. H.265 additionally needs an
-//! HEVC decoder MFT present (the inbox HEVC Video Extensions or a vendor MFT);
-//! absent that, `open` fails too. For H.264 the caller then falls back to
-//! openh264; H.265 has no software fallback, so it simply has no decoder.
+//! H.264 and HEVC take Annex-B access units. VP9 takes a coded frame and AV1
+//! takes an OBU temporal unit, both unchanged. For these two formats we require
+//! DXGI output so a system-memory decoder can yield to the software fallback.
 //!
-//! Each Annex-B access unit goes in as an `IMFSample`; decoded NV12 comes back as
+//! Each access unit goes in as an `IMFSample`; decoded NV12 comes back as
 //! a GPU texture, which we blit into one of our own and hand out as
 //! [`Surface::Texture`] so the picture stays on the GPU for a renderer or a
 //! re-encode. It is downloaded to I420 only when a consumer asks. The blit is
@@ -45,7 +39,7 @@ use windows::Win32::Media::MediaFoundation::{
 	MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
 	MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
 	MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoArea,
-	MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+	MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_VP90,
 };
 use windows::core::{GUID, Interface};
 
@@ -71,10 +65,18 @@ const MAX_PENDING: usize = 32;
 /// the range the HEVC decoder guarantees DXVA for (up to 1920x1088).
 const PLACEHOLDER_SIZE: (u32, u32) = (1920, 1080);
 
+pub(super) fn input_subtype(codec: Codec) -> Option<GUID> {
+	match codec {
+		Codec::H264 => Some(MFVideoFormat_H264),
+		Codec::H265 => Some(MFVideoFormat_HEVC),
+		Codec::Av1 => Some(MFVideoFormat_AV1),
+		Codec::Vp9 => Some(MFVideoFormat_VP90),
+		Codec::Vp8 => None,
+	}
+}
+
 pub(crate) struct MediaFoundation {
 	transform: IMFTransform,
-	/// The Media Foundation input subtype (`MFVideoFormat_H264` / `_HEVC`), kept
-	/// for `set_input_type`.
 	input_subtype: GUID,
 	/// The DXVA device backing the decoder; also the device the output textures
 	/// live on, so the I420 download runs on the device that owns them.
@@ -109,21 +111,11 @@ impl MediaFoundation {
 	/// at the stream's native size (callers scale the frames themselves).
 	pub(crate) fn open(stream: &Stream, _config: &Config) -> Result<Box<dyn Backend>, Error> {
 		let codec = stream.codec;
-		let (input_subtype, label) = match codec {
-			Codec::H264 => (MFVideoFormat_H264, "H.264"),
-			Codec::H265 => (MFVideoFormat_HEVC, "H.265"),
-			Codec::Av1 | Codec::Vp8 | Codec::Vp9 => {
-				return Err(Error::codec(anyhow::anyhow!(
-					"Media Foundation {} decode is not wired",
-					codec.label()
-				)));
-			}
-		};
+		let input_subtype = input_subtype(codec).ok_or_else(|| Error::UnsupportedCodec(codec.label().into()))?;
 		let com = ComGuard::new()?;
 		let transform = enumerate_decoder(input_subtype)?;
 
-		// A hardware (DXVA) decode needs a D3D manager; failing here (no GPU) drops
-		// us to the openh264 fallback, keeping this backend hardware-only.
+		// A hardware (DXVA) decode needs a D3D manager.
 		let (device, manager) = create_d3d_device()?;
 		unsafe {
 			transform
@@ -174,11 +166,11 @@ impl MediaFoundation {
 			let _ = backend.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 		}
 
-		tracing::info!(decoder = NAME, codec = label, "opened decoder");
+		tracing::info!(decoder = NAME, codec = codec.label(), "opened decoder");
 		Ok(Box::new(backend))
 	}
 
-	/// Describe the input as the coded format (H.264 / H.265); the MFT parses the
+	/// Describe the input as the coded format; the MFT parses the
 	/// bitstream for the rest (the picture size shows up later on the output type).
 	fn set_input_type(&self) -> Result<(), Error> {
 		let media = unsafe { MFCreateMediaType().map_err(|e| mf_err("create input type", e))? };
@@ -283,7 +275,7 @@ impl MediaFoundation {
 		Ok(())
 	}
 
-	/// Wrap an Annex-B access unit as an input [`IMFSample`] in a fresh
+	/// Wrap one coded access unit as an input [`IMFSample`] in a fresh
 	/// system-memory buffer (the MFT uploads it to the GPU itself).
 	fn build_sample(&self, access_unit: &[u8]) -> Result<IMFSample, Error> {
 		let buffer = memory_buffer(access_unit.len())?;
@@ -411,6 +403,12 @@ impl MediaFoundation {
 		if buffer.cast::<IMFDXGIBuffer>().is_ok() {
 			let texture = Texture::copy_from_sample(&self.device, sample, self.width, self.height)?;
 			return Ok(Surface::Texture(texture));
+		}
+
+		if self.input_subtype == MFVideoFormat_VP90 || self.input_subtype == MFVideoFormat_AV1 {
+			return Err(Error::UnsupportedCodec(
+				"Media Foundation returned no DXGI surface".into(),
+			));
 		}
 
 		// System-memory NV12: prefer the 2D copy (strips per-row stride padding).

@@ -5,14 +5,10 @@
 //! `moq_audio::decode::Consumer`. [`Consumer`] subscribes to a moq-mux video
 //! track and hands back [`Read`] events carrying decoded [`Frame`](crate::Frame)s; a native backend does the work
 //! (VideoToolbox on macOS and iOS, Media Foundation / DXVA on Windows, NVDEC or VAAPI
-//! on Linux, OpenH264 as the optional software fallback for H.264, and libvpx as
-//! the optional software decoder for VP8 and VP9).
+//! on Linux, OpenH264 for H.264, libaom for AV1 and libvpx for VP8 and VP9).
 //!
-//! H.264 and H.265 are supported, symmetric with what [`encode`](crate::encode)
-//! produces. AV1 is decode-only on NVDEC. H.265 and AV1 are hardware-only (no
-//! software fallback). VP8 and VP9 are decode-only and software-only, behind the
-//! `vpx` feature, and only in 8-bit 4:2:0 (VP9 profile 0). Any other codec
-//! yields [`Error::UnsupportedCodec`](crate::Error).
+//! Windows can also decode VP9 and AV1 through Media Foundation. Both formats
+//! require 8-bit 4:2:0 (VP9 profile 0). H.265 has no software fallback.
 
 // Crate-visible so the NVENC encode backend's round-trip test can decode its
 // output with the software decoder (an in-crate, ffmpeg-free encode->decode
