@@ -37,6 +37,9 @@ under `linux/vendor` is shared by macOS, Windows and Linux.
   `EncoderBusy` to the application. Probe success alone does not guarantee
   a live first frame. The player can retry failed H.264 decoder startup
   once in software on the same track.
+- On Windows, Media Foundation also accepts VP9 and AV1. Both require
+  D3D11-backed output. If native startup fails before the first picture,
+  the player can retry the same track once with libvpx or libaom.
 
 ## Upstream code and test inputs
 
@@ -55,8 +58,8 @@ pinned moq-mux crate.
 This migration prioritizes H.264. Linux tests run in an isolated Ubuntu
 environment and Windows targets are cross-checked with MSVC target bindings.
 Hardware parity for other formats and native device behavior need separate
-verification. The shared AV1 startup tests cover NVDEC fallback on Linux
-and direct software startup on macOS and Windows.
+verification. The shared AV1 startup tests cover NVDEC fallback on Linux,
+Media Foundation fallback on Windows and direct software startup on macOS.
 
 The PipeWire modifier test uses a negotiated format with a fixed size and
 frame rate. PipeWire 0.3.48 rejects the ranges in a format offer when

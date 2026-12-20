@@ -10,6 +10,8 @@
 
 系统音频只采集默认 render endpoint 的 WASAPI loopback，不申请或采集麦克风；PCM 被规范化为 48 kHz stereo Opus，并与视频共享 publication Clock。音频采集或编码失败只更新独立音频状态，不结束视频发布。首版安全支持 mono/stereo mix format，多声道输出设备会明确标为不支持而不会按未知 channel mask 静默下混。
 
+观看 VP9（Profile 0）和 AV1 的 8 位 4:2:0 画面时，默认构建优先尝试 Media Foundation 的 D3D11 解码路径。系统解码器无法打开，或在首帧前拒绝该码流时，播放器会在同一视频轨上改用 libvpx（VP9）或 libaom（AV1）。VP8 继续使用 libvpx。
+
 远端播放会从 Hang catalog 选择同一 broadcast 中受支持的 Opus 或 PCM rendition，复用 pinned `moq-audio` 的 decoder 与 CPAL/WASAPI 默认输出设备。音频订阅和设备生命周期运行在独立任务中，因此设备打开、track 结束或输出失败不会阻塞视频首帧，也不会结束视频播放。当前只提供 bounded jitter/resample 播放，不宣称已经完成严格的音画时钟同步。
 
 WGC 后端已合入 moq-dev main，鼠标由 WGC 的 cursor 设置控制。无边框依赖 Windows 版本及系统授权，无法关闭时保留系统捕获边框。应用在共享开始前列出当前可捕获的显示器和可见窗口，并按来源类型和 opaque id 重新核对选择；共享中不能切换来源。窗口标题或尺寸在刷新时变化不会被误判为新窗口，关闭窗口会结束发布，已起播的窗口最小化时暂停新画面，恢复后由后端继续采集；起播前已最小化的窗口需要先还原。Windows 客户端启动后，「附近设备」的「共享系统声音」默认开启，可在开播前关闭；本次运行中后续 Nearby 共享沿用所选值。Relay 每场默认关闭。开启时 WASAPI 采集整机默认输出，即使只共享一个窗口也可能包含其他应用的声音；关闭时仅发布视频。
