@@ -28,13 +28,13 @@ impl MoqCastApp {
                 destination,
                 source,
                 audio: system_audio,
-                format,
+                video,
             } => {
                 match destination {
                     Destination::Nearby => self.send(UserCommand::StartScreenShare {
                         source,
                         system_audio,
-                        format,
+                        video,
                     }),
                     Destination::Relay(connection, prefix, request) => {
                         self.send(UserCommand::StartRelayShare {
@@ -42,7 +42,7 @@ impl MoqCastApp {
                             prefix,
                             source,
                             system_audio,
-                            format,
+                            video,
                         });
                         if self.command_error.is_none() {
                             self.relay_ui.publish_pending = Some((connection, request));

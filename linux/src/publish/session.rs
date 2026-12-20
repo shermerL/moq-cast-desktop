@@ -53,7 +53,7 @@ impl From<anyhow::Error> for Failure {
 
 pub(crate) struct Options {
     pub(crate) system_audio: bool,
-    pub(crate) format: crate::video_format::VideoFormat,
+    pub(crate) video: crate::video_format::ShareVideo,
     pub(crate) source: CaptureSource,
 }
 
@@ -64,7 +64,7 @@ pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
     catalog: moq_mux::catalog::Producer,
     #[cfg(target_os = "linux")]
-    format: crate::video_format::VideoFormat,
+    video: crate::video_format::ShareVideo,
     #[cfg(target_os = "linux")]
     system_audio: bool,
     #[cfg(target_os = "linux")]
@@ -92,7 +92,7 @@ impl Publication {
                 route,
                 catalog,
                 system_audio: options.system_audio,
-                format: options.format,
+                video: options.video,
                 source: options.source,
             })
         }
@@ -103,7 +103,7 @@ impl Publication {
                 origin,
                 path,
                 options.system_audio,
-                options.format,
+                options.video,
                 options.source,
             );
             anyhow::bail!("screen sharing is available only on Linux")
@@ -153,7 +153,7 @@ impl Publication {
 
             let mut options = moq_video::encode::Capture::default();
             options.capture = capture;
-            options.codec = match self.format {
+            options.codec = match self.video.format {
                 crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
                 crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
                 #[cfg(feature = "software-codecs")]
@@ -165,7 +165,14 @@ impl Publication {
             };
             options.backend = moq_video::encode::Backend::Auto;
             options.on_demand = true;
-            options.max_size = Some(moq_video::Size::new(1920, 1080));
+            let (width, height) = self.video.limit.bounds();
+            options.max_size = Some(moq_video::Size::new(width, height));
+            tracing::info!(
+                codec = self.video.format.label(),
+                max_width = width,
+                max_height = height,
+                "screen publication requested"
+            );
             let result = async {
                 let (_publication, driver) = moq_video::encode::publish_capture(
                     self.route.broadcast().clone(),

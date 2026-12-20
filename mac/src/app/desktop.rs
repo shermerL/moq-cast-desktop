@@ -29,14 +29,12 @@ impl MoqCastApp {
         }
         match intent {
             MediaIntent::Share {
-                destination,
-                format,
-                ..
+                destination, video, ..
             } => {
                 let sent = match destination {
-                    Destination::Nearby => self.runtime.start_sharing(format),
+                    Destination::Nearby => self.runtime.start_sharing(video),
                     Destination::Relay(connection, prefix, request) => {
-                        let sent = self.runtime.start_relay_share(connection, prefix, format);
+                        let sent = self.runtime.start_relay_share(connection, prefix, video);
                         if sent {
                             self.relay_ui.publish_pending = Some((connection, request));
                         }

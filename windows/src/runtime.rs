@@ -435,7 +435,7 @@ pub(crate) enum RuntimeCommand {
     StartRelayShare {
         connection: relay::Generation,
         prefix: relay::PublishPrefix,
-        format: crate::video_format::VideoFormat,
+        video: crate::video_format::ShareVideo,
         system_audio: bool,
     },
     StartScan,
@@ -446,7 +446,7 @@ pub(crate) enum RuntimeCommand {
     },
     SetVideoEncodingPolicy(VideoEncodingPolicy),
     ShareScreen {
-        format: crate::video_format::VideoFormat,
+        video: crate::video_format::ShareVideo,
         system_audio: bool,
     },
     StopSharing(u64),
@@ -1414,7 +1414,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
         RuntimeCommand::StartRelayShare {
             connection,
             prefix,
-            format,
+            video,
             system_audio,
         } => {
             snapshot.relay.publish_request += 1;
@@ -1432,7 +1432,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     PublicationRequest {
                         path,
                         system_audio,
-                        format,
+                        video,
                     },
                     publication,
                     media_events,
@@ -1502,7 +1502,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             false
         }
         RuntimeCommand::ShareScreen {
-            format,
+            video,
             system_audio,
         } => {
             if let Some(active) = services.services.as_ref()
@@ -1517,7 +1517,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     PublicationRequest {
                         path,
                         system_audio,
-                        format,
+                        video,
                     },
                     publication,
                     media_events,
@@ -1772,7 +1772,7 @@ async fn refresh_capture_sources(
 }
 
 struct PublicationRequest {
-    format: crate::video_format::VideoFormat,
+    video: crate::video_format::ShareVideo,
     path: String,
     system_audio: bool,
 }
@@ -1804,7 +1804,7 @@ async fn start_publication(
     let PublicationRequest {
         path,
         system_audio,
-        format,
+        video,
     } = request;
     let Some(generation) = snapshot.media.begin_path(path.clone(), system_audio) else {
         return;
@@ -1820,6 +1820,9 @@ async fn start_publication(
         source,
         policy == VideoEncodingPolicy::NativeQhdHardware,
     );
+    if let Some(bounds) = policy.send_limit(video.limit) {
+        session.set_send_limit(bounds);
+    }
     let prepared = match Publication::prepare(origin, &path) {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -1840,7 +1843,7 @@ async fn start_publication(
         }
     };
     let info = ready.info();
-    session.format(format.label(), Some((info.width, info.height)));
+    session.format(video.format.label(), Some((info.width, info.height)));
     let local_ready = snapshot.route.is_relay();
     let events = media_events.clone();
     let started = local_ready.then_some(async move {
@@ -1861,7 +1864,7 @@ async fn start_publication(
             |stop| {
                 ready.run(
                     generation,
-                    format,
+                    video,
                     system_audio,
                     audio_updates.clone(),
                     started,

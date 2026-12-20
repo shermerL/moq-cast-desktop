@@ -1282,25 +1282,32 @@ mod tests {
 		assert!(publish_capture(broadcast, catalog, options).is_err());
 	}
 
-	/// The ladder registers in order: each scaled track at `video/<name>`, smallest first and
-	/// funded first, then the captured one.
 	#[test]
 	fn a_single_track_is_bounded_without_upscaling() {
-		let capture = Capture {
-			max_size: Some(Size::new(1920, 1080)),
-			..Capture::default()
-		};
-		for (source, expected) in [
-			(Size::new(3840, 2160), Size::new(1920, 1080)),
-			(Size::new(4096, 2160), Size::new(1920, 1012)),
-			(Size::new(5120, 1440), Size::new(1920, 540)),
-			(Size::new(1440, 2560), Size::new(1080, 1920)),
-			(Size::new(2560, 1600), Size::new(1728, 1080)),
-			(Size::new(640, 360), Size::new(640, 360)),
+		let hd = Size::new(1280, 720);
+		let full_hd = Size::new(1920, 1080);
+		for (source, limit, expected) in [
+			(Size::new(3840, 2160), full_hd, full_hd),
+			(Size::new(4096, 2160), full_hd, Size::new(1920, 1012)),
+			(Size::new(5120, 1440), full_hd, Size::new(1920, 540)),
+			(Size::new(1440, 2560), full_hd, Size::new(1080, 1920)),
+			(Size::new(2560, 1600), full_hd, Size::new(1728, 1080)),
+			(Size::new(640, 360), full_hd, Size::new(640, 360)),
+			(full_hd, hd, hd),
+			(Size::new(2560, 1600), hd, Size::new(1152, 720)),
+			(Size::new(2560, 1080), hd, Size::new(1280, 540)),
+			(Size::new(1440, 2560), hd, Size::new(720, 1280)),
+			(Size::new(4096, 2160), hd, Size::new(1280, 674)),
+			(hd, hd, hd),
+			(Size::new(800, 450), hd, Size::new(800, 450)),
 		] {
+			let capture = Capture {
+				max_size: Some(limit),
+				..Capture::default()
+			};
 			let configs = capture.encoders(source, DEFAULT_FRAMERATE, None).unwrap();
 			assert_eq!(configs.len(), 1);
-			assert_eq!(configs[0].size(), expected);
+			assert_eq!(configs[0].size(), expected, "source {source}, limit {limit}");
 			assert_eq!(configs[0].resize.is_some(), source != expected);
 		}
 	}
@@ -1322,6 +1329,8 @@ mod tests {
 		assert!(publication.is_finished());
 	}
 
+	/// The ladder registers in order: each scaled track at `video/<name>`, smallest first and
+	/// funded first, then the captured one.
 	#[test]
 	fn the_ladder_registers_smallest_first() {
 		let mut broadcast = moq_net::broadcast::Info::new().produce();

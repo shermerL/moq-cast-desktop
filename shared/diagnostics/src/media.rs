@@ -60,6 +60,8 @@ pub struct Record {
     pub codec: Option<&'static str>,
     /// Codec family of the first successfully published access unit.
     pub published_codec: Option<&'static str>,
+    /// Requested landscape bounds, independent of the actual source orientation.
+    pub send_limit: Option<(u32, u32)>,
     /// Dimensions of the active encoder when that access unit was published.
     pub published_size: Option<(u32, u32)>,
     /// Allowlisted name of an encoder or decoder actually opened.
@@ -110,7 +112,8 @@ impl Record {
     fn json(&self) -> Value {
         json!({"session_id":self.id,"role": if self.source.is_watch() {"watch"} else {"publish"},
         "source":self.source(),"started_ms_utc":self.started,"observed_ms_utc":self.observed,
-        "status":self.status,"requested":self.policy,"codec":self.codec,"published_codec":self.published_codec,"published_dimensions":self.published_size,"backend":self.backend,
+        "status":self.status,"requested":self.policy,"codec":self.codec,"published_codec":self.published_codec,
+        "send_limit":self.send_limit,"published_dimensions":self.published_size,"backend":self.backend,
         "execution":self.execution(),"dimensions":self.dimensions,"backend_opens":self.opens,
         "backend_availability":if self.backend.is_some() {"observed"} else if self.awaiting_backend() {"pending"} else {"unavailable"},
         "failure_reason":Value::Null,
@@ -165,6 +168,7 @@ impl History {
             policy,
             codec: None,
             published_codec: None,
+            send_limit: None,
             published_size: None,
             backend: None,
             dimensions: None,
@@ -212,6 +216,17 @@ impl Session {
             if hardware_only { "hardware" } else { "auto" },
         );
         Self { id, generation }
+    }
+    /// Record the selected limit before opening the publisher.
+    pub fn set_send_limit(&self, bounds: (u32, u32)) {
+        let mut history = HISTORY.lock().unwrap();
+        if let Some(record) = history
+            .current
+            .as_mut()
+            .filter(|r| r.id == self.id && !r.source.is_watch())
+        {
+            record.send_limit = Some(bounds);
+        }
     }
     /// Original generation owned by the platform runtime.
     pub fn generation(&self) -> u64 {
@@ -484,6 +499,10 @@ mod tests {
         };
 
         let first = Session::publish(1, Source::Window, false);
+        first.set_send_limit((1280, 720));
+        let initial = publication().unwrap();
+        assert_eq!(initial.send_limit, Some((1280, 720)));
+        assert_eq!(initial.published_size, None);
         assert!(observe().unwrap().awaiting_backend());
         output(160).apply(first.id, false);
         assert_eq!(rx.try_recv().unwrap(), Some((160, 96)));
@@ -496,6 +515,8 @@ mod tests {
 
         observe().unwrap();
         let next = Session::publish(1, Source::Display, false);
+        first.set_send_limit((1920, 1080));
+        assert_eq!(publication().unwrap().send_limit, None);
         output(480).apply(next.id, false);
         assert!(rx.try_recv().is_err());
         assert_eq!(observe().unwrap().published_size, Some((480, 96)));
@@ -582,6 +603,7 @@ mod tests {
             serde_json::from_str::<Value>(&text).unwrap()
         };
         let old = Session::publish(10, Source::Window, false);
+        old.set_send_limit((1280, 720));
         assert!(publication().unwrap().awaiting_backend());
         tracing::dispatcher::with_default(&subscriber, || {
             old.capture_span().in_scope(|| {
@@ -645,6 +667,7 @@ mod tests {
         assert_eq!(a["current"]["status"], "running");
         assert_eq!(a["current"]["backend"], "openh264");
         assert_eq!(a["current"]["published_codec"], "H.264");
+        assert_eq!(a["current"]["send_limit"], json!([1280, 720]));
         assert_eq!(a["current"]["published_dimensions"], json!([640, 360]));
         assert_eq!(a["current"]["backend_opens"], 1);
         let pair = read("pair.zip");
@@ -653,6 +676,7 @@ mod tests {
             pair["last_ended"]["session_id"]
         );
         assert_eq!(pair["current"]["role"], "watch");
+        assert_eq!(pair["current"].get("send_limit"), Some(&Value::Null));
         assert_eq!(pair["current"]["source"], "relay");
         assert_eq!(pair["current"]["status"], "running");
         assert_eq!(pair["last_ended"]["role"], "watch");

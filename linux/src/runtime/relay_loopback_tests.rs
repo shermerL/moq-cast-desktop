@@ -127,7 +127,10 @@ async fn native_relay_publish_watch_restart() {
             .send(UserCommand::StartRelayShare {
                 connection: generation,
                 prefix: PublishPrefix::parse("hevc-probe").unwrap(),
-                format: crate::video_format::VideoFormat::H265,
+                video: crate::video_format::ShareVideo {
+                    format: crate::video_format::VideoFormat::H265,
+                    ..Default::default()
+                },
                 system_audio: false,
                 source: source.clone(),
             })
@@ -156,7 +159,10 @@ async fn native_relay_publish_watch_restart() {
             .send(UserCommand::StartRelayShare {
                 connection: generation,
                 prefix: PublishPrefix::parse("fixture").unwrap(),
-                format: selected,
+                video: crate::video_format::ShareVideo {
+                    format: selected,
+                    ..Default::default()
+                },
                 system_audio: false,
                 source: source.clone(),
             })

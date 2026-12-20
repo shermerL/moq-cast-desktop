@@ -633,8 +633,8 @@ fn should_commit_playback_frame(
 
 fn video_encoding_label(locale: Locale, policy: VideoEncodingPolicy) -> &'static str {
     match (locale, policy) {
-        (Locale::Chinese, VideoEncodingPolicy::Compatible) => "兼容（原生尺寸，最长边 1920）",
-        (Locale::English, VideoEncodingPolicy::Compatible) => "Compatible (native, max edge 1920)",
+        (Locale::Chinese, VideoEncodingPolicy::Compatible) => "兼容（自动选择编码器）",
+        (Locale::English, VideoEncodingPolicy::Compatible) => "Compatible (automatic encoder)",
         (Locale::Chinese, VideoEncodingPolicy::NativeQhdHardware) => "原生横屏 QHD（仅硬件）",
         (Locale::English, VideoEncodingPolicy::NativeQhdHardware) => {
             "Native landscape QHD (hardware only)"

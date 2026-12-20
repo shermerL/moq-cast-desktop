@@ -18,6 +18,10 @@
 
 屏幕共享默认使用 H.264。开播前可以为本场选择 H.265，编码和解码由 VideoToolbox 提供。
 
+在「附近设备」或 Relay 开播前，可为本场选择最大发送分辨率。默认 1080p（1920 × 1080），也可选 720p（1280 × 720），两档均以 30 fps 为目标。大画面在编码前等比缩小，竖屏交换长短边，小窗口不放大。例如，2560 × 1600 的窗口选 720p 时发送 1152 × 720，保留完整画面。
+
+ScreenCaptureKit 仍可能按原尺寸采集。所有观看者接收同一条视频轨，按需重开采集时沿用本场上限。实际发送尺寸以「共享信息」中的编码输出为准。
+
 - Rust 1.95.0、eframe/egui 与独立 Tokio runtime owner。
 - 容量为 32 的 bounded runtime command channel，以及只发布最新状态的 watch channel。
 - `moq-tokio::mdns` Nearby、QUIC listener、fingerprint pin、credential path 与 upstream `should_dial`。

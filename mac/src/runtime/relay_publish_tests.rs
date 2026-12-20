@@ -119,7 +119,8 @@ fn native_relay_window_publish_watch_stop_and_restart() -> anyhow::Result<()> {
             Err(_) => VideoFormat::H265,
         };
         for (round, format) in [(1, first), (2, VideoFormat::H264)] {
-            anyhow::ensure!(publisher.start_relay_share(connection, relay::PublishPrefix::parse("test-card").unwrap(),format));
+            let video = crate::video_format::ShareVideo { format, ..Default::default() };
+            anyhow::ensure!(publisher.start_relay_share(connection, relay::PublishPrefix::parse("test-card").unwrap(), video));
             let sharing = wait_for(&publisher, |s| s.media.phase() == MediaPhase::Sharing).await?;
             let path = sharing.media_path.as_deref().unwrap();
             assert_ne!(old.as_deref(), Some(path));

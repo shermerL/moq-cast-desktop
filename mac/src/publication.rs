@@ -154,7 +154,7 @@ impl Owner {
         origin: moq_net::origin::Producer,
         destination: Destination,
         selection: Selection,
-        format: crate::video_format::VideoFormat,
+        video: crate::video_format::ShareVideo,
         system_audio: bool,
     ) {
         self.stop();
@@ -164,13 +164,14 @@ impl Owner {
             SourceKind::Window => Source::Window,
         };
         let session = Session::publish(generation, source, false);
+        session.set_send_limit(video.limit.bounds());
         let span = session.capture_span();
         self.observation = Some(session);
         self.stage = Stage::Preparing {
             generation,
             operation: Box::pin(async move {
                 let publication =
-                    prepare(origin, destination, selection, format, system_audio).await?;
+                    prepare(origin, destination, selection, video, system_audio).await?;
                 publication.start_video(span).await
             }),
         };
@@ -290,7 +291,7 @@ struct Publication {
     catalog: moq_mux::catalog::Producer,
     source: moq_video::capture::Source,
     source_size: (u32, u32),
-    format: crate::video_format::VideoFormat,
+    video: crate::video_format::ShareVideo,
     audio: AudioPlan,
 }
 
@@ -313,7 +314,7 @@ impl Publication {
         let (tx, audio_events) = tokio::sync::mpsc::unbounded_channel();
         let path = self.path.clone();
         let source_size = self.source_size;
-        let format = self.format;
+        let format = self.video.format;
         let audio = self.audio_status();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let mut operation: Running = Box::pin(self.run(tx, stopped).instrument(span));
@@ -356,7 +357,9 @@ impl Publication {
         let mut options = moq_video::encode::Capture::default();
         options.capture = capture;
         options.on_demand = true;
-        options.codec = match self.format {
+        let (width, height) = self.video.limit.bounds();
+        options.max_size = Some(moq_video::Size::new(width, height));
+        options.codec = match self.video.format {
             crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
             crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
             #[cfg(feature = "software-codecs")]
@@ -370,9 +373,14 @@ impl Publication {
 
         let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
-        let format = self.format;
+        let format = self.video.format;
         let video: Running = Box::pin(async move {
-            tracing::info!(codec = format.label(), "screen publication requested");
+            tracing::info!(
+                codec = format.label(),
+                max_width = width,
+                max_height = height,
+                "screen publication requested"
+            );
             let encode = async {
                 let (_publication, driver) =
                     moq_video::encode::publish_capture(video_broadcast, video_catalog, options)?;
@@ -494,7 +502,7 @@ async fn prepare(
     origin: moq_net::origin::Producer,
     destination: Destination,
     selection: Selection,
-    format: crate::video_format::VideoFormat,
+    video: crate::video_format::ShareVideo,
     system_audio: bool,
 ) -> Result<Publication, Failure> {
     let source_kind = selection.kind();
@@ -529,7 +537,7 @@ async fn prepare(
         catalog,
         source,
         source_size,
-        format,
+        video,
         audio,
     })
 }
@@ -635,7 +643,7 @@ mod tests {
                 window_id,
                 label: "designated test window".into(),
             },
-            crate::video_format::VideoFormat::H264,
+            crate::video_format::ShareVideo::default(),
             false,
         );
         let exchange = async {

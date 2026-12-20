@@ -158,7 +158,10 @@ fn native_codec_window_roundtrip() -> anyhow::Result<()> {
         publisher.try_send(RuntimeCommand::StartRelayShare {
             connection: catalog.relay.lifecycle.generation(),
             prefix: relay::PublishPrefix::parse("codec-card").unwrap(),
-            format,
+            video: crate::video_format::ShareVideo {
+                format,
+                ..Default::default()
+            },
             system_audio: false,
         })?;
         let started = until(&publisher, "encoder", |s| {
