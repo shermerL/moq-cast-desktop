@@ -1,4 +1,4 @@
-//! Hardware H.264 / H.265 backend via a Media Foundation encoder MFT.
+//! Hardware H.264 / H.265 / AV1 backend via a Media Foundation encoder MFT.
 //!
 //! Enumerates a hardware (`MFT_ENUM_FLAG_HARDWARE`) encoder for the requested
 //! codec and drives it through the async-MFT event model. When capture hands us
@@ -6,10 +6,11 @@
 //! a DXGI device manager) and consumes the surface zero-copy; a CPU
 //! [`Surface::I420`] is uploaded into a system-memory NV12 sample instead.
 //!
-//! The MFT emits an Annex-B byte stream with parameter sets inline ahead of each
+//! H.264 and H.265 emit an Annex-B byte stream with parameter sets inline ahead of each
 //! IDR/IRAP (SPS/PPS for H.264, VPS/SPS/PPS for H.265), which is exactly what
 //! `moq_mux` avc3 / hev1 mode wants, so unlike VideoToolbox there's no
-//! AVCC/HVCC -> Annex-B rewrite. The whole encoder lives on the dedicated encode
+//! AVCC/HVCC -> Annex-B rewrite. AV1 emits OBU temporal units with inline sequence
+//! headers at join points. The whole encoder lives on the dedicated encode
 //! thread (see `encode::sink`), so its COM apartment stays balanced and its
 //! blocking waits never park a tokio worker.
 //!
@@ -34,10 +35,10 @@ use windows::Win32::Foundation::{S_OK, VARIANT_BOOL, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Media::MediaFoundation::{
 	CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
-	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame,
-	CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFDXGIDeviceManager,
-	IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-	METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+	CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+	CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVEncVideoMaxQP, CODECAPI_AVEncVideoMinQP, CODECAPI_AVLowLatencyMode,
+	ICodecAPI, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaEvent, IMFMediaEventGenerator, IMFMediaType, IMFSample,
+	IMFTransform, METransformDrainComplete, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
 	MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_FLAG_NONE,
 	MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
 	MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
@@ -46,12 +47,12 @@ use windows::Win32::Media::MediaFoundation::{
 	MFSampleExtension_Discontinuity, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
 	MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
 	MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
-	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
-	MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoPrimaries_BT2020,
-	MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709, MFVideoTransFunc_2084,
-	MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-	eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High,
-	eAVEncH265VProfile_Main_420_8,
+	MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1, MFVideoFormat_H264,
+	MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+	MFVideoPrimaries_BT2020, MFVideoPrimaries_EBU3213, MFVideoPrimaries_SMPTE170M, MFVideoTransFunc_709,
+	MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+	MFVideoTransferMatrix_BT2020_10, eAVEncAV1VProfile_Main_420_8, eAVEncCommonRateControlMode_CBR,
+	eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_High, eAVEncH265VProfile_Main_420_8,
 };
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_I4, VT_UI4, VariantClear};
 use windows::core::{GUID, Interface};
@@ -292,6 +293,9 @@ impl MediaFoundation {
 	fn configure_codec_api(&self) -> Result<(), Error> {
 		// Low latency: no B-frames / lookahead, so output tracks input closely.
 		self.set_codec(&CODECAPI_AVLowLatencyMode, variant_bool(true))?;
+		if self.codec == Codec::Av1 && supports(&self.codec_api, &CODECAPI_AVEncMPVDefaultBPictureCount) {
+			self.require(&CODECAPI_AVEncMPVDefaultBPictureCount, 0, "AV1 B-picture count")?;
+		}
 		self.set_codec(&CODECAPI_AVEncMPVGOPSize, variant_u32(self.gop))?;
 
 		// The rate controls the MFT advertised at open: refusing one now would
@@ -693,6 +697,22 @@ impl MediaFoundation {
 		let payload = sample_to_bytes(&sample)?;
 		// Read from the bitstream rather than `MFSampleExtension_CleanPoint`, which a
 		// hardware MFT is not required to set.
+		if self.codec == Codec::Av1 {
+			// Never manufacture in-order timestamps for reordered or unmatched AV1 output.
+			let Some(&(fed, timestamp)) = self.pending.front() else {
+				return Err(Error::Codec(
+					"Media Foundation returned AV1 output without input".into(),
+				));
+			};
+			if sample_time != Some(fed) {
+				return Err(Error::Codec(format!(
+					"Media Foundation AV1 expected sample time {fed}, got {sample_time:?}"
+				)));
+			}
+			let keyframe = av1_keyframe(&payload, timestamp)?;
+			self.pending.pop_front();
+			return Ok(Some(Encoded::new(timestamp, payload, keyframe)));
+		}
 		let keyframe = keyframe_annexb(self.codec, &payload);
 		Ok(Some(Encoded::new(self.take_timestamp(sample_time), payload, keyframe)))
 	}
@@ -807,7 +827,9 @@ impl Backend for MediaFoundation {
 
 		self.wait_for_input()?;
 
-		if cut {
+		if cut && self.codec == Codec::Av1 {
+			self.require(&CODECAPI_AVEncVideoForceKeyFrame, 1, "AV1 keyframe request")?;
+		} else if cut {
 			self.set_codec(&CODECAPI_AVEncVideoForceKeyFrame, variant_u32(1))?;
 		}
 
@@ -1146,7 +1168,7 @@ fn enumerate_encoder(subtype: GUID) -> Result<(IMFTransform, Option<u64>), Error
 
 /// The Media Foundation output type for a codec: the format subtype enumerated
 /// and set on the MFT, plus the `MF_MT_MPEG2_PROFILE` value (the attribute MF
-/// reuses to carry the H.264/H.265 profile).
+/// reuses to carry the H.264/H.265/AV1 profile).
 struct OutputFormat {
 	subtype: GUID,
 	profile: u32,
@@ -1166,7 +1188,16 @@ impl OutputFormat {
 				profile: eAVEncH265VProfile_Main_420_8.0 as u32,
 				label: "H.265",
 			},
-			other => return Err(Error::UnsupportedCodec(format!("Media Foundation cannot encode {other:?}"))),
+			Codec::Av1 => Self {
+				subtype: MFVideoFormat_AV1,
+				profile: eAVEncAV1VProfile_Main_420_8.0 as u32,
+				label: "AV1",
+			},
+			other => {
+				return Err(Error::UnsupportedCodec(format!(
+					"Media Foundation cannot encode {other:?}"
+				)));
+			}
 		})
 	}
 }
@@ -1188,7 +1219,21 @@ fn device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, Error> 
 	Ok(manager)
 }
 
-/// Copy an output sample's contiguous Annex-B bytes into an owned [`Bytes`].
+/// The SDK splitter buffers incomplete OBUs. An MFT sample must already be
+/// one whole temporal unit, with no trailing bytes left for the next sample.
+fn av1_keyframe(payload: &[u8], timestamp: Timestamp) -> Result<bool, Error> {
+	let mut split = moq_mux::codec::av1::Split::new();
+	let mut frames = split.decode(payload, timestamp)?;
+	frames.extend(split.flush(timestamp)?);
+	match frames.as_slice() {
+		[frame] if frame.payload.len() == payload.len() => Ok(frame.keyframe),
+		_ => Err(Error::Codec(
+			"expected one complete Media Foundation AV1 temporal unit".into(),
+		)),
+	}
+}
+
+/// Copy an output sample's contiguous bytes into an owned [`Bytes`].
 fn sample_to_bytes(sample: &IMFSample) -> Result<Bytes, Error> {
 	let buffer = unsafe {
 		sample
@@ -1227,6 +1272,18 @@ fn variant_bool(value: bool) -> VARIANT {
 mod tests {
 	use super::super::test_util::{Scene, spend};
 	use super::*;
+
+	#[test]
+	fn av1_samples_must_contain_one_complete_temporal_unit() {
+		let key = [0x12, 0, 0x0a, 1, 0, 0x32, 1, 0x10];
+		let delta = [0x12, 0, 0x32, 2, 0x30, 0x11];
+		assert!(av1_keyframe(&key, Timestamp::ZERO).unwrap());
+		assert!(!av1_keyframe(&delta, Timestamp::ZERO).unwrap());
+		assert!(av1_keyframe(&[], Timestamp::ZERO).is_err());
+		assert!(av1_keyframe(&key[..5], Timestamp::ZERO).is_err());
+		assert!(av1_keyframe(&[&key[..], &delta[..]].concat(), Timestamp::ZERO).is_err());
+		assert!(av1_keyframe(&[&delta[..], &[0x32, 2, 0]].concat(), Timestamp::ZERO).is_err());
+	}
 
 	/// How the first hardware MFT for `codec` settles `qp`, or `None` without
 	/// one. Panics if the MFT refuses `qp`, so a refusal fails the test rather

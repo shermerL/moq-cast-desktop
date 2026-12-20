@@ -280,7 +280,7 @@ const HARDWARE: &[Candidate] = &[
 	#[cfg(target_os = "windows")]
 	Candidate {
 		name: mediafoundation::NAME,
-		codecs: &[Codec::H264, Codec::H265],
+		codecs: &[Codec::H264, Codec::H265, Codec::Av1],
 		open: mediafoundation::MediaFoundation::open,
 		cuts: true,
 		drives: Drives::Own,
