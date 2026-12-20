@@ -26,8 +26,14 @@ under `linux/vendor` is shared by macOS, Windows and Linux.
   packet identity that requires a new track returns `UnsupportedConfig`.
 - Desktop enables on-demand capture explicitly. The initial probe can still
   open the source. A stop already queued before capture prevents that open.
-  Linux limits a single video track to the requested size without publishing
-  a second rendition.
+- macOS, Linux and Windows compatible mode set `encode::Capture::max_size`
+  for a single video track. The default is 1920 × 1080, with 1280 × 720
+  available per share. Both target 30 fps. Probing and encoding use the
+  same bounds when capture opens or reopens on demand. Larger frames scale to fit
+  before encoding, preserving orientation and aspect ratio without cropping.
+  Smaller frames retain their size. The capture source can still allocate
+  full-size buffers. Windows native QHD mode leaves `max_size` unset and
+  requires a 2560 × 1440 landscape source and hardware encoding at startup.
 - On Linux the application owns Portal cleanup. A stream retained from the
   probe can be reused immediately. Reopening waits for the previous session
   to close. The application awaits cleanup on shutdown and can report errors

@@ -1788,6 +1788,51 @@ mod tests {
     }
 
     #[test]
+    fn native_qhd_replaces_the_resolution_picker_with_a_fixed_size() {
+        let (mut app, _commands) = relay_share_fixture();
+        app.page = Page::RelayShare;
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let size = vec2(1040.0, 700.0);
+        let has_picker = |out: &egui::FullOutput| {
+            let tree = out.platform_output.accesskit_update.as_ref().unwrap();
+            tree.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::ComboBox
+                    && node.label() == Some("Max resolution")
+            })
+        };
+        assert!(has_picker(&render(&ctx, &mut app, size, vec![])));
+        assert!(
+            app.snapshot
+                .media
+                .set_video_encoding_policy(VideoEncodingPolicy::NativeQhdHardware)
+        );
+        let output = render(&ctx, &mut app, size, vec![]);
+        assert!(!has_picker(&output));
+        assert!(painted(&output, "Native resolution").is_positive());
+        assert!(painted(&output, "2560 × 1440 · 30 fps").is_positive());
+    }
+
+    #[test]
+    fn relay_publish_command_uses_the_selected_resolution() {
+        let (mut app, mut commands) = relay_share_fixture();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        click_share_control(&ctx, &mut app, "Share to Relay…");
+        assert_eq!(
+            commands.try_recv().unwrap(),
+            RuntimeCommand::RefreshCaptureSources
+        );
+        click_share_control(&ctx, &mut app, "1080p");
+        click_share_control(&ctx, &mut app, "720p");
+        click_share_control(&ctx, &mut app, "Start sharing");
+        let RuntimeCommand::StartRelayShare { video, .. } = commands.try_recv().unwrap() else {
+            panic!("expected a Relay share");
+        };
+        assert_eq!(video.limit, crate::video_format::ResolutionLimit::P720);
+    }
+
+    #[test]
     fn leaving_an_unsent_relay_draft_discards_its_audio_choice() {
         let (mut app, _commands) = relay_share_fixture();
         let ctx = egui::Context::default();

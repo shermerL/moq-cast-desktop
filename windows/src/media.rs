@@ -602,6 +602,8 @@ impl ReadyPublication {
                 capture_source_kind = self.source_kind.name(),
                 source_width = self.plan.info.width,
                 source_height = self.plan.info.height,
+                max_width = options.max_size.map(|size| size.width),
+                max_height = options.max_size.map(|size| size.height),
                 encoder_kind = self.plan.encoder.name(),
                 codec = video.format.label(),
                 "screen publication requested"

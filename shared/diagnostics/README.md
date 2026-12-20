@@ -31,6 +31,12 @@ are written and both streams flushed before copying current and rotated files.
 Shutdown likewise drains preceding commands and flushes both streams. Disabling
 detailed mode filters future detail events without clearing retained evidence.
 
+`media-session.json` records the selected `send_limit` as a landscape
+`[width, height]` pair, or `null` for viewers and Windows native QHD shares.
+`published_dimensions` records the encoder's actual output after the first
+published frame. For example, a portrait source with a `[1280, 720]` limit
+can produce `[720, 1280]`.
+
 `environment.txt` preserves `dropped_diagnostics` and adds:
 
 - `writer_queue_dropped`: line commands rejected because the queue was full or closed;

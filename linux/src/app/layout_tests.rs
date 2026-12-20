@@ -998,6 +998,48 @@ fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids()
 }
 
 #[test]
+fn relay_publish_command_uses_the_selected_resolution() {
+    let (mut app, mut commands) = fixture();
+    app.page = Page::RelayShare;
+    app.relay_ui.prefix = "screen".into();
+    let mut state = AppSnapshot {
+        sources: SourceCatalog::Portal,
+        ..Default::default()
+    };
+    state.relay.lifecycle.begin(crate::relay::Phase::Connected);
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let size = egui::vec2(1040.0, 760.0);
+    for label in ["1080p", "720p", "Start sharing"] {
+        let output = render(&ctx, &mut app, &state, size, vec![]);
+        let rect = painted(&output, label);
+        assert!(rect.is_positive(), "{label} should be visible");
+        let pos = rect.center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut app,
+                &state,
+                size,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+    let UserCommand::StartRelayShare { video, .. } = commands.try_recv().unwrap() else {
+        panic!("expected a Relay share");
+    };
+    assert_eq!(video.limit, crate::video_format::ResolutionLimit::P720);
+}
+
+#[test]
 fn linux_relay_draft_uses_single_form_card_and_right_aligned_audio_switch() {
     let (mut app, mut commands) = fixture();
     app.page = Page::RelayShare;

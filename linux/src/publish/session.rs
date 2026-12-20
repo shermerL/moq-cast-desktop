@@ -167,6 +167,12 @@ impl Publication {
             options.on_demand = true;
             let (width, height) = self.video.limit.bounds();
             options.max_size = Some(moq_video::Size::new(width, height));
+            tracing::info!(
+                codec = self.video.format.label(),
+                max_width = width,
+                max_height = height,
+                "screen publication requested"
+            );
             let result = async {
                 let (_publication, driver) = moq_video::encode::publish_capture(
                     self.route.broadcast().clone(),

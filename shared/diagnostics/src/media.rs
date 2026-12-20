@@ -112,7 +112,8 @@ impl Record {
     fn json(&self) -> Value {
         json!({"session_id":self.id,"role": if self.source.is_watch() {"watch"} else {"publish"},
         "source":self.source(),"started_ms_utc":self.started,"observed_ms_utc":self.observed,
-        "status":self.status,"requested":self.policy,"codec":self.codec,"published_codec":self.published_codec,"published_dimensions":self.published_size,"backend":self.backend,
+        "status":self.status,"requested":self.policy,"codec":self.codec,"published_codec":self.published_codec,
+        "send_limit":self.send_limit,"published_dimensions":self.published_size,"backend":self.backend,
         "execution":self.execution(),"dimensions":self.dimensions,"backend_opens":self.opens,
         "backend_availability":if self.backend.is_some() {"observed"} else if self.awaiting_backend() {"pending"} else {"unavailable"},
         "failure_reason":Value::Null,
@@ -602,6 +603,7 @@ mod tests {
             serde_json::from_str::<Value>(&text).unwrap()
         };
         let old = Session::publish(10, Source::Window, false);
+        old.set_send_limit((1280, 720));
         assert!(publication().unwrap().awaiting_backend());
         tracing::dispatcher::with_default(&subscriber, || {
             old.capture_span().in_scope(|| {
@@ -665,6 +667,7 @@ mod tests {
         assert_eq!(a["current"]["status"], "running");
         assert_eq!(a["current"]["backend"], "openh264");
         assert_eq!(a["current"]["published_codec"], "H.264");
+        assert_eq!(a["current"]["send_limit"], json!([1280, 720]));
         assert_eq!(a["current"]["published_dimensions"], json!([640, 360]));
         assert_eq!(a["current"]["backend_opens"], 1);
         let pair = read("pair.zip");
@@ -673,6 +676,7 @@ mod tests {
             pair["last_ended"]["session_id"]
         );
         assert_eq!(pair["current"]["role"], "watch");
+        assert_eq!(pair["current"].get("send_limit"), Some(&Value::Null));
         assert_eq!(pair["current"]["source"], "relay");
         assert_eq!(pair["current"]["status"], "running");
         assert_eq!(pair["last_ended"]["role"], "watch");
