@@ -2998,6 +2998,7 @@ dependencies = [
  "objc2-video-toolbox",
  "openh264",
  "openh264-sys2",
+ "scuffle-av1",
  "sync_wrapper",
  "thiserror 2.0.20",
  "tokio",

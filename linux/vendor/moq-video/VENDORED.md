@@ -20,6 +20,9 @@ under `linux/vendor` is shared by macOS, Windows and Linux.
   reports the active codec, coded dimensions, encoder and any known execution
   mode to the publication span. Reopening the encoder starts a fresh observation.
   Probes and source labels are excluded.
+- Windows Media Foundation AV1 output uses the same OBU parser as moq-mux.
+  Only a shown keyframe with its own sequence header starts a group. A
+  repeated header on an inter frame keeps the current group open.
 - The static software codec shim uses libaom for AV1 and libvpx for VP8
   and VP9 encoding. Encoded packets preserve timestamps and keyframe flags.
   The publisher uses the SDK importers and container producer. A change in

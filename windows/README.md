@@ -8,6 +8,8 @@
 
 屏幕发布使用 moq-video 的 Windows Graphics Capture（WGC）。开播时默认使用 H.264，可为本场共享选择 H.265、AV1、VP8 或 VP9。WGC 要求 Windows 10 2004（build 19041）或更新系统及受支持的图形设备；旧系统会明确拒绝采集，不回退到 Desktop Duplication/GDI。默认兼容模式保持显示器原生尺寸，最长边不超过 1920，并由 `Auto` 优先选择 Media Foundation、在 H.264 硬件 encoder 打开失败时尝试 OpenH264；该兼容规则不新增宽高比限制。可选的原生 QHD 模式当前只接受横屏 2560x1440，并要求所选格式具有可用的硬件编码器；应用在开始共享时验证显示器尺寸和 encoder，失败会明确结束本次发布，绝不降级到 OpenH264。当前应用策略仍不提供竖屏 QHD、4K 或缩放模式；更换采集后端不自动扩大已验证的编码策略。
 
+选择 AV1 共享时，默认构建优先尝试 Media Foundation 硬件编码。兼容模式下若硬件编码器无法打开，可改用 libaom。原生 QHD 仍要求硬件编码。新观众从带有序列头、可直接显示的关键帧开始观看。普通帧重复附带序列头时，观看会延续当前视频组。
+
 系统音频只采集默认 render endpoint 的 WASAPI loopback，不申请或采集麦克风；PCM 被规范化为 48 kHz stereo Opus，并与视频共享 publication Clock。音频采集或编码失败只更新独立音频状态，不结束视频发布。首版安全支持 mono/stereo mix format，多声道输出设备会明确标为不支持而不会按未知 channel mask 静默下混。
 
 远端播放会从 Hang catalog 选择同一 broadcast 中受支持的 Opus 或 PCM rendition，复用 pinned `moq-audio` 的 decoder 与 CPAL/WASAPI 默认输出设备。音频订阅和设备生命周期运行在独立任务中，因此设备打开、track 结束或输出失败不会阻塞视频首帧，也不会结束视频播放。当前只提供 bounded jitter/resample 播放，不宣称已经完成严格的音画时钟同步。
