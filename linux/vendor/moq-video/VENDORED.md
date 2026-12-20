@@ -1,10 +1,10 @@
 # moq-video for MoQCast Desktop
 
 source_repository = `https://github.com/moq-dev/moq`
-source_revision = `925010b252f860bf3687df4ee1f4cb73b60791eb`
+source_revision = `e26c130011c5808ed6b64abc329400312426e4af`
 source_path = `rs/moq-video`
-downstream_reference_tree = `0bf39626bb6b5b212693e65b37eb043ceea1a5ae`
-previous_source_revision = `f8215bc47199b48512d805ae9fc710cc6586de51`
+downstream_reference_tree = `5ad257823a8a503d54e36b356b4c0b5bd5308e1b`
+previous_source_revision = `925010b252f860bf3687df4ee1f4cb73b60791eb`
 
 The three desktop apps use this copy of `rs/moq-video` from the revision
 above. Desktop pins the other MoQ crates to that same commit. The path
@@ -64,11 +64,10 @@ pinned moq-mux crate.
 
 ## Validation scope
 
-This migration prioritizes H.264. Linux tests run in an isolated Ubuntu
-environment and Windows targets are cross-checked with MSVC target bindings.
-Hardware parity for other formats and native device behavior need separate
-verification. The shared AV1 startup tests cover NVDEC fallback on Linux,
-Media Foundation fallback on Windows and direct software startup on macOS.
+The codec tests exercise packet handling and fallback selection, including
+NVDEC on Linux, Media Foundation on Windows and direct software startup
+on macOS. Verifying hardware acceleration, capture and playback requires
+native devices with the corresponding drivers.
 
 The PipeWire modifier test uses a negotiated format with a fixed size and
 frame rate. PipeWire 0.3.48 rejects the ranges in a format offer when

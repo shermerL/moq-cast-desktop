@@ -499,8 +499,10 @@ fn pcm_duration_us(bytes: usize, channels: u32, sample_rate: u32) -> u128 {
 
 #[cfg(any(target_os = "windows", test))]
 fn pcm_has_nonzero_f32(data: &[u8]) -> bool {
-    data.chunks_exact(std::mem::size_of::<f32>())
-        .any(|bytes| f32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).abs() > 0.0)
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .any(|bytes| f32::from_ne_bytes(*bytes).abs() > 0.0)
 }
 
 #[cfg(any(target_os = "windows", test))]
@@ -681,9 +683,7 @@ pub(crate) async fn run(
             let preferred = selection.name.clone();
             let video = video.clone();
             let mut excluded = excluded.clone();
-            let mut options = moq_video::decode::Options::new();
-            options.start = moq_video::decode::Start::Latest;
-            options.delay.max = Some(*max_age.borrow());
+            let options = video_tracks::live_options(*max_age.borrow());
             Box::pin(async move {
                 let opened = video_tracks::open(&video, &preferred, &mut excluded, broadcast, session, options).await?;
                 let opened = opened.map(|(name, decoder)| (name.to_owned(), video.renditions[name].clone(), decoder));
@@ -1744,7 +1744,7 @@ mod color_tests {
     }
 
     fn assert_pixel(frame: &PlaybackFrame, expected: [u8; 4]) {
-        for pixel in frame.rgba.chunks_exact(4) {
+        for pixel in frame.rgba.as_chunks::<4>().0 {
             for (actual, expected) in pixel.iter().zip(expected) {
                 assert!(
                     actual.abs_diff(expected) <= 2,
@@ -1862,14 +1862,16 @@ mod color_tests {
                 );
                 let dims = if turns % 2 == 0 { (2, 4) } else { (4, 2) };
                 assert_eq!((result.width, result.height), dims);
-                for (pixel, source_index) in result.rgba.chunks_exact(4).zip(expected) {
+                for (pixel, source_index) in result.rgba.as_chunks::<4>().0.iter().zip(expected) {
                     let offset = source_index * 4;
                     assert_eq!(pixel, &plain.rgba[offset..offset + 4]);
                 }
                 assert!(
                     result
                         .rgba
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
                 );
             }

@@ -68,7 +68,7 @@ async fn watch_card(viewer: &RuntimeOwner, path: &str, format: VideoFormat) -> a
                     anyhow::ensure!(sample.0 > seq && sample.1 > pts, "stalled at {sample:?}");
                 }
                 samples.push(sample);
-                let pixels = frame.rgba.chunks_exact(4);
+                let pixels = frame.rgba.as_chunks::<4>().0.iter();
                 anyhow::ensure!(pixels.len() > 0);
                 let count = pixels.len() as u64;
                 let mean = pixels.map(|p| u64::from(p[0])).sum::<u64>() / count;

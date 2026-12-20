@@ -6,7 +6,7 @@
 
 返回附近设备不停止播放；媒体互斥、Nearby 关闭确认、采集权限与 runtime 状态契约沿用现有实现。播放器保持 LIVE 及原红色，画面按比例使用独立黑色舞台，工具栏跟随主题，等待只保留转圈。字体随二进制内嵌，默认字重明确为400。三端均已接入新 UI 并集成 main；已知问题与发行状态见仓库更新日志。
 
-从 `mac/` 目录使用 `cargo +1.95.0 run --release --locked` 运行，以读取本目录的 macOS 14.2 部署配置。组件契约与目录入口见 `../shared/ui/README.md`。
+从 `mac/` 目录使用 `cargo +1.98.1 run --release --locked` 运行，以读取本目录的 macOS 14.2 部署配置。组件契约与目录入口见 `../shared/ui/README.md`。
 
 更新时间：2026-10-19 Asia/Shanghai
 
@@ -22,7 +22,7 @@
 
 ScreenCaptureKit 仍可能按原尺寸采集。所有观看者接收同一条视频轨，按需重开采集时沿用本场上限。实际发送尺寸以「共享信息」中的编码输出为准。
 
-- Rust 1.95.0、eframe/egui 与独立 Tokio runtime owner。
+- Rust 1.98.1、eframe/egui 与独立 Tokio runtime owner。
 - 容量为 32 的 bounded runtime command channel，以及只发布最新状态的 watch channel。
 - `moq-tokio::mdns` Nearby、QUIC listener、fingerprint pin、credential path 与 upstream `should_dial`。
 - discovery、session、media、capture 与 decoder 的独立 typed lifecycle 和 generation 边界。
@@ -30,7 +30,7 @@ ScreenCaptureKit 仍可能按原尺寸采集。所有观看者接收同一条视
 - 一个本地 publish Origin 与独立 remote receive Origin。健康 session 不因 mDNS Lost 被拆除。
 - Nearby、Screen Share、播放器和 Settings；播放器支持音量、静音与播放信息。
 - Relay 独立页面支持手动连接、公告列表和单路观看，`moqt://` 与 `https://` 使用系统信任或手填 SHA-256 指纹。仅在可信测试网络使用 `http://`：未填指纹时每次通过明文 HTTP 获取指纹，填入后跳过获取。媒体使用加密 WebTransport，不回退到明文 WebSocket。
-- 固定 moq-dev main revision `925010b252f860bf3687df4ee1f4cb73b60791eb`，Cargo manifest、锁文件与构建来源一致。
+- 固定 moq-dev/moq release revision `e26c130011c5808ed6b64abc329400312426e4af`，Cargo manifest、锁文件与构建来源一致。
 - 结构化且不含内部身份的普通日志，以及仅供应用内部消费的 typed snapshot。
 - macOS 14.2 deployment target、bundle ID `dev.moq.moqcast.macos` 和 ad hoc 签名 Universal 2 `.app` 打包。
 
@@ -55,7 +55,7 @@ Nearby 与 Relay 使用独立网络资源，共用一个媒体槽，准备和停
 ```sh
 MOQCAST_TEST_RELAY_URL=moqt://127.0.0.1:4443/test/ \
 MOQCAST_TEST_RELAY_PIN=<sha256-hex> \
-cargo +1.95.0 test --locked --release --lib relay::integration_tests::docker_relay -- --ignored --nocapture
+cargo +1.98.1 test --locked --release --lib relay::integration_tests::docker_relay -- --ignored --nocapture
 ```
 
 也应以 `https://127.0.0.1:4443/test/` 验证 WebTransport。此检查包含合成视频到生产播放 owner 的解码，不等于窗口呈现或音频验收。
@@ -137,7 +137,7 @@ Mac 播放器保留已到呈现时刻的原生帧，复用 eframe 的 GPU device
 默认 Mac 库测试包含实际 Metal 绘制回归，需要可用 GPU；覆盖方向、颜色、尺寸变化、窗口输出格式、代次隔离、在途帧释放、连续 GPU 提交与停止重播。普通命令队列满时的失败反馈和旧会话隔离另有不依赖 GPU 的回归。下面是单独运行的优化构建基准，不与其他 GPU 测试并行：
 
 ```sh
-cargo +1.95.0 test --locked --release --lib app::video::tests::benchmark_gpu_presentation -- --ignored --nocapture --test-threads=1
+cargo +1.98.1 test --locked --release --lib app::video::tests::benchmark_gpu_presentation -- --ignored --nocapture --test-threads=1
 ```
 
 基准循环使用 8 个真实 VideoToolbox 解码帧，对比旧 CPU RGBA/egui 上传与当前 GPU 呈现器；1080p/4K，各三轮，每轮预热 20 次后测 60 次，并交替两条路径的先后顺序。`submit` 是转换、UI 纹理更新和提交绘制的墙钟耗时；`complete` 额外等待 GPU 完成。解码/网络、桌面窗口合成、显示器扫描、CPU 占用率和持续内存趋势不在此基准范围内。旧 CPU 路径仅作为测试参考，不编入产品呈现逻辑。浮点 GPU 和整数 CPU 转换可能有少量舍入差异，原生导入正确性另与同样本的强制上传路径逐像素比较。

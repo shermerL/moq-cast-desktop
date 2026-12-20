@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.98.1
           components: clippy,rustfmt
       - name: Check nested MoQ workspace source resolution
         run: python3 .github/scripts/check-ci-moq-source.py
@@ -165,7 +165,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf -o "$RUNNER_TEMP/rustup-init.sh" https://sh.rustup.rs
           sh "$RUNNER_TEMP/rustup-init.sh" -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
+          "$HOME/.cargo/bin/rustup" toolchain install 1.98.1 --profile minimal --component clippy,rustfmt
 
       - name: Cache Cargo release build
         uses: actions/cache@v6
@@ -174,9 +174,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             linux/target/release
-          key: linux-cargo-${{ matrix.variant }}-rust1.95.0-${{ hashFiles('linux/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
+          key: linux-cargo-${{ matrix.variant }}-rust1.98.1-${{ hashFiles('linux/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
           restore-keys: |
-            linux-cargo-${{ matrix.variant }}-rust1.95.0-
+            linux-cargo-${{ matrix.variant }}-rust1.98.1-
 
       - name: Prepare locked MoQ sources
         working-directory: .
@@ -226,8 +226,8 @@ jobs:
           exact "$av1"
           exact capture::tests::linux_application_capture_is_refused_without_opening_a_backend
           video_tests capture::cleanup::tests::source_loss_remains_terminal_when_demand_idle_wins capture::cleanup::tests
-          video_tests capture::pipewire::tests::negotiated_nv12_color_overrides_size_inference capture::pipewire::tests
-          video_tests encode::producer::tests::a_discontinuity_marks_the_break_once encode::producer::tests
+          video_tests capture::pipewire::test::negotiated_nv12_color_overrides_size_inference capture::pipewire::test
+          video_tests encode::producer::test::a_discontinuity_marks_the_break_once encode::producer::test
           exact encode::capture::tests::a_single_track_is_bounded_without_upscaling
           video_tests encode::publisher::tests::h264_roundtrip_publishes_avc3 encode::publisher::tests
           video_tests encode::capture::tests::clock::a_device_clock_restart_continues_forward encode::capture::tests::clock
@@ -235,7 +235,7 @@ jobs:
           exact encode::capture::tests::publish::sticky_capture_failure_prevents_reopen_after_demand_idle
           exact encode::capture::tests::publish::an_unwatched_capture_keeps_its_past
           video_tests capture::x11::tests::rgb_reuses_storage_and_overwrites_the_previous_frame capture::x11::tests
-          video_tests capture::channel::tests::native_timestamps_reanchor_when_the_device_clock_restarts capture::channel::tests
+          video_tests capture::channel::test::native_timestamps_reanchor_when_the_device_clock_restarts capture::channel::test
           exact capture::pipewire::camera::tests::listing_puts_pipewire_first_and_hides_the_v4l2_paths_it_fronts
           exact capture::v4l2::tests::only_devices_offering_a_converted_format_are_cameras
 

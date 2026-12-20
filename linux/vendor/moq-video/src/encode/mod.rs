@@ -53,9 +53,9 @@ pub use backend::{NAMES, is_integrated};
 #[cfg(feature = "capture")]
 pub use capture::{Capture, Driver, Publication, Rendition, State, Status, publish_capture};
 pub use encoded::Encoded;
-pub use encoder::{Applied, Backend, Codec, Config, Encoder, Preset, Qp};
+pub use encoder::{Applied, Backend, Codec, Config, Encoder, FrameDrops, Preset, Qp};
 pub use packet::config as packet_config;
-pub use producer::{Options, Producer, Rung};
+pub use producer::{Opened, Options, Producer, Rung};
 pub use publisher::{Finished, Publisher};
 pub use sink::Sink;
 

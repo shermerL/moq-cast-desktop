@@ -4,7 +4,7 @@ default-run = "moqcast-macos"
 description = "Native macOS desktop application for MoQCast"
 version = "0.9.5"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 publish = false
 build = "build.rs"
@@ -69,12 +69,12 @@ url = { version = "2", optional = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 rind = { version = "0.5.0", default-features = false, optional = true }
 block2 = { version = "0.6.2", optional = true }
-hang = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"], optional = true }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false, optional = true }
-moq-mux = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"], optional = true }
-moq-net = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"], optional = true }
-moq-tokio = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false, optional = true }
-moq-video = { git = "https://github.com/moq-dev/moq", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false, features = ["openh264"], optional = true }
+hang = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"], optional = true }
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, optional = true }
+moq-mux = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"], optional = true }
+moq-net = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"], optional = true }
+moq-tokio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, optional = true }
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["openh264"], optional = true }
 objc2 = { version = "0.6.4", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace"], optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGWindow"], optional = true }

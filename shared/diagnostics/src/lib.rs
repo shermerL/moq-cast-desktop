@@ -858,7 +858,6 @@ mod tests {
     use std::path::PathBuf;
 
     use tempfile::tempdir;
-    use tracing_subscriber::prelude::*;
 
     use super::*;
 

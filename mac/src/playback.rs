@@ -312,9 +312,7 @@ impl VideoSelection {
         video: &hang::catalog::Video,
         excluded: &mut video_tracks::Exclusions,
     ) -> anyhow::Result<Option<moq_video::decode::Consumer>> {
-        let mut options = moq_video::decode::Options::new();
-        options.start = moq_video::decode::Start::Latest;
-        options.delay.max = Some(max_age);
+        let options = video_tracks::live_options(max_age);
         let Some((name, decoder)) =
             video_tracks::open(video, &self.name, excluded, broadcast, session, options).await?
         else {
@@ -1751,7 +1749,7 @@ mod color_tests {
     }
 
     fn assert_pixel(frame: &Frame, expected: [u8; 4]) {
-        for pixel in frame.rgba_reference().chunks_exact(4) {
+        for pixel in frame.rgba_reference().as_chunks::<4>().0 {
             for (actual, expected) in pixel.iter().zip(expected) {
                 assert!(
                     actual.abs_diff(expected) <= 2,
@@ -1874,14 +1872,22 @@ mod color_tests {
                     (result.video.size().height, result.video.size().width)
                 };
                 assert_eq!(actual_dims, dims);
-                for (pixel, source_index) in result.rgba_reference().chunks_exact(4).zip(expected) {
+                for (pixel, source_index) in result
+                    .rgba_reference()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(expected)
+                {
                     let offset = source_index * 4;
                     assert_eq!(pixel, &plain.rgba_reference()[offset..offset + 4]);
                 }
                 assert!(
                     result
                         .rgba_reference()
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
                 );
             }
