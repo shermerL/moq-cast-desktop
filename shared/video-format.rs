@@ -37,6 +37,36 @@ impl VideoFormat {
     }
 }
 
+/// The encoder bounds apply to the whole share, including on-demand reopens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResolutionLimit {
+    #[default]
+    P1080,
+    P720,
+}
+
+impl ResolutionLimit {
+    pub fn bounds(self) -> (u32, u32) {
+        match self {
+            Self::P1080 => (1920, 1080),
+            Self::P720 => (1280, 720),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::P1080 => "1080p",
+            Self::P720 => "720p",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShareVideo {
+    pub format: VideoFormat,
+    pub limit: ResolutionLimit,
+}
+
 /// Recoverable encoder-open failures, reported by the publication owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncoderFailure {

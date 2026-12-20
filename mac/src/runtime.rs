@@ -559,11 +559,11 @@ pub(crate) enum RuntimeCommand {
     StopWatching(Generation),
     SelectShareSource(ShareSelection),
     SetShareSystemAudio(bool),
-    StartSharing(crate::video_format::VideoFormat),
+    StartSharing(crate::video_format::ShareVideo),
     StartRelayShare {
         connection: Generation,
         prefix: relay::PublishPrefix,
-        format: crate::video_format::VideoFormat,
+        video: crate::video_format::ShareVideo,
     },
     StopSharing(Generation),
     StopNetwork,
@@ -755,9 +755,9 @@ impl RuntimeOwner {
             .is_ok()
     }
 
-    pub(crate) fn start_sharing(&self, format: crate::video_format::VideoFormat) -> bool {
+    pub(crate) fn start_sharing(&self, video: crate::video_format::ShareVideo) -> bool {
         self.commands
-            .try_send(RuntimeCommand::StartSharing(format))
+            .try_send(RuntimeCommand::StartSharing(video))
             .is_ok()
     }
 
@@ -765,13 +765,13 @@ impl RuntimeOwner {
         &self,
         connection: Generation,
         prefix: relay::PublishPrefix,
-        format: crate::video_format::VideoFormat,
+        video: crate::video_format::ShareVideo,
     ) -> bool {
         self.commands
             .try_send(RuntimeCommand::StartRelayShare {
                 connection,
                 prefix,
-                format,
+                video,
             })
             .is_ok()
     }
@@ -1222,15 +1222,15 @@ async fn run(
             RuntimeInput::Command(Some(RuntimeCommand::SetShareSystemAudio(enabled))) => {
                 snapshot.set_share_system_audio(enabled);
             }
-            RuntimeInput::Command(Some(RuntimeCommand::StartSharing(format))) => {
+            RuntimeInput::Command(Some(RuntimeCommand::StartSharing(video))) => {
                 if let Some(services) = &services {
-                    start_share(&mut snapshot, services, &mut publication, format);
+                    start_share(&mut snapshot, services, &mut publication, video);
                 }
             }
             RuntimeInput::Command(Some(RuntimeCommand::StartRelayShare {
                 connection,
                 prefix,
-                format,
+                video,
             })) => {
                 snapshot.relay.publish_request = snapshot
                     .relay
@@ -1250,7 +1250,7 @@ async fn run(
                         origin,
                         publication::Destination::Relay(path),
                         start.selection,
-                        format,
+                        video,
                         start.system_audio,
                     );
                 }
@@ -1563,7 +1563,7 @@ fn start_share(
     snapshot: &mut AppSnapshot,
     services: &network::Services,
     publication: &mut publication::Owner,
-    format: crate::video_format::VideoFormat,
+    video: crate::video_format::ShareVideo,
 ) {
     if !snapshot.access().publish() {
         return;
@@ -1576,7 +1576,7 @@ fn start_share(
         services.publish_origin(),
         publication::Destination::Nearby(services.local_peer_id().to_owned()),
         start.selection,
-        format,
+        video,
         start.system_audio,
     );
 }

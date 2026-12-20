@@ -1,6 +1,6 @@
 //! Validate the selected source or announced track before dispatching to the media owner.
 use super::{IntentSnapshot, IntentSource, MoqCastApp, Page, RelayGeneration};
-use crate::{relay, video_format::VideoFormat};
+use crate::{relay, video_format::ShareVideo};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Destination {
@@ -14,7 +14,7 @@ pub(super) enum MediaIntent {
         destination: Destination,
         source: IntentSource,
         audio: bool,
-        format: VideoFormat,
+        video: ShareVideo,
     },
     WatchNearby {
         peer: String,
@@ -51,7 +51,7 @@ impl MoqCastApp {
             destination,
             source,
             audio,
-            format: self.format.selected(),
+            video: self.format.video(),
         })
     }
 

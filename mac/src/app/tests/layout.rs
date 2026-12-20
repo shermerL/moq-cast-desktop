@@ -1968,6 +1968,60 @@ fn watching_the_current_publication_dispatches_immediately_in_either_mode() {
 }
 
 #[test]
+fn changing_the_send_limit_invalidates_the_old_share_request() {
+    for page in [Page::ScreenShare, Page::RelayShare] {
+        let (mut app, mut commands) = app();
+        app.capture_permission = CapturePermission::Allowed;
+        app.page = page;
+        app.relay_ui.prefix = "screen".into();
+        let mut s = snapshot(0);
+        s.relay.lifecycle.begin(crate::relay::Phase::Connected);
+        s.share_selection = Some(crate::publication::Selection::Display {
+            display_id: 2,
+            primary: true,
+            label: "Test".into(),
+        });
+        let original = app.share_intent(&s).unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        moqcast_ui::v2::install(&ctx);
+        let size = egui::vec2(1040.0, 700.0);
+        for choice in ["1080p", "720p"] {
+            render(&ctx, &mut app, &s, size, vec![]);
+            let out = render(&ctx, &mut app, &s, size, vec![]);
+            let rect = painted(&out, choice);
+            assert!(rect.is_positive());
+            let pos = rect.center();
+            for pressed in [true, false] {
+                render(
+                    &ctx,
+                    &mut app,
+                    &s,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ],
+                );
+            }
+        }
+        assert_eq!(
+            app.format.video().limit,
+            crate::video_format::ResolutionLimit::P720
+        );
+        app.request_media(original, &s);
+        assert!(!commands());
+        app.request_media(app.share_intent(&s).unwrap(), &s);
+        assert!(commands());
+    }
+}
+
+#[test]
 fn sharing_a_valid_source_dispatches_immediately_in_either_mode() {
     for developer_mode in [false, true] {
         for page in [Page::ScreenShare, Page::RelayShare] {

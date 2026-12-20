@@ -29,20 +29,20 @@ impl MoqCastApp {
             MediaIntent::Share {
                 destination,
                 audio: system_audio,
-                format,
+                video,
                 ..
             } => {
                 let sent = match destination {
                     Destination::Nearby => self.send(RuntimeCommand::ShareScreen {
                         system_audio,
-                        format,
+                        video,
                     }),
                     Destination::Relay(connection, prefix, request) => {
                         let sent = self.send(RuntimeCommand::StartRelayShare {
                             connection,
                             prefix,
                             system_audio,
-                            format,
+                            video,
                         });
                         if sent {
                             self.relay_ui.publish_pending = Some((connection, request));
@@ -627,7 +627,7 @@ impl MoqCastApp {
                             self.share_source_contents(
                                 ui,
                                 editable,
-                                (content.height() * 0.34).clamp(72.0, 200.0),
+                                (content.height() - 514.0).clamp(48.0, 200.0),
                             );
                             ui.add_space(6.0);
                             ui.separator();
@@ -673,7 +673,7 @@ impl MoqCastApp {
                 return;
             }
             let remaining = content.bottom() - ui.cursor().top();
-            self.share_source_card(ui, editable, (remaining - 290.0).clamp(44.0, 240.0));
+            self.share_source_card(ui, editable, (remaining - 370.0).clamp(44.0, 240.0));
             ui.add_space(8.0);
             // Keep the source list and the options as separate wheel targets.
             egui::ScrollArea::vertical()
@@ -908,24 +908,7 @@ impl MoqCastApp {
                 self.send(RuntimeCommand::SetVideoEncodingPolicy(policy));
             }
         });
-        ui.label(
-            RichText::new(
-                if self.snapshot.media.video_encoding == VideoEncodingPolicy::Compatible {
-                    self.text(
-                        "原生尺寸，最长边不超过 1920。",
-                        "Native size, longest edge at most 1920.",
-                    )
-                } else {
-                    self.text(
-                        "原生横屏 2560×1440，要求硬件编码器。",
-                        "Native landscape 2560×1440; hardware encoder required.",
-                    )
-                },
-            )
-            .small()
-            .color(p.muted),
-        );
-        ui.add_space(12.0);
+        ui.add_space(6.0);
         let audio_note = self.text(
             "系统声音来自整机默认输出，包含所选窗口以外的声音。",
             "System audio uses the computer’s default output, including sounds from other windows.",
@@ -1778,6 +1761,8 @@ mod tests {
 
         click_share_control(&ctx, &mut app, "H.264");
         click_share_control(&ctx, &mut app, "H.265");
+        click_share_control(&ctx, &mut app, "1080p");
+        click_share_control(&ctx, &mut app, "720p");
         assert_eq!(
             app.format.selected(),
             crate::video_format::VideoFormat::H265
@@ -1790,7 +1775,10 @@ mod tests {
             assert_eq!(
                 commands.try_recv().unwrap(),
                 RuntimeCommand::ShareScreen {
-                    format: crate::video_format::VideoFormat::H265,
+                    video: crate::video_format::ShareVideo {
+                        format: crate::video_format::VideoFormat::H265,
+                        limit: crate::video_format::ResolutionLimit::P720
+                    },
                     system_audio,
                 },
             );
@@ -2307,7 +2295,10 @@ mod tests {
         assert!(matches!(
             commands.try_recv(),
             Ok(RuntimeCommand::ShareScreen {
-                format: crate::video_format::VideoFormat::H264,
+                video: crate::video_format::ShareVideo {
+                    format: crate::video_format::VideoFormat::H264,
+                    limit: crate::video_format::ResolutionLimit::P1080
+                },
                 system_audio: true,
             })
         ));

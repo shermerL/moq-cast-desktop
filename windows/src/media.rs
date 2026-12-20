@@ -8,7 +8,6 @@ use crate::audio::{AudioSnapshot, StatusUpdate as AudioStatusUpdate};
 #[cfg(test)]
 use crate::screen_path;
 
-pub(crate) const COMPATIBLE_MAX_SCREEN_EDGE: u32 = 1920;
 #[cfg(any(target_os = "windows", test))]
 const WINDOW_ENUMERATION_WARNING: &str =
     "Windows could not enumerate capturable windows. Any listed displays remain available.";
@@ -26,16 +25,23 @@ pub(crate) enum VideoEncodingPolicy {
 }
 
 impl VideoEncodingPolicy {
+    pub(crate) fn send_limit(
+        self,
+        limit: crate::video_format::ResolutionLimit,
+    ) -> Option<(u32, u32)> {
+        match self {
+            Self::Compatible => Some(limit.bounds()),
+            Self::NativeQhdHardware => None,
+        }
+    }
+
     #[cfg(any(target_os = "windows", test))]
     fn resolve(self, info: PublicationInfo) -> Result<VideoEncodingPlan, PublicationFailure> {
         if info.width == 0 || info.height == 0 {
             return Err(PublicationFailure::CaptureUnavailable);
         }
         let encoder = match self {
-            Self::Compatible if info.width.max(info.height) <= COMPATIBLE_MAX_SCREEN_EDGE => {
-                EncoderRequirement::Auto
-            }
-            Self::Compatible => return Err(PublicationFailure::CompatibleSourceTooLarge),
+            Self::Compatible => EncoderRequirement::Auto,
             Self::NativeQhdHardware if (info.width, info.height) == (QHD_WIDTH, QHD_HEIGHT) => {
                 EncoderRequirement::HardwareOnly
             }
@@ -100,8 +106,6 @@ pub(crate) enum PublicationFailure {
     CaptureSourceSelectionRequired,
     CaptureSourceUnavailable,
     #[cfg(any(target_os = "windows", test))]
-    CompatibleSourceTooLarge,
-    #[cfg(any(target_os = "windows", test))]
     NativeQhdSourceRequired,
     #[cfg(any(target_os = "windows", test))]
     NativeQhdUnavailable,
@@ -122,10 +126,6 @@ impl PublicationFailure {
             }
             Self::CaptureSourceUnavailable => {
                 "The selected capture source is unavailable. Restore a minimized window or choose a source again."
-            }
-            #[cfg(any(target_os = "windows", test))]
-            Self::CompatibleSourceTooLarge => {
-                "Compatible mode supports native sources with a longest edge up to 1920 pixels."
             }
             #[cfg(any(target_os = "windows", test))]
             Self::NativeQhdSourceRequired => {
@@ -556,7 +556,7 @@ impl ReadyPublication {
     pub(crate) async fn run(
         self,
         generation: u64,
-        format: crate::video_format::VideoFormat,
+        video: crate::video_format::ShareVideo,
         system_audio: bool,
         audio_updates: tokio::sync::watch::Sender<Option<AudioStatusUpdate>>,
         ready: Option<impl std::future::Future<Output = ()>>,
@@ -580,7 +580,12 @@ impl ReadyPublication {
             options.capture = capture;
             // Probe the source for the catalog, then release WGC between viewers.
             options.on_demand = true;
-            options.codec = match format {
+            options.max_size = self
+                .plan
+                .policy
+                .send_limit(video.limit)
+                .map(|(w, h)| moq_video::Size::new(w, h));
+            options.codec = match video.format {
                 crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
                 crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
                 #[cfg(feature = "software-codecs")]
@@ -598,7 +603,7 @@ impl ReadyPublication {
                 source_width = self.plan.info.width,
                 source_height = self.plan.info.height,
                 encoder_kind = self.plan.encoder.name(),
-                codec = format.label(),
+                codec = video.format.label(),
                 "screen publication requested"
             );
 
@@ -654,7 +659,7 @@ impl ReadyPublication {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (generation, format, system_audio, audio_updates, ready, stop);
+            let _ = (generation, video, system_audio, audio_updates, ready, stop);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }
@@ -1145,12 +1150,28 @@ mod tests {
     }
 
     #[test]
-    fn compatible_policy_preserves_native_sizes_up_to_the_existing_limit() {
+    fn compatible_policy_accepts_sources_larger_than_the_selected_limit() {
         assert_eq!(
             VideoEncodingPolicy::default(),
             VideoEncodingPolicy::Compatible
         );
+        use crate::video_format::ResolutionLimit::*;
+        let compatible = VideoEncodingPolicy::Compatible;
+        assert_eq!(compatible.send_limit(P720), Some((1280, 720)));
+        assert_eq!(compatible.send_limit(P1080), Some((1920, 1080)));
         for info in [
+            PublicationInfo {
+                width: 3840,
+                height: 2160,
+            },
+            PublicationInfo {
+                width: 2560,
+                height: 1440,
+            },
+            PublicationInfo {
+                width: 1440,
+                height: 2560,
+            },
             PublicationInfo {
                 width: 1280,
                 height: 720,
@@ -1183,10 +1204,14 @@ mod tests {
             .expect("native landscape QHD");
         assert_eq!(plan.info, info);
         assert_eq!(plan.encoder, EncoderRequirement::HardwareOnly);
+        use crate::video_format::ResolutionLimit::*;
+        for limit in [P720, P1080] {
+            assert_eq!(plan.policy.send_limit(limit), None);
+        }
     }
 
     #[test]
-    fn policies_reject_mismatched_empty_and_oversized_sources() {
+    fn policies_reject_mismatched_qhd_and_empty_sources() {
         let qhd = VideoEncodingPolicy::NativeQhdHardware;
         for info in [
             PublicationInfo {
@@ -1211,14 +1236,6 @@ mod tests {
                 Err(PublicationFailure::NativeQhdSourceRequired)
             );
         }
-        assert!(
-            VideoEncodingPolicy::Compatible
-                .resolve(PublicationInfo {
-                    width: 2560,
-                    height: 1440,
-                })
-                .is_err()
-        );
         assert!(
             VideoEncodingPolicy::Compatible
                 .resolve(PublicationInfo {

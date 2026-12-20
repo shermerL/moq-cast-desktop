@@ -195,7 +195,7 @@ fn show_inner(
                             ui.add_space(6.0);
                             paint_sources(
                                 ui,
-                                (content.height() * 0.34).clamp(64.0, 200.0),
+                                (content.height() - 372.0).clamp(64.0, 200.0),
                                 &mut command,
                                 selected,
                             );
@@ -315,7 +315,7 @@ fn show_inner(
                 ui.set_width(ui.available_width());
                 paint_sources(
                     ui,
-                    (content.height() - 240.0).clamp(48.0, 240.0),
+                    (content.height() - 416.0).clamp(48.0, 240.0),
                     &mut command,
                     selected,
                 );
@@ -482,7 +482,7 @@ fn show_inner(
                         connection: snapshot.relay.lifecycle.generation(),
                         prefix,
                         system_audio: *audio,
-                        format: format.selected(),
+                        video: format.video(),
                         source: snapshot
                             .sources
                             .selected(selected.as_ref())
@@ -490,7 +490,7 @@ fn show_inner(
                     },
                     _ => UserCommand::StartScreenShare {
                         system_audio: *audio,
-                        format: format.selected(),
+                        video: format.video(),
                         source: snapshot
                             .sources
                             .selected(selected.as_ref())
@@ -710,9 +710,9 @@ mod layout_checks {
                 .is_none()
         );
         let sent = frame(vec![button(false)]).0;
-        assert!(
-            matches!(sent, Some(UserCommand::StartRelayShare { source:s, prefix:p, system_audio:true, format:crate::video_format::VideoFormat::H264, .. }) if s == source && p == prefix)
-        );
+        assert!(matches!(sent, Some(UserCommand::StartRelayShare {
+                source: s, prefix: p, system_audio: true, video, ..
+            }) if s == source && p == prefix && video == crate::video_format::ShareVideo::default()));
     }
 
     #[test]
