@@ -25,6 +25,8 @@
 //! MFT, for one, runs CBR when asked for a mode it lacks, so what the MFT lists
 //! decides, not whether setting the mode succeeds.
 
+mod av1;
+
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -134,6 +136,7 @@ enum Phase {
 /// What a streaming MFT needs between calls.
 struct Stream {
 	output: Output,
+	av1: av1::Sequence,
 	/// How many inputs the MFT has asked for, one `METransformNeedInput` each,
 	/// that it has not been fed yet. An MFT can ask for several at once, and it
 	/// asks for no more until those are fed, so collapsing them into a flag
@@ -255,6 +258,7 @@ impl MediaFoundation {
 		}
 		self.phase = Phase::Streaming(Stream {
 			output,
+			av1: av1::Sequence::default(),
 			requested: 0,
 			discontinuity: false,
 		});
@@ -709,7 +713,7 @@ impl MediaFoundation {
 					"Media Foundation AV1 expected sample time {fed}, got {sample_time:?}"
 				)));
 			}
-			let keyframe = av1_keyframe(&payload, timestamp)?;
+			let keyframe = self.stream()?.av1.is_keyframe(&payload)?;
 			self.pending.pop_front();
 			return Ok(Some(Encoded::new(timestamp, payload, keyframe)));
 		}
@@ -771,6 +775,7 @@ impl MediaFoundation {
 				// The new stream asks afresh for whatever input it wants.
 				stream.requested = 0;
 				stream.discontinuity = true;
+				stream.av1 = av1::Sequence::default();
 				Ok(())
 			}
 			Err(err) => {
@@ -1219,20 +1224,6 @@ fn device_manager(device: &ID3D11Device) -> Result<IMFDXGIDeviceManager, Error> 
 	Ok(manager)
 }
 
-/// The SDK splitter buffers incomplete OBUs. An MFT sample must already be
-/// one whole temporal unit, with no trailing bytes left for the next sample.
-fn av1_keyframe(payload: &[u8], timestamp: Timestamp) -> Result<bool, Error> {
-	let mut split = moq_mux::codec::av1::Split::new();
-	let mut frames = split.decode(payload, timestamp)?;
-	frames.extend(split.flush(timestamp)?);
-	match frames.as_slice() {
-		[frame] if frame.payload.len() == payload.len() => Ok(frame.keyframe),
-		_ => Err(Error::Codec(
-			"expected one complete Media Foundation AV1 temporal unit".into(),
-		)),
-	}
-}
-
 /// Copy an output sample's contiguous bytes into an owned [`Bytes`].
 fn sample_to_bytes(sample: &IMFSample) -> Result<Bytes, Error> {
 	let buffer = unsafe {
@@ -1272,18 +1263,6 @@ fn variant_bool(value: bool) -> VARIANT {
 mod tests {
 	use super::super::test_util::{Scene, spend};
 	use super::*;
-
-	#[test]
-	fn av1_samples_must_contain_one_complete_temporal_unit() {
-		let key = [0x12, 0, 0x0a, 1, 0, 0x32, 1, 0x10];
-		let delta = [0x12, 0, 0x32, 2, 0x30, 0x11];
-		assert!(av1_keyframe(&key, Timestamp::ZERO).unwrap());
-		assert!(!av1_keyframe(&delta, Timestamp::ZERO).unwrap());
-		assert!(av1_keyframe(&[], Timestamp::ZERO).is_err());
-		assert!(av1_keyframe(&key[..5], Timestamp::ZERO).is_err());
-		assert!(av1_keyframe(&[&key[..], &delta[..]].concat(), Timestamp::ZERO).is_err());
-		assert!(av1_keyframe(&[&delta[..], &[0x32, 2, 0]].concat(), Timestamp::ZERO).is_err());
-	}
 
 	/// How the first hardware MFT for `codec` settles `qp`, or `None` without
 	/// one. Panics if the MFT refuses `qp`, so a refusal fails the test rather

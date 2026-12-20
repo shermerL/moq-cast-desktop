@@ -248,6 +248,7 @@ objc2-foundation = { version = "0.3.2" }
 objc2-screen-capture-kit = { version = "0.3.2" }
 
 [target.'cfg(target_os="windows")'.dependencies]
+scuffle-av1 = "0.1.4"
 # Native Media Foundation webcam capture + hardware H.264 encode (replaces
 # nokhwa). An `IMFSourceReader` backed by a D3D11 device hands us NV12 textures
 # that feed a hardware encoder MFT zero-copy; without a GPU it falls back to CPU
