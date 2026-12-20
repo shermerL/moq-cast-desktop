@@ -3312,6 +3312,7 @@ dependencies = [
  "openh264-sys2",
  "pipewire",
  "pollster 1.0.1",
+ "scuffle-av1",
  "sync_wrapper",
  "test-env",
  "thiserror 2.0.20",
