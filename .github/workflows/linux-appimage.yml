@@ -216,13 +216,17 @@ jobs:
           }
 
           av1=decode::decoder::tests::av1_software_decoder_matches_build_features
+          nvenc_av1=encode::backend::nvenc::tests::av1_unavailable_hardware_respects_the_requested_backend
           features=(--features software-codecs)
+          exact encode::backend::nvenc::tests::av1_requires_a_sequence_header_and_a_shown_keyframe_together
+          exact "$nvenc_av1"
           exact encode::publisher::tests::software_formats_publish_the_probed_rendition
           video_tests software::tests::av1_uses_declared_matrix_and_range software::tests
           video_tests decode::backend::vpx::tests::every_picture_matches_the_reference decode::backend::vpx::tests
           exact "$av1"
 
           features=(--no-default-features --features capture,nvidia,openh264,pipewire)
+          exact "$nvenc_av1"
           exact "$av1"
           exact capture::tests::linux_application_capture_is_refused_without_opening_a_backend
           video_tests capture::cleanup::tests::source_loss_remains_terminal_when_demand_idle_wins capture::cleanup::tests

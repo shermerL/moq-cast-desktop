@@ -60,7 +60,7 @@ mediacodec = ["dep:ndk"]
 # zero-copy transcode path. Everything is dlopen'd at runtime, so a build with
 # this on still links GPU-less and starts driverless, falling back to the next
 # encoder or decoder.
-nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading"]
+nvidia = ["dep:ash", "dep:cudarc", "dep:kodecs-nvenc", "dep:libloading", "dep:scuffle-av1"]
 # Vulkan Video encoding of external images on Linux. Opt in to compile the
 # compute shader with naga. The driver is loaded at runtime.
 vulkan-video = ["dep:ash", "dep:bytemuck", "dep:naga"]
@@ -242,6 +242,8 @@ ashpd = { version = "0.13", optional = true, default-features = false, features 
 # (see frame/nv12_resize.ptx) that the driver JIT-compiles.
 cudarc = { version = "0.19", default-features = false, optional = true, features = ["driver", "fallback-dynamic-loading", "cuda-12020", "nvrtc"] }
 kodecs-nvenc = { version = "0.5.0", optional = true }
+# Read NVENC's sized OBUs with the same header parser as moq-mux.
+scuffle-av1 = { version = "0.1.4", optional = true }
 # Native V4L2 webcam capture and, behind the `v4l2` feature, the M2M hardware
 # codecs. A fork of `v4l` (moq-dev/kodecs) with the videodev2.h
 # bindings checked in, so the build needs no libclang or kernel headers. It

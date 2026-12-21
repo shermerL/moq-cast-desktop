@@ -1,12 +1,12 @@
 use super::*;
 
 /// A mid-gray RGBA frame, encodable without a camera.
-fn gray_rgba(width: u32, height: u32) -> Vec<u8> {
+pub(super) fn gray_rgba(width: u32, height: u32) -> Vec<u8> {
 	vec![0x80u8; width as usize * height as usize * 4]
 }
 
 /// Wrap a 320x240 gray RGBA buffer as the `index`th frame of a 30fps stream.
-fn gray_frame(rgba: &[u8], index: u64) -> crate::Frame {
+pub(super) fn gray_frame(rgba: &[u8], index: u64) -> crate::Frame {
 	let surface = crate::Surface::rgba(rgba, crate::Size::new(320, 240)).unwrap();
 	crate::Frame::new(moq_net::Timestamp::from_micros(index * 33_333).unwrap(), surface)
 }

@@ -1,17 +1,17 @@
-//! Hardware H.264 / H.265 backend via NVIDIA NVENC (`kodecs-nvenc` + cudarc).
+//! Hardware H.264 / H.265 / AV1 backend via NVIDIA NVENC (`kodecs-nvenc` + cudarc).
 //!
-//! Linux only, always-on (cfg-gated). The NVENC API lives in the driver
+//! Linux only, with the `nvidia` feature. The NVENC API lives in the driver
 //! (`libnvidia-encode.so`) and cudarc loads CUDA dynamically, so this is not a
-//! build-time dependency on the CUDA toolkit. NVENC emits Annex-B with in-band
+//! build-time dependency on the CUDA toolkit. H.264 and H.265 use Annex-B with in-band
 //! parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for H.265), matching the
-//! inline avc3 / hev1 mode directly. The codec is chosen by [`Config::codec`];
-//! only the codec GUID differs, the preset / GOP / rate-control setup is shared.
+//! inline avc3 / hev1 mode directly. AV1 uses low-overhead OBUs with an inline
+//! sequence header at each keyframe. The probe opens an AV1 Main session and
+//! encodes a frame through the same NV12 input path as the live encoder.
 //! [`Config::preset`] picks the NVENC preset (P1, P4, or P7); see [`nvenc_preset`].
 //! Rate control is a constant quality target under the cap ([`target_quality`]),
 //! bounded by the minimum and maximum QP when [`Config::qp`] sets them.
 //!
-//! Three hardware details this backend gets right (all verified on a Linux +
-//! NVIDIA box, see the tests below):
+//! Three hardware details verified for H.264 and H.265 on Linux + NVIDIA:
 //!   1. A forced keyframe uses the `FORCEIDR` picture flag, not `pictureType`.
 //!      Picture-type decision stays on (the low-latency presets are tuned for
 //!      it), which makes NVENC ignore `pictureType`; `FORCEIDR` still applies and
@@ -45,12 +45,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use cudarc::driver::CudaContext;
 use kodecs_nvenc::sys::nvEncodeAPI::{
-	GUID, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE,
-	NV_ENC_PARAMS_RC_MODE, NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_QP,
-	NV_ENC_TUNING_INFO, NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC,
-	NV_ENC_VUI_VIDEO_FORMAT,
+	GUID, NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BFRAME_REF_MODE, NV_ENC_BUFFER_FORMAT, NV_ENC_CODEC_AV1_GUID,
+	NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_INPUT_RESOURCE_TYPE, NV_ENC_PARAMS_RC_MODE,
+	NV_ENC_PRESET_P1_GUID, NV_ENC_PRESET_P4_GUID, NV_ENC_PRESET_P7_GUID, NV_ENC_QP, NV_ENC_TUNING_INFO,
+	NV_ENC_VUI_COLOR_PRIMARIES, NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
 };
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
+use scuffle_av1::{ObuHeader, ObuType};
 
 use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
@@ -60,12 +61,14 @@ use crate::{Error, Frame};
 
 pub(crate) const NAME: &str = "nvenc";
 
-/// The NVENC codec GUID for a requested [`Codec`]. The presets, GOP, and rate
-/// control are codec-agnostic, so this is the only codec-dependent input.
+const NV12: NV_ENC_BUFFER_FORMAT = NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12;
+
+/// The NVENC codec GUID for a requested [`Codec`].
 fn codec_guid(codec: Codec) -> Result<GUID, Error> {
 	Ok(match codec {
 		Codec::H264 => NV_ENC_CODEC_H264_GUID,
 		Codec::H265 => NV_ENC_CODEC_HEVC_GUID,
+		Codec::Av1 => NV_ENC_CODEC_AV1_GUID,
 		other => return Err(Error::UnsupportedCodec(format!("NVENC cannot encode {other:?}"))),
 	})
 }
@@ -85,7 +88,7 @@ fn nvenc_preset(preset: Preset) -> (GUID, &'static str) {
 	}
 }
 
-/// The constant-quality level (NVENC's CQ, on the QP scale) for each codec: the
+/// The constant-quality level (NVENC's CQ, on the QP scale) for H.264 and H.265: the
 /// coarsest that kept a 720p30 talking head at VMAF 95, the usual mark for
 /// transparent, on an RTX 3070 Ti. H.264 under a 4 Mbit/s cap: 95.5 at 1.4
 /// Mbit/s against CBR's 96.7 at 3.5, and 31 fell to 94.9. H.265 under 2.8 Mbit/s:
@@ -93,7 +96,8 @@ fn nvenc_preset(preset: Preset) -> (GUID, &'static str) {
 fn target_quality(codec: Codec) -> u8 {
 	match codec {
 		Codec::H264 => 30,
-		Codec::H265 => 31,
+		// AV1 starts at the HEVC target under the same cap, pending hardware measurements.
+		Codec::H265 | Codec::Av1 => 31,
 		_ => unreachable!("codec_guid rejected other codecs"),
 	}
 }
@@ -129,7 +133,7 @@ pub(crate) struct Nvenc {
 	session: Session,
 	/// Where CUDA frames are scaled for encoding, created by the first one.
 	target: Option<Target>,
-	/// Where CPU frames are written, created by the first one.
+	/// Reusable NV12 buffer for CPU frames.
 	input: Option<Buffer>,
 	/// The output of every encode, which completes before the next begins.
 	output: Option<Bitstream>,
@@ -179,6 +183,14 @@ fn busy(e: &kodecs_nvenc::EncodeError) -> bool {
 	)
 }
 
+fn session_error(operation: &str, error: kodecs_nvenc::EncodeError) -> Error {
+	if busy(&error) {
+		Error::EncoderBusy(error.to_string())
+	} else {
+		Error::Codec(format!("NVENC {operation}: {error}"))
+	}
+}
+
 impl Nvenc {
 	pub(crate) fn open(config: &Config) -> Result<Box<dyn Backend>, Error> {
 		Encoder::load().map_err(|error| Error::codec(anyhow::anyhow!("NVENC unavailable: {error}")))?;
@@ -191,7 +203,6 @@ impl Nvenc {
 			)));
 		}
 
-		// cudarc 0.19's DriverError is Debug-only (no Display), so format with `{e:?}`.
 		let codec_guid = codec_guid(config.codec)?;
 
 		let cuda = input_context(config.input, &config.device)?;
@@ -241,7 +252,7 @@ impl Nvenc {
 			cfg.rcParams.maxQP = frame_qp(max.min(Qp::LIMIT));
 		}
 
-		// Two codec-specific knobs the importer relies on, verified on hardware:
+		// Two H.264/H.265 knobs the importer relies on, verified on hardware:
 		//   - repeatSPSPPS: emit the parameter sets in-band ahead of *every* IDR,
 		//     not just the first. A moq subscriber can join at any keyframe and the
 		//     avc3 / hev1 importer reads SPS/PPS (plus VPS for HEVC) from each one;
@@ -250,7 +261,7 @@ impl Nvenc {
 		//   - idrPeriod == gopLength: make every periodic I-frame an IDR (a clean
 		//     random-access point), so each GOP boundary is joinable.
 
-		// State the color space in the SPS so a decoder doesn't fall back to
+		// State the color space in the SPS or sequence header so a decoder doesn't fall back to
 		// guessing it from the frame height. The SDR curve goes out as BT.709 (1)
 		// whatever the matrix, as every backend emits it; see `Color::code_points`.
 		let color = config.resolved_color();
@@ -274,9 +285,29 @@ impl Nvenc {
 		// SAFETY: the preset config's codec union was initialized by
 		// `get_preset_config` for `codec_guid`, so we write the matching arm.
 		unsafe {
-			// The two codecs' VUI structs are distinct types with identical fields,
+			// The H.264 and H.265 VUI structs are distinct types with identical fields,
 			// so the assignments are written per-arm rather than shared.
 			match config.codec {
+				Codec::Av1 => {
+					cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+					cfg.rcParams.set_enableLookahead(0);
+					cfg.rcParams.set_enableExtLookahead(0);
+					cfg.rcParams.lookaheadDepth = 0;
+
+					let av1 = &mut cfg.encodeCodecConfig.av1Config;
+					av1.set_chromaFormatIDC(1);
+					av1.set_inputPixelBitDepthMinus8(0);
+					av1.set_pixelBitDepthMinus8(0);
+					av1.set_outputAnnexBFormat(0);
+					av1.set_disableSeqHdr(0);
+					av1.set_repeatSeqHdr(1);
+					av1.idrPeriod = interval;
+					av1.useBFramesAsRef = NV_ENC_BFRAME_REF_MODE::NV_ENC_BFRAME_REF_MODE_DISABLED;
+					av1.colorPrimaries = primaries;
+					av1.transferCharacteristics = transfer;
+					av1.matrixCoefficients = matrix;
+					av1.colorRange = u32::from(color.range == Range::Full);
+				}
 				Codec::H264 => {
 					cfg.encodeCodecConfig.h264Config.set_repeatSPSPPS(1);
 					cfg.encodeCodecConfig.h264Config.idrPeriod = interval;
@@ -325,14 +356,20 @@ impl Nvenc {
 		// NV12 is NVENC's native input layout and what NVDEC emits, so a CUDA
 		// frame registers directly; the CPU path interleaves I420 chroma on write.
 		let session = encoder
-			.start_session(NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_NV12, init)
-			.map_err(|e| {
-				if busy(&e) {
-					Error::EncoderBusy(e.to_string())
-				} else {
-					Error::codec(anyhow::anyhow!("NVENC start session: {e}"))
-				}
-			})?;
+			.start_session(NV12, init)
+			.map_err(|e| session_error("start session", e))?;
+
+		// kodecs-nvenc 0.5 defers the input format to buffer creation. Check it
+		// while Auto can still select a software encoder, then reuse the buffer.
+		let input = if config.codec == Codec::Av1 && config.input.is_none() {
+			Some(
+				session
+					.create_input_buffer()
+					.map_err(|e| session_error("AV1 input buffer", e))?,
+			)
+		} else {
+			None
+		};
 
 		tracing::info!(
 			encoder = NAME,
@@ -360,7 +397,7 @@ impl Nvenc {
 				.transpose()?,
 			scaler: cuda::Scaler::default(),
 			target: None,
-			input: None,
+			input,
 			output: None,
 			size: config.size(),
 			ready: VecDeque::new(),
@@ -408,6 +445,7 @@ impl Backend for Nvenc {
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC output bitstream: {e}")))?,
 		};
 
+		let first = self.timestamp == 0;
 		let params = kodecs_nvenc::EncodePictureParams {
 			input_timestamp: self.timestamp,
 			force_idr: cut,
@@ -502,14 +540,21 @@ impl Backend for Nvenc {
 			data
 		};
 
-		// The bitstream lock above is synchronous, so this is that frame's output.
-		if !data.is_empty() {
-			// Read from the bytes rather than the driver's picture type: the
-			// bitstream is what a subscriber starts decoding at.
-			let keyframe = keyframe_annexb(self.codec, &data);
-			self.ready
-				.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
-		}
+		// Determine join points from the bytes a subscriber receives, not the driver's picture type.
+		let keyframe = if self.codec == Codec::Av1 {
+			let keyframe = av1_keyframe(&data)?;
+			if (first || cut) && !keyframe {
+				return Err(Error::Codec("NVENC did not emit the required AV1 keyframe".into()));
+			}
+			keyframe
+		} else {
+			if data.is_empty() {
+				return Ok(());
+			}
+			keyframe_annexb(self.codec, &data)
+		};
+		self.ready
+			.push_back(Encoded::new(frame.timestamp, Bytes::from(data), keyframe));
 		Ok(())
 	}
 
@@ -551,6 +596,69 @@ impl Backend for Nvenc {
 	}
 }
 
+/// NVENC emits one visible AV1 picture per submission. The mux splitter marks
+/// either a sequence header or a KEY_FRAME as a keyframe. For a late join we
+/// need both, in that order, in the same packet.
+fn av1_keyframe(mut data: &[u8]) -> Result<bool, Error> {
+	let mut sequence = false;
+	let mut keyframe = None;
+	let mut tiles = false;
+	while !data.is_empty() {
+		let header = ObuHeader::parse(&mut data).map_err(|e| Error::Codec(format!("NVENC AV1 OBU header: {e}")))?;
+		let size = header
+			.size
+			.and_then(|n| u32::try_from(n).ok())
+			.ok_or_else(|| Error::Codec("NVENC AV1 expected a sized OBU".into()))?;
+		let (mut payload, rest) = data
+			.split_at_checked(size as usize)
+			.ok_or_else(|| Error::Codec("NVENC AV1 truncated OBU".into()))?;
+		data = rest;
+		match header.obu_type {
+			ObuType::SequenceHeader => {
+				let seq = scuffle_av1::seq::SequenceHeaderObu::parse(header, &mut payload)
+					.map_err(|e| Error::Codec(format!("NVENC AV1 sequence header: {e}")))?;
+				if sequence
+					|| keyframe.is_some()
+					|| seq.still_picture
+					|| seq.seq_profile != 0
+					|| seq.color_config.bit_depth != 8
+					|| seq.color_config.mono_chrome
+				{
+					return Err(Error::Codec(
+						"NVENC expected one AV1 Main 8-bit video sequence header before the frame".into(),
+					));
+				}
+				sequence = true;
+			}
+			ObuType::Frame | ObuType::FrameHeader => {
+				let Some(&first) = payload.first() else {
+					return Err(Error::Codec("NVENC AV1 empty frame header".into()));
+				};
+				// Non-still video: show_existing_frame, frame_type (2 bits), show_frame.
+				if keyframe.is_some() || first & 0x90 != 0x10 {
+					return Err(Error::Codec("NVENC AV1 expected one new visible picture".into()));
+				}
+				keyframe = Some(first & 0x60 == 0);
+				tiles = header.obu_type == ObuType::Frame && payload.len() > 1;
+			}
+			ObuType::TileGroup if keyframe.is_some() && !payload.is_empty() => tiles = true,
+			ObuType::TemporalDelimiter if sequence || keyframe.is_some() => {
+				return Err(Error::Codec("NVENC AV1 unexpected temporal unit boundary".into()));
+			}
+			_ => {}
+		}
+	}
+	let Some(keyframe) = keyframe.filter(|_| tiles) else {
+		return Err(Error::Codec("NVENC AV1 missing complete picture".into()));
+	};
+	if keyframe != sequence {
+		return Err(Error::Codec(
+			"NVENC AV1 keyframe and sequence header must occur together".into(),
+		));
+	}
+	Ok(keyframe)
+}
+
 /// Block on the output bitstream and copy it out, handing back both buffers
 /// for the next frame. The lock returning is also what guarantees NVENC
 /// finished reading the frame's input resource, so call this while that input
@@ -565,6 +673,7 @@ fn drain_output<I>(submission: kodecs_nvenc::Submission<I>) -> Result<(Vec<u8>, 
 /// The CUDA device NVENC opens: the declared Vulkan device's, the named render
 /// node's, or the first, refusing a render node that is not the Vulkan device.
 fn input_context(input: Option<vulkan::Device>, named: &crate::Device) -> Result<Arc<CudaContext>, Error> {
+	// cudarc 0.19's DriverError is Debug-only (no Display), so format with `{e:?}`.
 	let ordinal = cuda::ordinal(named)?;
 	let Some(device) = input else {
 		return CudaContext::new(ordinal.unwrap_or(0)).map_err(|e| Error::codec(anyhow::anyhow!("CUDA init: {e:?}")));
@@ -679,6 +788,117 @@ mod tests {
 			message.contains("NVENC unavailable"),
 			"loader reason missing: {message}"
 		);
+	}
+
+	#[test]
+	fn av1_requires_a_sequence_header_and_a_shown_keyframe_together() {
+		// The first IVF packet starts with a temporal delimiter and a 14-byte
+		// sequence header. Use its real multi-byte OBU length and coded picture.
+		let ivf = include_bytes!("../../../../../../shared/codec-probe/vectors/motion-av1.ivf");
+		let len = u32::from_le_bytes(ivf[32..36].try_into().unwrap()) as usize;
+		let key = &ivf[44..44 + len];
+		let (prefix, picture) = key.split_at(18);
+		assert!(av1_keyframe(key).unwrap());
+		assert!(av1_keyframe(prefix).is_err());
+		assert!(av1_keyframe(picture).is_err());
+		assert!(av1_keyframe(&key[..key.len() - 1]).is_err());
+		assert!(av1_keyframe(&[0, 0, 1, 0x65]).is_err());
+		assert!(av1_keyframe(&[0x32, 1, 0x80]).is_err()); // show_existing_frame
+		let inter = &[0x1a, 1, 0x30, 0x22, 1, 0][..]; // FRAME_HEADER + TILE_GROUP
+		assert!(!av1_keyframe(inter).unwrap());
+		assert!(av1_keyframe(&[prefix, inter].concat()).is_err());
+		assert!(av1_keyframe(&[key, inter].concat()).is_err());
+		assert!(av1_keyframe(&[prefix, &[0x12, 0], picture].concat()).is_err());
+	}
+
+	#[tokio::test]
+	async fn av1_unavailable_hardware_respects_the_requested_backend() {
+		use crate::encode;
+
+		assert_eq!(codec_guid(Codec::Av1).unwrap(), NV_ENC_CODEC_AV1_GUID);
+		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		config.codec = Codec::Av1;
+		// CI exercises the missing driver. On NVIDIA hosts, select a node
+		// NVENC cannot drive to exercise the same refusal without a GPU session.
+		if driver_available() {
+			config.device = crate::Device::Video("/dev/video0".into());
+		}
+		for backend in [encode::Backend::Hardware, encode::Backend::Named(NAME.into())] {
+			config.backend = backend;
+			assert_eq!(encode::backend::candidates(Codec::Av1, &config.backend), [(NAME, true)]);
+			let error = config.probe().await.unwrap_err();
+			assert!(
+				matches!(&error, Error::NoEncoder(reason) if reason.contains(NAME)),
+				"{error}"
+			);
+		}
+		config.backend = encode::Backend::Auto;
+		#[cfg(feature = "software-codecs")]
+		check_av1_join_points(config, "libaom").await;
+		#[cfg(not(feature = "software-codecs"))]
+		assert!(matches!(config.probe().await, Err(Error::NoEncoder(_))));
+	}
+
+	#[cfg(feature = "software-codecs")]
+	#[tokio::test]
+	#[ignore = "requires an NVIDIA device and driver with AV1 encoding support"]
+	async fn av1_nvenc_periodic_and_forced_keyframes_decode_in_isolation() {
+		let mut config = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
+		config.codec = Codec::Av1;
+		config.backend = crate::encode::Backend::Hardware;
+		check_av1_join_points(config, NAME).await;
+	}
+
+	#[cfg(feature = "software-codecs")]
+	async fn check_av1_join_points(mut config: Config, expected_backend: &str) {
+		use super::nvidia::{gray_frame, gray_rgba};
+		use crate::{decode, encode};
+
+		config.join = std::time::Duration::from_millis(100);
+		let rgba = gray_rgba(320, 240);
+		let (probed, sink) = config.probe_frame(gray_frame(&rgba, 0)).await.unwrap();
+		assert_eq!(sink.name(), expected_backend);
+		assert!(matches!(probed.codec, hang::catalog::VideoCodec::AV1(_)));
+		if expected_backend == NAME {
+			assert_eq!(probed.reorder, Some(0));
+			assert_eq!(probed.delay, Some(std::time::Duration::ZERO));
+		}
+		drop(sink);
+
+		let mut encoder = encode::Encoder::new(&config).unwrap();
+		assert_eq!(encoder.name(), expected_backend);
+		for i in 0..6 {
+			// Stay below the timestamp-based cut so frame 3 tests the codec's own GOP.
+			let mut frame = gray_frame(&rgba, i);
+			frame.timestamp = moq_net::Timestamp::from_micros(i * 1_000).unwrap();
+			if i == 5 {
+				encoder.cut().unwrap();
+			}
+			let packets = encoder.encode_all(&frame).unwrap();
+			assert_eq!(packets.len(), 1, "held frame {i}");
+			let packet = &packets[0];
+			assert_eq!(packet.timestamp, frame.timestamp);
+			assert_eq!(packet.keyframe, matches!(i, 0 | 3 | 5), "frame {i}");
+			assert_eq!(av1_keyframe(&packet.payload).unwrap(), packet.keyframe);
+			if packet.keyframe {
+				let catalog = encode::packet_config(Codec::Av1, &packets).unwrap();
+				assert!(probed.same_identity(&catalog));
+				assert_eq!(catalog.coded_width.zip(catalog.coded_height), Some((320, 240)));
+				let mut options = decode::Config::new();
+				options.backend = decode::Backend::Software;
+				let mut decoder = decode::Decoder::new(&catalog, &options).unwrap();
+				let frames = decoder
+					.decode_all(&packet.payload, packet.timestamp, packet.keyframe)
+					.unwrap();
+				assert_eq!(frames.len(), 1);
+				assert_eq!(frames[0].size(), frame.size());
+				assert_eq!(frames[0].timestamp, packet.timestamp);
+				let decoded = frames[0].surface.to_i420().unwrap();
+				let expected = frame.surface.to_i420().unwrap();
+				assert!(decoded.y()[0].abs_diff(expected.y()[0]) < 8);
+			}
+		}
+		assert!(encoder.flush_all().unwrap().is_empty());
 	}
 }
 
