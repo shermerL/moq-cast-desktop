@@ -702,12 +702,18 @@ mod tests {
 
             let frame = tokio::time::timeout(Duration::from_secs(1), async {
                 use moq_mux::container::Read;
-                let mut boundary = epoch_us == 1_000_000;
+                let mut ended_group = None;
                 loop {
                     match reader.read().await.unwrap().expect("published audio") {
-                        Read::End { .. } => boundary = true,
-                        Read::Frame { frame, .. } if boundary => break frame,
-                        Read::Frame { .. } => continue, // Previous epoch's remaining packets.
+                        Read::End { group, .. } => ended_group = Some(group),
+                        Read::Frame { group, frame, .. } => {
+                            // End can precede the old encoder's drain packets in the same group.
+                            if epoch_us == 1_000_000
+                                || ended_group.is_some_and(|ended| group != ended)
+                            {
+                                break frame;
+                            }
+                        }
                         event => panic!("unexpected audio event: {event:?}"),
                     }
                 }
