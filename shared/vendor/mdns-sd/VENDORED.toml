@@ -10,3 +10,7 @@ license = "Apache-2.0 OR MIT"
 # Match 0.22.0's PTR-only responder. The later ANY and QCLASS changes
 # are not part of this backport. Keep the override until the selected
 # upstream version includes the fix and passes the subtype packet tests.
+
+# Local cache recovery: expire a shared SRV for all PTR owners and resolve
+# again while a matching browse and PTR remain active.
+# A browse also requests missing TXT for an otherwise resolved service.

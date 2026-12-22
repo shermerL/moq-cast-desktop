@@ -409,9 +409,6 @@ impl DnsCache {
                                 .entry(ty_domain.to_string())
                                 .or_insert_with(HashSet::new)
                                 .insert(instance_name.to_string());
-
-                            // don't keep empty value for this key.
-                            self.srv.remove(instance_name);
                         }
                     }
 
@@ -438,6 +435,11 @@ impl DnsCache {
             });
         }
 
+        // Parent and subtype PTRs can share the same SRV. Let every owner
+        // observe its expiry before discarding the empty record set.
+        if !expired_instances.is_empty() {
+            self.srv.retain(|_, records| !records.is_empty());
+        }
         expired_instances
     }
 

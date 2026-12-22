@@ -201,3 +201,197 @@ fn one_packet_can_query_both_parent_and_subtype() {
         }
     }
 }
+
+fn browser(ty: &str) -> (Zeroconf, Receiver<ServiceEvent>) {
+    let mut listener = packet_daemon();
+    let (tx, rx) = flume::unbounded();
+    listener.service_queriers.insert(ty.to_owned(), tx);
+    (listener, rx)
+}
+
+#[test]
+fn expired_srv_resolves_again_while_the_subtype_ptr_is_known() {
+    let (mut listener, events) = browser(SUBTYPE);
+    listener.handle_response(response(&[SUBTYPE], None).unwrap(), INDEX);
+    assert!(events
+        .try_iter()
+        .any(|e| matches!(e, ServiceEvent::ServiceResolved(_))));
+
+    let now = Instant::now() + Duration::from_secs(121);
+    listener.expire_services(now);
+    assert!(matches!(events.try_recv(), Ok(ServiceEvent::ServiceRemoved(_, id)) if id == INSTANCE));
+    assert!(listener.cache.get_srv(INSTANCE).is_none());
+    assert_eq!(
+        listener
+            .cache
+            .get_known_answers(SUBTYPE, RRType::PTR, now)
+            .len(),
+        1
+    );
+    assert!(!listener.resolved.contains(INSTANCE));
+    assert!(listener.pending_resolves.contains(INSTANCE));
+    assert!(listener.query_unresolved(INSTANCE));
+
+    listener.cache.evict_expired_addr(now);
+    let mut reply = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+    reply.add_answer_record(DnsSrv::new(
+        INSTANCE,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        0,
+        0,
+        4443,
+        HOST.into(),
+    ));
+    reply.add_additional_answer(DnsAddress::new(
+        HOST,
+        RRType::A,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        120,
+        IpAddr::V4(IP),
+        InterfaceId::default(),
+    ));
+    listener.handle_response(decode(reply, &listener.my_intfs[&INDEX]), INDEX);
+    assert!(
+        matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.port == 4443)
+    );
+    assert!(!listener.pending_resolves.contains(INSTANCE));
+    assert!(listener.resolved.contains(INSTANCE));
+}
+
+#[test]
+fn shared_srv_expires_for_both_browsers_without_duplicate_resolve() {
+    let (mut listener, parent) = browser(PARENT);
+    let (tx, subtype) = flume::unbounded();
+    listener.service_queriers.insert(SUBTYPE.to_owned(), tx);
+    listener.handle_response(response(&[PARENT, SUBTYPE], None).unwrap(), INDEX);
+    let now = Instant::now() + Duration::from_secs(121);
+    listener.expire_services(now);
+    for events in [parent, subtype] {
+        assert_eq!(
+            events
+                .try_iter()
+                .filter(|e| matches!(e, ServiceEvent::ServiceRemoved(_, _)))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(listener.pending_resolves.len(), 1);
+    assert_eq!(listener.retransmissions.len(), 1);
+}
+
+#[test]
+fn expired_ptr_does_not_restart_resolution() {
+    let (mut listener, events) = browser(SUBTYPE);
+    listener.handle_response(response(&[SUBTYPE], None).unwrap(), INDEX);
+    let now = Instant::now() + Duration::from_secs(4501);
+    listener.expire_services(now);
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| matches!(e, ServiceEvent::ServiceRemoved(_, _)))
+            .count(),
+        1
+    );
+    assert!(!listener.pending_resolves.contains(INSTANCE));
+    assert!(listener.retransmissions.is_empty());
+}
+
+#[test]
+fn additional_address_updates_the_resolved_service_without_a_removal() {
+    let (mut listener, events) = browser(SUBTYPE);
+    listener.handle_response(response(&[SUBTYPE], None).unwrap(), INDEX);
+    assert!(events
+        .try_iter()
+        .any(|e| matches!(e, ServiceEvent::ServiceResolved(_))));
+    let extra = Ipv4Addr::new(192, 0, 2, 11);
+    let mut reply = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+    reply.add_answer_record(DnsAddress::new(
+        HOST,
+        RRType::A,
+        CLASS_IN,
+        120,
+        IpAddr::V4(extra),
+        InterfaceId::default(),
+    ));
+    listener.handle_response(decode(reply, &listener.my_intfs[&INDEX]), INDEX);
+    assert!(
+        matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.get_addresses_v4() == HashSet::from([IP,extra]))
+    );
+    assert!(events.try_recv().is_err());
+    assert!(!listener.pending_resolves.contains(INSTANCE));
+}
+
+#[test]
+fn goodbye_cancels_queued_resolution_of_a_missing_srv() {
+    let (mut listener, events) = browser(SUBTYPE);
+    listener.handle_response(response(&[SUBTYPE], None).unwrap(), INDEX);
+    listener.expire_services(Instant::now() + Duration::from_secs(121));
+    assert!(listener.pending_resolves.contains(INSTANCE));
+
+    let mut goodbye = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+    goodbye.add_answer_record(DnsPointer::new(
+        SUBTYPE,
+        RRType::PTR,
+        CLASS_IN,
+        0,
+        INSTANCE.into(),
+    ));
+    listener.handle_response(decode(goodbye, &listener.my_intfs[&INDEX]), INDEX);
+    let queued = listener.retransmissions.pop().unwrap();
+    listener.exec_command(queued.command, true);
+    assert!(!listener.pending_resolves.contains(INSTANCE));
+    assert!(listener.retransmissions.is_empty());
+    assert_eq!(
+        events
+            .try_iter()
+            .filter(|e| matches!(e, ServiceEvent::ServiceResolved(_)))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn missing_txt_can_arrive_after_the_address() {
+    let (mut listener, events) = browser(SUBTYPE);
+    let mut partial = response(&[SUBTYPE], None).unwrap();
+    partial
+        .additionals_mut()
+        .retain(|r| r.get_type() != RRType::TXT);
+    listener.handle_response(partial, INDEX);
+    assert!(events
+        .try_iter()
+        .any(|e| matches!(e, ServiceEvent::ServiceResolved(_))));
+    assert!(listener.pending_resolves.contains(INSTANCE));
+    assert!(listener.query_unresolved(INSTANCE));
+
+    let mut reply = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+    reply.add_answer_record(DnsTxt::new(
+        INSTANCE,
+        CLASS_IN | CLASS_CACHE_FLUSH,
+        4500,
+        b"\x0bapp=desktop".to_vec(),
+    ));
+    listener.handle_response(decode(reply, &listener.my_intfs[&INDEX]), INDEX);
+    assert!(
+        matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.get_property_val_str("app") == Some("desktop"))
+    );
+    assert!(!listener.pending_resolves.contains(INSTANCE));
+    assert!(!listener.query_unresolved(INSTANCE));
+}
+
+#[test]
+fn empty_txt_is_present_and_does_not_trigger_a_query() {
+    let (mut listener, _events) = browser(SUBTYPE);
+    let mut reply = response(&[SUBTYPE], None).unwrap();
+    reply
+        .additionals_mut()
+        .retain(|r| r.get_type() != RRType::TXT);
+    reply
+        .additionals_mut()
+        .push(DnsTxt::new(INSTANCE, CLASS_IN | CLASS_CACHE_FLUSH, 4500, vec![0]).boxed());
+    listener.handle_response(reply, INDEX);
+    assert!(listener.resolved.contains(INSTANCE));
+    assert!(!listener.pending_resolves.contains(INSTANCE));
+    assert!(!listener.query_unresolved(INSTANCE));
+}

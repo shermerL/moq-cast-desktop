@@ -1949,15 +1949,7 @@ impl Zeroconf {
             // check and evict expired records in our cache
             let now = Instant::now();
 
-            // Notify service listeners about the expired records.
-            let expired_services = self.cache.evict_expired_services(now);
-            if !expired_services.is_empty() {
-                debug!(
-                    "run: send {} service removal to listeners",
-                    expired_services.len()
-                );
-                self.notify_service_removal(expired_services);
-            }
+            self.expire_services(now);
 
             // Notify hostname listeners about the expired records.
             let expired_addrs = self.cache.evict_expired_addr(now);
@@ -3158,7 +3150,11 @@ impl Zeroconf {
         true
     }
 
-    /// Returns true, if sent query. Returns false if SRV already exists.
+    fn needs_txt(&self, instance: &str) -> bool {
+        self.cache.get_txt(instance).map_or(true, Vec::is_empty)
+    }
+
+    /// Returns true when a follow-up query was sent.
     fn query_unresolved(&mut self, instance: &str) -> bool {
         if !valid_instance_name(instance) {
             trace!("instance name {} not valid", instance);
@@ -3192,11 +3188,17 @@ impl Zeroconf {
             return true;
         }
 
+        // A valid host and address can precede the TXT carrying application
+        // metadata. Ask for the missing record without rejecting that service.
+        if self.needs_txt(instance) {
+            self.send_query(instance, RRType::TXT);
+            return true;
+        }
+
         false
     }
 
-    /// Re-issues follow-up queries (SRV / address) for every instance of
-    /// `ty_domain` that has been found via PTR but is not yet resolved.
+    /// Re-issues follow-up queries for live PTRs missing SRV, addresses or TXT.
     ///
     /// This is meant to be driven by the browse retransmission cycle so a
     /// pending instance keeps being queried for as long as the browse is
@@ -3213,7 +3215,7 @@ impl Zeroconf {
         }
 
         for instance in instances {
-            if !self.resolved.contains(&instance) {
+            if !self.resolved.contains(&instance) || self.needs_txt(&instance) {
                 self.query_unresolved(&instance);
             }
         }
@@ -3891,7 +3893,11 @@ impl Zeroconf {
         }
 
         for instance in resolved.drain() {
-            self.pending_resolves.remove(&instance);
+            if self.needs_txt(&instance) {
+                self.add_pending_resolve(instance.clone());
+            } else {
+                self.pending_resolves.remove(&instance);
+            }
             self.resolved.insert(instance);
         }
 
@@ -4213,6 +4219,26 @@ impl Zeroconf {
         self.add_timer(next_time);
     }
 
+    fn expire_services(&mut self, now: Instant) {
+        let expired = self.cache.evict_expired_services(now);
+        if expired.is_empty() {
+            return;
+        }
+
+        // A PTR can outlive its SRV. A known PTR suppresses further answers,
+        // so re-enter normal resolution for any still-browsed instance.
+        let mut missing_srv = HashSet::new();
+        for instance in expired.values().flatten() {
+            if self.cache.get_srv(instance).is_none() {
+                self.resolved.remove(instance);
+                missing_srv.insert(instance.clone());
+            }
+        }
+        debug!("run: send {} service removal to listeners", expired.len());
+        self.notify_service_removal(expired);
+        self.resolve_updated_instances(&missing_srv);
+    }
+
     /// Sends service removal event to listeners for expired service records.
     /// `expired`: map of service type domain to set of instance names.
     fn notify_service_removal(&mut self, expired: HashMap<String, HashSet<String>>) {
@@ -4521,7 +4547,18 @@ impl Zeroconf {
     }
 
     fn exec_command_resolve(&mut self, instance: String, try_count: u16) {
-        let pending_query = self.query_unresolved(&instance);
+        // A goodbye or a stopped browse can race a queued follow-up.
+        let now = Instant::now();
+        let still_browsed = self.service_queriers.keys().any(|ty| {
+            self.cache.get_ptr(ty).is_some_and(|records| {
+                records
+                    .iter()
+                    .filter(|r| !r.record.expires_soon(now))
+                    .filter_map(|r| r.record.any().downcast_ref::<DnsPointer>())
+                    .any(|ptr| ptr.alias() == instance)
+            })
+        });
+        let pending_query = still_browsed && self.query_unresolved(&instance);
         if pending_query && try_count < RESOLVE_MAX_TRY {
             // Note that if the current try already succeeds, the next retransmission
             // will be no-op as the cache has been updated.
