@@ -31,7 +31,7 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, error, trace};
 use crate::{
-    dns_cache::{DnsCache, IpType},
+    dns_cache::{DnsCache, IpType, RemovalResult},
     dns_parser::{
         ip_address_rr_type, max_pkt_absolute, DnsAddress, DnsEntryExt, DnsIncoming, DnsNSec,
         DnsOutgoing, DnsPointer, DnsQuestion, DnsRecordBox, DnsRecordExt, DnsSrv, DnsTxt,
@@ -3243,12 +3243,15 @@ impl Zeroconf {
         self.cache.get_txt(instance).map_or(true, Vec::is_empty)
     }
 
+    fn active_srv(&self, instance: &str, now: Instant) -> Option<&DnsSrv> {
+        let records = self.cache.get_srv(instance)?;
+        let answer = records.iter().find(|r| !r.record.expires_soon(now))?;
+        answer.record.any().downcast_ref::<DnsSrv>()
+    }
+
     fn missing_questions<'a>(&'a self, instance: &'a str) -> (&'a str, &'static [RRType]) {
-        let Some(records) = self
-            .cache
-            .get_srv(instance)
-            .filter(|records| !records.is_empty())
-        else {
+        let now = Instant::now();
+        let Some(srv) = self.active_srv(instance, now) else {
             return if self.needs_txt(instance) {
                 (instance, &[RRType::SRV, RRType::TXT])
             } else {
@@ -3256,12 +3259,12 @@ impl Zeroconf {
             };
         };
 
-        for record in records {
-            if let Some(srv) = record.record.any().downcast_ref::<DnsSrv>() {
-                if self.cache.get_addr(srv.host()).map_or(true, Vec::is_empty) {
-                    return (srv.host(), &[RRType::A, RRType::AAAA]);
-                }
-            }
+        let has_address = self
+            .cache
+            .get_addr(srv.host())
+            .is_some_and(|records| records.iter().any(|r| !r.record.expires_soon(now)));
+        if !has_address {
+            return (srv.host(), &[RRType::A, RRType::AAAA]);
         }
         if self.needs_txt(instance) {
             return (instance, &[RRType::TXT]);
@@ -3316,11 +3319,11 @@ impl Zeroconf {
     /// Browsing can start a missing lookup but must not race an active retry.
     fn query_unresolved_instances(&mut self, ty_domain: &str) {
         let now = Instant::now();
-        let mut instances = Vec::new();
+        let mut instances = HashSet::new(); // Each interface can have its own PTR.
         if let Some(records) = self.cache.get_ptr(ty_domain) {
             for record in records.iter().filter(|r| !r.record.expires_soon(now)) {
                 if let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() {
-                    instances.push(ptr.alias().to_string());
+                    instances.insert(ptr.alias().to_string());
                 }
             }
         }
@@ -3343,7 +3346,8 @@ impl Zeroconf {
         now: Instant,
         cache_only: bool,
     ) {
-        let aliases: Vec<String> = self
+        // Each interface can have its own PTR for the same instance.
+        let aliases: HashSet<String> = self
             .cache
             .get_ptr(ty_domain)
             .map(|records| {
@@ -3441,20 +3445,9 @@ impl Zeroconf {
     }
 
     fn has_active_browse(&self, instance: &str, now: Instant) -> bool {
-        for (ty, querier) in &self.service_queriers {
-            if querier.cache_only {
-                continue;
-            }
-            for record in self.cache.get_ptr(ty).into_iter().flatten() {
-                let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() else {
-                    continue;
-                };
-                if ptr.alias() == instance && !record.record.expires_soon(now) {
-                    return true;
-                }
-            }
-        }
-        false
+        self.service_queriers
+            .iter()
+            .any(|(ty, querier)| !querier.cache_only && self.cache.has_live_ptr(ty, instance, now))
     }
 
     fn add_pending_resolve(&mut self, instance: String) {
@@ -3514,13 +3507,9 @@ impl Zeroconf {
         }
 
         // resolve SRV record
-        if let Some(records) = self.cache.get_srv(fullname) {
-            if let Some(answer) = records.iter().find(|r| !r.record.expires_soon(now)) {
-                if let Some(dns_srv) = answer.record.any().downcast_ref::<DnsSrv>() {
-                    resolved_service.host = dns_srv.host().to_string();
-                    resolved_service.port = dns_srv.port();
-                }
-            }
+        if let Some(srv) = self.active_srv(fullname, now) {
+            resolved_service.host = srv.host().to_string();
+            resolved_service.port = srv.port();
         }
 
         // resolve TXT record
@@ -3625,7 +3614,7 @@ impl Zeroconf {
             }
 
             debug!("record is expired, removing it from cache.");
-            if self.cache.remove(record) {
+            if self.cache.remove(record, if_index) {
                 // for PTR records, send event to listeners
                 if let Some(dns_ptr) = record.any().downcast_ref::<DnsPointer>() {
                     removed_ptrs
@@ -4067,13 +4056,16 @@ impl Zeroconf {
                 continue;
             }
 
+            // Each interface can have its own PTR for the same instance.
+            let mut checked = HashSet::new();
+
             for ptr in records.iter().filter(|r| !r.record.expires_soon(now)) {
                 let Some(dns_ptr) = ptr.record.any().downcast_ref::<DnsPointer>() else {
                     continue;
                 };
 
                 let instance = dns_ptr.alias();
-                if !updated_instances.contains(instance) {
+                if !updated_instances.contains(instance) || !checked.insert(instance) {
                     continue;
                 }
 
@@ -4442,24 +4434,27 @@ impl Zeroconf {
     fn expire_services(&mut self, now: Instant) {
         self.resolve_backoff
             .retain(|_, timing| timing.interval.is_some() || now < timing.next());
-        let expired = self.cache.evict_expired_services(now);
-        if expired.is_empty() {
-            return;
-        }
-
-        // A PTR can outlive its SRV. A known PTR suppresses further answers,
-        // so re-enter normal resolution for any still-browsed instance.
-        let mut missing_srv = HashSet::new();
-        for instance in expired.values().flatten() {
-            if self.cache.get_srv(instance).is_none() {
-                self.resolved.remove(instance);
-                missing_srv.insert(instance.clone());
+        let RemovalResult {
+            removed_instances,
+            mut modified_instances,
+        } = self.cache.evict_expired_services(now);
+        if !removed_instances.is_empty() {
+            // A PTR can outlive its SRV. A known PTR suppresses further answers,
+            // so re-enter normal resolution for any still-browsed instance.
+            for instance in removed_instances.values().flatten() {
+                if self.cache.get_srv(instance).is_none() {
+                    self.resolved.remove(instance);
+                    modified_instances.insert(instance.clone());
+                }
             }
+            debug!(
+                "run: send {} service removal to listeners",
+                removed_instances.len()
+            );
+            self.prune_resolves();
+            self.notify_service_removal(removed_instances);
         }
-        debug!("run: send {} service removal to listeners", expired.len());
-        self.prune_resolves();
-        self.notify_service_removal(expired);
-        self.resolve_updated_instances(&missing_srv);
+        self.resolve_updated_instances(&modified_instances);
     }
 
     /// Sends service removal event to listeners for expired service records.

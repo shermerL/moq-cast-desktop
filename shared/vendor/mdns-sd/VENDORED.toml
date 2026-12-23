@@ -17,3 +17,7 @@ license = "Apache-2.0 OR MIT"
 # Share follow-up query timing across browses and respect per-link NSEC
 # answers while resolving missing service records.
 # End retries on an answer and keep cache-only browsers passive.
+
+# Backport keepsimple1/mdns-sd#582 (aa96cfb5f8ae47fbc6ad92f8af0b6c5540588a51)
+# to 0.22.0. Keep service records per interface while reporting one instance
+# per browse. Retain the local resolution retries and per-interface NSEC cache.

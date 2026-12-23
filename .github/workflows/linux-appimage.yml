@@ -89,7 +89,7 @@ jobs:
         run: |
           cargo test --locked --lib service_daemon::subtype_queries:: -- --list |
             grep -F 'service_daemon::subtype_queries::cold_subtype_browse_resolves_from_the_queried_ptr_answer: test'
-          cargo test --locked --lib service_daemon::subtype_queries::
+          cargo test --locked --lib -- service_daemon::subtype_queries:: dns_cache::tests::
       - name: Test shared diagnostics
         run: cargo test --locked --manifest-path shared/diagnostics/Cargo.toml
       - name: Lint shared diagnostics

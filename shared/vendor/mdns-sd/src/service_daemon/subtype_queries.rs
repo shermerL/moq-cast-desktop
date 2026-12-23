@@ -850,3 +850,129 @@ fn nsec_goodbye_matches_even_if_the_cache_flush_bit_changes() {
         Some(later + Duration::from_secs(1))
     );
 }
+
+fn announcement(host: &str, port: u16, ttl: u32) -> DnsOutgoing {
+    let unique = CLASS_IN | CLASS_CACHE_FLUSH;
+    let mut reply = DnsOutgoing::new(FLAGS_QR_RESPONSE | FLAGS_AA);
+    reply.add_answer_record(DnsPointer::new(
+        SUBTYPE,
+        RRType::PTR,
+        CLASS_IN,
+        ttl,
+        INSTANCE.to_string(),
+    ));
+    reply.add_answer_record(DnsSrv::new(
+        INSTANCE,
+        unique,
+        ttl,
+        0,
+        0,
+        port,
+        host.to_string(),
+    ));
+    reply.add_answer_record(DnsTxt::new(INSTANCE, unique, ttl, vec![0]));
+    reply.add_answer_record(DnsAddress::new(
+        host,
+        RRType::A,
+        unique,
+        ttl,
+        IpAddr::V4(IP),
+        InterfaceId::default(),
+    ));
+    reply
+}
+
+fn announce_on(listener: &mut Zeroconf, index: u32, port: u16, ttl: u32) {
+    let reply = announcement(HOST, port, ttl);
+    listener.handle_response(decode(reply, &listener.my_intfs[&index]), index);
+}
+
+#[test]
+fn goodbye_on_one_interface_keeps_the_subtype_on_the_other() {
+    for second_port in [80, 81] {
+        let (mut listener, events) = browser(SUBTYPE);
+        let mut other = packet_daemon().my_intfs.remove(&INDEX).unwrap();
+        other.index = INDEX + 1;
+        other.name = "other".into();
+        listener.my_intfs.insert(other.index, other);
+
+        announce_on(&mut listener, INDEX, 80, 120);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(ServiceEvent::ServiceFound(..))
+        ));
+        assert!(
+            matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.port == 80)
+        );
+        listener.cache.age_records(Duration::from_secs(2));
+        announce_on(&mut listener, INDEX + 1, second_port, 120);
+        assert!(
+            matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.port == second_port)
+        );
+        assert!(events.try_recv().is_err());
+
+        listener.cache.age_records(Duration::from_secs(2));
+        listener.expire_services(Instant::now());
+        assert!(events.try_recv().is_err());
+
+        announce_on(&mut listener, INDEX + 1, second_port, 0);
+        listener.cache.age_records(Duration::from_secs(2));
+        listener.expire_services(Instant::now());
+        if second_port != 80 {
+            assert!(
+                matches!(events.try_recv(), Ok(ServiceEvent::ServiceResolved(info)) if info.port == 80)
+            );
+        }
+        assert!(events.try_recv().is_err());
+        assert!(listener.pending_resolves.is_empty());
+
+        announce_on(&mut listener, INDEX, 80, 0);
+        listener.cache.age_records(Duration::from_secs(2));
+        listener.expire_services(Instant::now());
+        assert!(
+            matches!(events.try_recv(), Ok(ServiceEvent::ServiceRemoved(ty, name)) if ty == SUBTYPE && name == INSTANCE)
+        );
+        assert!(events.try_recv().is_err());
+        assert!(listener.pending_resolves.is_empty());
+    }
+}
+
+#[test]
+fn a_missing_address_on_the_other_link_does_not_block_txt_lookup() {
+    let (mut listener, _events) = browser(SUBTYPE);
+    let mut other = packet_daemon().my_intfs.remove(&INDEX).unwrap();
+    other.index += 1;
+    other.name = "other".into();
+    listener.my_intfs.insert(other.index, other);
+
+    let active = "active.local.";
+    for (index, host) in [(INDEX, HOST), (INDEX + 1, active)] {
+        let mut reply = decode(announcement(host, 80, 120), &listener.my_intfs[&index]);
+        reply.answers_mut().retain(|r| r.get_type() != RRType::TXT);
+        listener.handle_response(reply, index);
+    }
+    listener
+        .cache
+        .remove_addrs_on_disabled_intf(INDEX, IpType::V4);
+    let service = listener
+        .resolve_service_from_cache(SUBTYPE, INSTANCE)
+        .unwrap();
+    assert!(service.is_valid());
+    assert_eq!(service.host, active);
+    assert!(listener.pending_resolves.contains(INSTANCE));
+    assert_eq!(
+        listener.missing_questions(INSTANCE),
+        (INSTANCE, &[RRType::TXT][..])
+    );
+
+    // After the active host withdraws, the other address really is needed.
+    let goodbye = decode(
+        announcement(active, 80, 0),
+        &listener.my_intfs[&(INDEX + 1)],
+    );
+    listener.handle_response(goodbye, INDEX + 1);
+    assert_eq!(
+        listener.missing_questions(INSTANCE),
+        (HOST, &[RRType::A, RRType::AAAA][..])
+    );
+}
