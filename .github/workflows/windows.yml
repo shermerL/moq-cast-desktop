@@ -76,7 +76,7 @@ defaults:
 jobs:
   verify:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -102,18 +102,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & C:/msys64/usr/bin/bash.exe -lc 'cd "$(cygpath "$GITHUB_WORKSPACE")" && bash shared/software-codecs/prepare.sh x86_64-pc-windows-msvc "$(cygpath "$RUNNER_TEMP")/codec-build"'
           exit $LASTEXITCODE
-      - name: Cache Rust dependencies and build outputs
+      - name: Cache Cargo downloads
         uses: actions/cache@v6
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            windows/target
-            shared/build-provenance/target
-            shared/diagnostics/target
-          key: windows-cargo-${{ runner.os }}-rust1.98.1-${{ hashFiles('windows/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: windows-cargo-downloads-${{ hashFiles('windows/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
           restore-keys: |
-            windows-cargo-${{ runner.os }}-rust1.98.1-
+            windows-cargo-downloads-
+      - name: Cache compiled Rust dependencies
+        uses: actions/cache@v6
+        with:
+          # Rebuild the app's build script so it always writes fresh provenance.
+          path: |
+            windows/target/*/.fingerprint/*
+            !windows/target/*/.fingerprint/moqcast-windows-*
+            windows/target/*/build/*/*
+            !windows/target/*/build/moqcast-windows-*/*
+            !windows/target/*/build/*/*.pdb
+            windows/target/*/deps/*
+            !windows/target/*/deps/*.exe
+            !windows/target/*/deps/*.pdb
+          key: windows-cargo-deps-${{ runner.arch }}-rust1.98.1-${{ hashFiles('windows/Cargo.lock', 'shared/build-provenance/Cargo.lock', 'shared/diagnostics/Cargo.lock', 'shared/ui/Cargo.lock') }}
+          restore-keys: |
+            windows-cargo-deps-${{ runner.arch }}-rust1.98.1-
       - name: Check formatting
         run: cargo fmt --all --check
       - name: Prepare locked MoQ sources
