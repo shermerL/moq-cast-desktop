@@ -132,7 +132,7 @@ impl encode::backend::Backend for Encoder {
 			let mut conversion = crate::convert::Config::new();
 			conversion.color = Some(frame.surface.color().unwrap_or(self.color));
 			let rgba = frame.surface.to_rgba(&conversion)?;
-			Cow::Owned(I420::from_rgba_in(
+			Cow::Owned(I420::from_rgba(
 				rgba.data(),
 				rgba.stride() as u32,
 				frame.size(),
@@ -248,8 +248,8 @@ impl decode::backend::Backend for Decoder {
 		}
 		Ok(())
 	}
-	fn receive(&mut self) -> Result<Option<Frame>, Error> {
-		Ok(self.ready.pop_front())
+	fn receive(&mut self) -> Result<Option<decode::backend::Picture>, Error> {
+		Ok(self.ready.pop_front().map(Into::into))
 	}
 	fn flush(&mut self) -> Result<(), Error> {
 		Ok(())

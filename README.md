@@ -124,7 +124,7 @@ Using the same version on all devices is recommended. The underlying protocol an
 
 ## Development
 
-Desktop applications use Rust `1.95.0`. See the platform notes for system dependencies and build instructions:
+Desktop applications use Rust `1.98.1`. See the platform notes for system dependencies and build instructions:
 
 | Directory | Contents |
 | --- | --- |

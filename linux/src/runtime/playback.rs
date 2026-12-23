@@ -85,9 +85,7 @@ impl VideoSelection {
         video: &hang::catalog::Video,
         excluded: &mut video_tracks::Exclusions,
     ) -> anyhow::Result<Option<moq_video::decode::Consumer>> {
-        let mut options = moq_video::decode::Options::new();
-        options.start = moq_video::decode::Start::Latest;
-        options.delay.max = Some(max_age);
+        let mut options = video_tracks::live_options(max_age);
         options.decoder.output = moq_video::Output::Cpu;
         let Some((name, decoder)) =
             video_tracks::open(video, &self.name, excluded, broadcast, session, options).await?

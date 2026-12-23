@@ -3,7 +3,7 @@ name = "moq-cast-desktop"
 default-run = "moq-cast-desktop"
 version = "0.9.5"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.96"
 license = "MIT OR Apache-2.0"
 
 [workspace]
@@ -27,8 +27,8 @@ moqcast-lan-state = { path = "../shared/lan-state" }
 anyhow = "1"
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wayland", "wgpu", "x11"] }
 gethostname = "1.1.0"
-moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
-moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false }
+moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
+moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false }
 moqcast-diagnostics = { path = "../shared/diagnostics" }
 moqcast-playback-stats = { path = "../shared/playback-stats" }
 moqcast-ui = { path = "../shared/ui" }
@@ -40,13 +40,14 @@ tracing = "0.1"
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-hang = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
-moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", default-features = false, features = ["playback"] }
-moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["async"] }
+hang = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
+moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["playback"] }
+moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
 moq-video = { path = "vendor/moq-video", default-features = false, features = ["capture", "nvidia", "openh264", "pipewire"] }
 pipewire = "0.10"
 
 [dev-dependencies]
+kio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["runtime"] }
 mdns-sd = "0.22"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["macros", "test-util"] }
@@ -54,7 +55,6 @@ zip = { version = "8.6.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 futures-lite = "2"
-kio = { git = "https://github.com/moq-dev/moq.git", rev = "925010b252f860bf3687df4ee1f4cb73b60791eb", features = ["runtime"] }
 zbus = { version = "5", default-features = false }
 
 [build-dependencies]

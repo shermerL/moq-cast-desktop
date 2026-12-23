@@ -645,12 +645,21 @@ async fn nearby_follows_a_resized_h264_track_before_and_after_first_frame() -> a
                     encoder.cut()?;
                 }
             }
+            // The first picture emits both VideoChanged and Started. Consume Started
+            // before resizing so it cannot satisfy the next generation's wait.
             watch
-                .until(|e| {
-                    matches!(
-                        e,
-                        PlaybackEvent::Started { .. } | PlaybackEvent::VideoChanged { .. }
-                    )
+                .until(|event| match event {
+                    PlaybackEvent::Started {
+                        width: w,
+                        height: h,
+                        ..
+                    } if i == 0 => (*w, *h) == (width, height),
+                    PlaybackEvent::VideoChanged {
+                        width: w,
+                        height: h,
+                        ..
+                    } if i > 0 => (*w, *h) == (width, height),
+                    _ => false,
                 })
                 .await;
             let frame = watch.frames.borrow().clone().unwrap();

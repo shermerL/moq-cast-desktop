@@ -5,8 +5,8 @@
 //! build-time dependency on the CUDA toolkit. H.264 and H.265 use Annex-B with in-band
 //! parameter sets (SPS/PPS for H.264, VPS/SPS/PPS for H.265), matching the
 //! inline avc3 / hev1 mode directly. AV1 uses low-overhead OBUs with an inline
-//! sequence header at each keyframe. Only devices reporting AV1 Main and NV12
-//! are candidates for that session.
+//! sequence header at each keyframe. The probe opens an AV1 Main session and
+//! encodes a frame through the same NV12 input path as the live encoder.
 //! [`Config::preset`] picks the NVENC preset (P1, P4, or P7); see [`nvenc_preset`].
 //! Rate control is a constant quality target under the cap ([`target_quality`]),
 //! bounded by the minimum and maximum QP when [`Config::qp`] sets them.
@@ -53,7 +53,7 @@ use kodecs_nvenc::sys::nvEncodeAPI::{
 use kodecs_nvenc::{Bitstream, Buffer, Encoder, EncoderInitParams, RegisteredResource, Session};
 use scuffle_av1::{ObuHeader, ObuType};
 
-use super::super::encoder::{Applied, Codec, Config, Preset, Qp};
+use super::super::encoder::{Applied, Codec, Config, FrameDrops, Preset, Qp};
 use super::{Backend, Encoded, keyframe_annexb};
 use crate::color::{Matrix, Primaries, Range, Transfer};
 use crate::frame::{Surface, cuda, interleave_uv, vulkan};
@@ -71,31 +71,6 @@ fn codec_guid(codec: Codec) -> Result<GUID, Error> {
 		Codec::Av1 => NV_ENC_CODEC_AV1_GUID,
 		other => return Err(Error::UnsupportedCodec(format!("NVENC cannot encode {other:?}"))),
 	})
-}
-
-/// Query the selected device before asking for any codec-specific preset.
-fn check_av1_support(encoder: &Encoder) -> Result<(), Error> {
-	let codecs = encoder
-		.get_encode_guids()
-		.map_err(|e| Error::Codec(format!("NVENC enumerate codecs: {e}")))?;
-	if !codecs.contains(&NV_ENC_CODEC_AV1_GUID) {
-		return Err(Error::UnsupportedCodec(
-			"NVENC device does not offer AV1 encoding".into(),
-		));
-	}
-	let profiles = encoder
-		.get_profile_guids(NV_ENC_CODEC_AV1_GUID)
-		.map_err(|e| Error::Codec(format!("NVENC enumerate AV1 profiles: {e}")))?;
-	if !profiles.contains(&NV_ENC_AV1_PROFILE_MAIN_GUID) {
-		return Err(Error::UnsupportedCodec("NVENC device does not offer AV1 Main".into()));
-	}
-	let formats = encoder
-		.get_supported_input_formats(NV_ENC_CODEC_AV1_GUID)
-		.map_err(|e| Error::Codec(format!("NVENC enumerate AV1 input formats: {e}")))?;
-	if !formats.contains(&NV12) {
-		return Err(Error::UnsupportedCodec("NVENC AV1 does not accept NV12 input".into()));
-	}
-	Ok(())
 }
 
 /// The NVENC preset for each [`Preset`], all under low-latency tuning.
@@ -158,7 +133,7 @@ pub(crate) struct Nvenc {
 	session: Session,
 	/// Where CUDA frames are scaled for encoding, created by the first one.
 	target: Option<Target>,
-	/// Where CPU frames are written, created by the first one.
+	/// Reusable NV12 buffer for CPU frames.
 	input: Option<Buffer>,
 	/// The output of every encode, which completes before the next begins.
 	output: Option<Bitstream>,
@@ -169,10 +144,8 @@ pub(crate) struct Nvenc {
 	codec: Codec,
 	size: crate::Size,
 	converter: Option<cuda::Converter>,
-	/// Whether CUDA frames are scaled into the target here: only for a resizing
-	/// encoder on a driver that loads the resize kernels, so one that refuses
-	/// them keeps `Frame::resize`'s CPU fallback.
-	scales: bool,
+	/// Only CUDA input needs a resize capability check. Probes feed exact-size CPU frames.
+	scaler: cuda::Scaler,
 	ready: VecDeque<Encoded>,
 }
 
@@ -195,6 +168,7 @@ impl Target {
 				NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
 				frame.device_ptr() as *mut std::ffi::c_void,
 				frame.pitch,
+				frame.height,
 			)
 		}
 		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC register CUDA input: {e}")))?;
@@ -207,6 +181,14 @@ fn busy(e: &kodecs_nvenc::EncodeError) -> bool {
 		e.kind(),
 		kodecs_nvenc::ErrorKind::EncoderBusy | kodecs_nvenc::ErrorKind::LockBusy
 	)
+}
+
+fn session_error(operation: &str, error: kodecs_nvenc::EncodeError) -> Error {
+	if busy(&error) {
+		Error::EncoderBusy(error.to_string())
+	} else {
+		Error::Codec(format!("NVENC {operation}: {error}"))
+	}
 }
 
 impl Nvenc {
@@ -228,9 +210,6 @@ impl Nvenc {
 			kodecs_nvenc::LoadError::Api(cause) if busy(cause) => Error::EncoderBusy(e.to_string()),
 			_ => Error::codec(anyhow::anyhow!("NVENC init: {e}")),
 		})?;
-		if config.codec == Codec::Av1 {
-			check_av1_support(&encoder)?;
-		}
 
 		// Start from the preset, then set rate control and GOP.
 		let (preset_guid, label) = nvenc_preset(config.preset);
@@ -341,6 +320,9 @@ impl Nvenc {
 					vui.colourPrimaries = primaries;
 					vui.transferCharacteristics = transfer;
 					vui.colourMatrix = matrix;
+					// State that pictures leave in decode order. Without it a decoder sizes its
+					// reorder buffer from the level, and Chrome's holds pictures for most of a GOP.
+					vui.bitstreamRestrictionFlag = 1;
 				}
 				Codec::H265 => {
 					cfg.encodeCodecConfig.hevcConfig.set_repeatSPSPPS(1);
@@ -373,13 +355,21 @@ impl Nvenc {
 
 		// NV12 is NVENC's native input layout and what NVDEC emits, so a CUDA
 		// frame registers directly; the CPU path interleaves I420 chroma on write.
-		let session = encoder.start_session(NV12, init).map_err(|e| {
-			if busy(&e) {
-				Error::EncoderBusy(e.to_string())
-			} else {
-				Error::codec(anyhow::anyhow!("NVENC start session: {e}"))
-			}
-		})?;
+		let session = encoder
+			.start_session(NV12, init)
+			.map_err(|e| session_error("start session", e))?;
+
+		// kodecs-nvenc 0.5 defers the input format to buffer creation. Check it
+		// while Auto can still select a software encoder, then reuse the buffer.
+		let input = if config.codec == Codec::Av1 && config.input.is_none() {
+			Some(
+				session
+					.create_input_buffer()
+					.map_err(|e| session_error("AV1 input buffer", e))?,
+			)
+		} else {
+			None
+		};
 
 		tracing::info!(
 			encoder = NAME,
@@ -391,20 +381,23 @@ impl Nvenc {
 		Ok(Box::new(Self {
 			session,
 			// Every control above is checked, so a session that started has them all.
+			// NVENC's rate control has no frame skip: under VBV pressure it raises the
+			// quantizer, and every picture still yields a bitstream.
 			applied: Applied::new(
 				config.preset,
 				format!(
-					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV",
+					"{label}, low-latency tuning, no B-frames, CQ {}{bounds} under the cap, {VBV_FRAMES}-frame VBV, no frame skipping",
 					target_quality(config.codec)
 				),
-			),
+			)
+			.with_frame_drops(FrameDrops::Never),
 			converter: config
 				.input
 				.map(|_| cuda::Converter::new(cuda.ordinal(), config.resolved_color(), NonZeroUsize::new(8).unwrap()))
 				.transpose()?,
-			scales: config.resize.is_some() && cuda::scales(&cuda),
+			scaler: cuda::Scaler::default(),
 			target: None,
-			input: None,
+			input,
 			output: None,
 			size: config.size(),
 			ready: VecDeque::new(),
@@ -481,7 +474,10 @@ impl Backend for Nvenc {
 				.map()
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC map CUDA input: {e}")))?;
 			let submission = match self.session.encode_picture(mapped, output, params) {
-				Ok(submission) => submission,
+				Ok(Some(submission)) => submission,
+				// Only lookahead or B-frames make the driver hold a picture, and this session
+				// enables neither; the session refuses every later picture, so fail it.
+				Ok(None) => return Err(Error::codec(anyhow::anyhow!("NVENC held a picture for more input"))),
 				Err(rejected) => {
 					// The driver never took the picture, so the output is reusable. The
 					// target is dropped with the rest of the failure paths.
@@ -521,16 +517,16 @@ impl Backend for Nvenc {
 				.lock()
 				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock input: {e}")))?;
 			let pitch = lock.pitch() as usize;
-			// SAFETY: offsets stay within the pitch*height*3/2 NV12 buffer and
-			// each source plane is exactly row_bytes * rows.
-			unsafe {
-				lock.write_rows(0, pitch, i420.y(), w, h);
-				lock.write_rows(pitch * h, pitch, &uv, w, h / 2);
-			}
+			lock.write_rows(0, pitch, i420.y(), w, h)
+				.and_then(|()| lock.write_rows(pitch * h, pitch, &uv, w, h / 2))
+				.map_err(|e| Error::codec(anyhow::anyhow!("NVENC write input: {e}")))?;
 			drop(lock);
 
 			let submission = match self.session.encode_picture(input, output, params) {
-				Ok(submission) => submission,
+				Ok(Some(submission)) => submission,
+				// Only lookahead or B-frames make the driver hold a picture, and this session
+				// enables neither; the session refuses every later picture, so fail it.
+				Ok(None) => return Err(Error::codec(anyhow::anyhow!("NVENC held a picture for more input"))),
 				Err(rejected) => {
 					// The driver never took the picture, so both buffers are reusable.
 					self.input = Some(rejected.input);
@@ -544,7 +540,7 @@ impl Backend for Nvenc {
 			data
 		};
 
-		// The synchronous lock returns this frame's bytes without a picture type.
+		// Determine join points from the bytes a subscriber receives, not the driver's picture type.
 		let keyframe = if self.codec == Codec::Av1 {
 			let keyframe = av1_keyframe(&data)?;
 			if (first || cut) && !keyframe {
@@ -584,7 +580,7 @@ impl Backend for Nvenc {
 	}
 
 	fn scales(&self, surface: &Surface) -> bool {
-		self.scales && matches!(surface, Surface::Cuda(_))
+		matches!(surface, Surface::Cuda(frame) if frame.size() != self.size) && self.scaler.available(&self.cuda)
 	}
 
 	fn adapter_id(&self) -> Option<String> {
@@ -668,9 +664,10 @@ fn av1_keyframe(mut data: &[u8]) -> Result<bool, Error> {
 /// finished reading the frame's input resource, so call this while that input
 /// is still alive.
 fn drain_output<I>(submission: kodecs_nvenc::Submission<I>) -> Result<(Vec<u8>, I, Bitstream), Error> {
-	submission
+	let (data, _picture_type, input, output) = submission
 		.finish()
-		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))
+		.map_err(|e| Error::codec(anyhow::anyhow!("NVENC lock output: {e}")))?;
+	Ok((data, input, output))
 }
 
 /// The CUDA device NVENC opens: the declared Vulkan device's, the named render
@@ -793,17 +790,6 @@ mod tests {
 		);
 	}
 
-	/// A mid-gray RGBA frame, encodable without a camera.
-	fn gray_rgba(width: u32, height: u32) -> Vec<u8> {
-		vec![0x80u8; width as usize * height as usize * 4]
-	}
-
-	/// Wrap a 320x240 gray RGBA buffer as the `index`th frame of a 30fps stream.
-	fn gray_frame(rgba: &[u8], index: u64) -> crate::Frame {
-		let surface = crate::Surface::rgba(rgba, crate::Size::new(320, 240)).unwrap();
-		crate::Frame::new(moq_net::Timestamp::from_micros(index * 33_333).unwrap(), surface)
-	}
-
 	#[test]
 	fn av1_requires_a_sequence_header_and_a_shown_keyframe_together() {
 		// The first IVF packet starts with a temporal delimiter and a 14-byte
@@ -865,6 +851,7 @@ mod tests {
 
 	#[cfg(feature = "software-codecs")]
 	async fn check_av1_join_points(mut config: Config, expected_backend: &str) {
+		use super::nvidia::{gray_frame, gray_rgba};
 		use crate::{decode, encode};
 
 		config.join = std::time::Duration::from_millis(100);
@@ -913,470 +900,7 @@ mod tests {
 		}
 		assert!(encoder.flush_all().unwrap().is_empty());
 	}
-
-	/// H.264 NAL unit types in an Annex-B buffer, found via 3-byte start codes (a
-	/// 4-byte `00 00 00 01` code contains `00 00 01` too, so this catches both).
-	fn h264_nal_types(annexb: &[u8]) -> Vec<u8> {
-		let mut types = Vec::new();
-		let mut i = 0;
-		while i + 3 < annexb.len() {
-			if annexb[i..i + 3] == [0, 0, 1] {
-				types.push(annexb[i + 3] & 0x1f);
-				i += 3;
-			} else {
-				i += 1;
-			}
-		}
-		types
-	}
-
-	/// HEVC NAL unit types in an Annex-B buffer (type = `(byte >> 1) & 0x3f`).
-	fn hevc_nal_types(annexb: &[u8]) -> Vec<u8> {
-		let mut types = Vec::new();
-		let mut i = 0;
-		while i + 3 < annexb.len() {
-			if annexb[i..i + 3] == [0, 0, 1] {
-				types.push((annexb[i + 3] >> 1) & 0x3f);
-				i += 3;
-			} else {
-				i += 1;
-			}
-		}
-		types
-	}
-
-	/// Real-hardware H.264 encode through NVENC. Skipped (returns) on a box with
-	/// no NVIDIA driver, so it is a no-op on GPU-less CI and validates on a real
-	/// Linux + NVIDIA box. Asserts a self-contained IDR (inline SPS+PPS+slice)
-	/// and, critically, that a mid-stream *forced* keyframe repeats the parameter
-	/// sets: the avc3 importer relies on every IDR carrying its own SPS/PPS, which
-	/// NVENC only does with `repeatSPSPPS` enabled.
-	#[test]
-	fn nvenc_h264_keyframes_carry_param_sets() {
-		if !driver_available() {
-			return;
-		}
-		let config = crate::encode::Config {
-			backend: crate::encode::Backend::Named(NAME.into()),
-			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-			// Driver present but NVENC still unusable (e.g. GPU busy); don't fail.
-			return;
-		};
-		assert_eq!(encoder.name(), NAME);
-
-		let frame = gray_rgba(320, 240);
-		// Force a keyframe on frame 0 and again mid-stream at frame 5.
-		let mut first = Vec::new();
-		let mut forced = Vec::new();
-		for i in 0..10u32 {
-			if i == 0 || i == 5 {
-				encoder.cut().unwrap();
-			}
-			let encoded = encoder.encode_all(&gray_frame(&frame, i.into())).unwrap();
-			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
-			if i == 0 {
-				first = joined;
-			} else if i == 5 {
-				forced = joined;
-			}
-		}
-
-		let types = h264_nal_types(&first);
-		assert!(types.contains(&7), "no SPS in first IDR: {types:?}");
-		assert!(types.contains(&8), "no PPS in first IDR: {types:?}");
-		assert!(types.contains(&5), "first packet is not an IDR: {types:?}");
-
-		let types = h264_nal_types(&forced);
-		assert!(types.contains(&5), "forced keyframe is not an IDR: {types:?}");
-		assert!(types.contains(&7), "forced IDR is missing inline SPS: {types:?}");
-		assert!(types.contains(&8), "forced IDR is missing inline PPS: {types:?}");
-	}
-
-	/// Every preset opens a session for both codecs on real hardware, and none
-	/// holds a frame: each packet comes back from the call that submitted it,
-	/// which is what lets the presets differ in effort alone. Same skip rule as
-	/// the other hardware tests.
-	#[test]
-	fn nvenc_every_preset_opens_and_holds_nothing() {
-		if !driver_available() {
-			return;
-		}
-		for codec in [Codec::H264, Codec::H265] {
-			for (preset, guid) in [
-				(Preset::LowLatency, "p1"),
-				(Preset::Balanced, "p4"),
-				(Preset::Quality, "p7"),
-			] {
-				let config = crate::encode::Config {
-					backend: crate::encode::Backend::Named(NAME.into()),
-					codec,
-					preset,
-					..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-				};
-				let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-					return;
-				};
-				assert_eq!(encoder.applied().preset, Some(preset));
-				assert!(encoder.applied().controls.starts_with(guid), "{:?}", encoder.applied());
-
-				let frame = gray_rgba(320, 240);
-				for i in 0..5 {
-					let encoded = encoder.encode_all(&gray_frame(&frame, i)).unwrap();
-					assert_eq!(encoded.len(), 1, "{codec:?} {preset:?} held frame {i}");
-				}
-			}
-		}
-	}
-
-	/// A calm scene spends well under a generous cap, held there by the target
-	/// quality; a busy one is held to its cap, and to a lower one once
-	/// `set_bitrate` moves the peak. One opening keyframe, so the seconds measured
-	/// are rate control's alone.
-	#[test]
-	fn nvenc_quality_under_a_cap() {
-		use super::super::test_util::{Scene, spend};
-
-		for codec in [Codec::H264, Codec::H265] {
-			let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-			config.backend = crate::encode::Backend::Named(NAME.into());
-			config.codec = codec;
-			config.join = std::time::Duration::from_secs(10);
-			let at = |bps: u64| crate::encode::Config {
-				bitrate: Some(moq_net::bandwidth::Rate::from_bps(bps)),
-				..config.clone()
-			};
-
-			let Some(calm) = spend(&at(4_000_000), Scene::Calm, None) else {
-				return;
-			};
-			assert!(
-				calm.mean < 1_000_000,
-				"{codec:?}: a calm scene filled the cap: {calm:?}"
-			);
-
-			let busy = spend(&at(500_000), Scene::Busy, None).unwrap();
-			// H.265 settles a little under the cap on noise (85% on an RTX 3070 Ti).
-			assert!(
-				busy.mean > 400_000,
-				"{codec:?}: a busy scene fell short of the cap: {busy:?}"
-			);
-			assert!(busy.peak <= 525_000, "{codec:?}: a busy scene broke the cap: {busy:?}");
-
-			let moved = spend(&at(500_000), Scene::Busy, Some(250_000)).unwrap();
-			assert!(
-				(200_000..=262_500).contains(&moved.peak),
-				"{codec:?}: the peak did not follow set_bitrate: {moved:?}"
-			);
-		}
-	}
-
-	/// A still, detailed picture's periodic keyframe is held to the VBV, a few
-	/// frames of the cap; a ceiling keeps it sharp by spending past the cap
-	/// instead. Skips without NVENC.
-	#[test]
-	fn nvenc_qp_ceiling_keeps_a_still_keyframe_sharp() {
-		use super::super::test_util::still_keyframe;
-
-		for codec in [Codec::H264, Codec::H265] {
-			let at = |qp| crate::encode::Config {
-				backend: crate::encode::Backend::Named(NAME.into()),
-				codec,
-				qp,
-				..crate::encode::Config::new(640, 360, crate::FrameRate::new(30, 1).unwrap())
-			};
-			let Some((held, _)) = still_keyframe(&at(Qp::default())) else {
-				eprintln!("skipping: no NVENC {codec:?} encoder");
-				return;
-			};
-			let (sharp, controls) = still_keyframe(&at(Qp::default().with_max(34))).unwrap();
-			assert!(controls.contains("within QP 0-34"), "{codec:?}: {controls}");
-			eprintln!("{codec:?} second keyframe: {held} bytes without a ceiling, {sharp} with QP 34");
-			assert!(
-				sharp > 2 * held,
-				"{codec:?}: the ceiling did not sharpen the keyframe: {held} -> {sharp}"
-			);
-		}
-	}
-
-	/// A floor above the target quality holds a calm scene coarser, and so
-	/// cheaper, under a ceiling as well. Skips without NVENC.
-	#[test]
-	fn nvenc_qp_floor_holds_under_a_ceiling() {
-		use super::super::test_util::{Scene, spend};
-
-		for codec in [Codec::H264, Codec::H265] {
-			let at = |qp| crate::encode::Config {
-				backend: crate::encode::Backend::Named(NAME.into()),
-				bitrate: Some(moq_net::bandwidth::Rate::from_bps(4_000_000)),
-				codec,
-				join: std::time::Duration::from_secs(10),
-				qp,
-				..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-			};
-			let Some(floored) = spend(&at(Qp::default().with_min(38).with_max(42)), Scene::Calm, None) else {
-				eprintln!("skipping: no NVENC {codec:?} encoder");
-				return;
-			};
-			let unfloored = spend(&at(Qp::default().with_max(42)), Scene::Calm, None).unwrap();
-			assert!(
-				unfloored.mean > floored.mean * 3 / 2,
-				"{codec:?}: a floor of 38 {floored:?} against none {unfloored:?}"
-			);
-		}
-	}
-
-	/// A refused retune leaves the session encoding at its last accepted rate,
-	/// and a later retune is accepted by the real driver. Same skip rule as the
-	/// H.264 test.
-	#[test]
-	fn nvenc_refused_retune_keeps_encoding() {
-		if !driver_available() {
-			return;
-		}
-		let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = crate::encode::Backend::Named(NAME.into());
-		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(1_000_000));
-		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-			return;
-		};
-
-		let frame = gray_rgba(320, 240);
-		assert!(!encoder.encode_all(&gray_frame(&frame, 0)).unwrap().is_empty());
-		encoder
-			.set_bitrate(moq_net::bandwidth::Rate::ZERO)
-			.expect_err("a zero rate must be refused");
-		assert_eq!(encoder.bitrate(), moq_net::bandwidth::Rate::from_bps(1_000_000));
-		encoder
-			.set_bitrate(moq_net::bandwidth::Rate::from_bps(500_000))
-			.unwrap();
-		for i in 1..5 {
-			assert!(!encoder.encode_all(&gray_frame(&frame, i)).unwrap().is_empty());
-		}
-	}
-
-	/// Real-hardware H.265 encode through NVENC. Same skip rule as the H.264 test.
-	/// Asserts the HEVC GUID path emits Annex-B with a self-contained IRAP
-	/// (VPS+SPS+PPS+IDR slice) and repeats them on a mid-stream forced keyframe,
-	/// which the hev1 importer relies on.
-	#[test]
-	fn nvenc_h265_keyframes_carry_param_sets() {
-		if !driver_available() {
-			return;
-		}
-		let config = crate::encode::Config {
-			codec: crate::encode::Codec::H265,
-			backend: crate::encode::Backend::Named(NAME.into()),
-			..crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-			return;
-		};
-		assert_eq!(encoder.name(), NAME);
-		assert_eq!(encoder.codec(), crate::encode::Codec::H265);
-
-		let frame = gray_rgba(320, 240);
-		let mut first = Vec::new();
-		let mut forced = Vec::new();
-		for i in 0..10u32 {
-			if i == 0 || i == 5 {
-				encoder.cut().unwrap();
-			}
-			let encoded = encoder.encode_all(&gray_frame(&frame, i.into())).unwrap();
-			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
-			if i == 0 {
-				first = joined;
-			} else if i == 5 {
-				forced = joined;
-			}
-		}
-
-		let is_irap = |t: &u8| (16..=23).contains(t);
-		let types = hevc_nal_types(&first);
-		assert!(types.contains(&32), "no VPS in first IRAP: {types:?}");
-		assert!(types.contains(&33), "no SPS in first IRAP: {types:?}");
-		assert!(types.contains(&34), "no PPS in first IRAP: {types:?}");
-		assert!(types.iter().any(is_irap), "first packet is not an IRAP: {types:?}");
-
-		let types = hevc_nal_types(&forced);
-		assert!(types.iter().any(is_irap), "forced keyframe is not an IRAP: {types:?}");
-		assert!(types.contains(&32), "forced IRAP is missing inline VPS: {types:?}");
-		assert!(types.contains(&33), "forced IRAP is missing inline SPS: {types:?}");
-		assert!(types.contains(&34), "forced IRAP is missing inline PPS: {types:?}");
-	}
-
-	/// The capture producer never cuts and relies on the backend to insert
-	/// periodic IDRs at the GOP boundary. Verify those happen without a cut and
-	/// each carries inline SPS/PPS, so a mid-stream subscriber can join at any
-	/// GOP boundary.
-	#[test]
-	fn nvenc_h264_periodic_idr_at_gop() {
-		if !driver_available() {
-			return;
-		}
-		let mut config = crate::encode::Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = crate::encode::Backend::Named(NAME.into());
-		config.join = std::time::Duration::from_millis(100);
-		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-			return;
-		};
-
-		let frame = gray_rgba(320, 240);
-		let mut idr_frames = Vec::new();
-		// Never force a keyframe (only frame 0 would be); the backend must insert
-		// IDRs at frames 3 and 6 on its own.
-		for i in 0..7u32 {
-			let encoded = encoder.encode_all(&gray_frame(&frame, i.into())).unwrap();
-			let joined: Vec<u8> = encoded.iter().flat_map(|f| f.payload.iter()).copied().collect();
-			let types = h264_nal_types(&joined);
-			if types.contains(&5) {
-				assert!(types.contains(&7), "periodic IDR at frame {i} missing SPS: {types:?}");
-				assert!(types.contains(&8), "periodic IDR at frame {i} missing PPS: {types:?}");
-				idr_frames.push(i);
-			}
-		}
-		assert_eq!(idr_frames, vec![0, 3, 6], "IDRs not at the expected GOP boundaries");
-	}
-
-	/// A static RGBA gradient that varies in both axes, so the chroma planes have
-	/// spatial structure and an input-pitch bug shears the decoded image.
-	fn gradient_rgba(width: u32, height: u32) -> Vec<u8> {
-		let (w, h) = (width as usize, height as usize);
-		let mut buf = vec![0u8; w * h * 4];
-		for y in 0..h {
-			for x in 0..w {
-				let i = (y * w + x) * 4;
-				buf[i] = (x * 255 / w) as u8;
-				buf[i + 1] = (y * 255 / h) as u8;
-				buf[i + 2] = ((x + y) * 255 / (w + h)) as u8;
-				buf[i + 3] = 255;
-			}
-		}
-		buf
-	}
-
-	/// End-to-end pitch check with no external decoder: encode a spatial gradient
-	/// through NVENC, decode it with the in-crate openh264 software decoder, and
-	/// assert the result matches the input. NVENC's input buffer pitch exceeds the
-	/// width (e.g. 512 for 320), so a flat copy would shear the image; this guards
-	/// the pitched write in [`Nvenc::encode`]. Uses a width that is not a multiple
-	/// of 64 so pitch != width is actually exercised.
-	#[test]
-	fn nvenc_h264_pitched_write_roundtrips() {
-		if !driver_available() {
-			return;
-		}
-		let (w, h) = (300u32, 240u32);
-		let config = crate::encode::Config {
-			backend: crate::encode::Backend::Named(NAME.into()),
-			..crate::encode::Config::new(w, h, crate::FrameRate::new(30, 1).unwrap())
-		};
-		let Ok(mut encoder) = crate::encode::Encoder::new(&config) else {
-			return;
-		};
-
-		let rgba = gradient_rgba(w, h);
-		let expected = crate::frame::I420::from_rgba(&rgba, w * 4, crate::Size::new(w, h)).unwrap();
-
-		let decode_config = crate::decode::Config {
-			backend: crate::decode::Backend::Software,
-			..crate::decode::Config::new()
-		};
-		let mut decoder =
-			crate::decode::backend::open(&crate::decode::backend::Codec::H264.into(), &decode_config).unwrap();
-
-		// A static image, so every decoded frame equals the input regardless of
-		// decoder latency or frame reordering.
-		let mut decoded = None;
-		for i in 0..10u64 {
-			if i == 0 {
-				encoder.cut().unwrap();
-			}
-			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
-			for encoded in encoder.encode_all(&frame).unwrap() {
-				for out in decoder.decode_all(encoded.payload, encoded.timestamp, i == 0).unwrap() {
-					decoded = Some(out.surface.to_i420().unwrap().into_owned());
-				}
-			}
-		}
-		let decoded = decoded.expect("decoder produced at least one frame");
-
-		// Mean absolute error per plane. A pitch bug shears the chroma and pushes
-		// this well above 20; compression alone keeps it near zero.
-		let mae =
-			|a: &[u8], b: &[u8]| a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as u64).sum::<u64>() / a.len() as u64;
-		assert!(mae(decoded.y(), expected.y()) < 8, "Y plane corrupt (pitch?)");
-		assert!(mae(decoded.u(), expected.u()) < 8, "U plane corrupt (pitch?)");
-		assert!(mae(decoded.v(), expected.v()) < 8, "V plane corrupt (pitch?)");
-	}
-
-	/// A detailed pattern translated by `shift` pixels, so P-frames are cheap
-	/// (pure motion) while an I-frame has to code every texel from scratch: the
-	/// IDR-versus-P size ratio this produces is the one a real camera sees.
-	fn textured_rgba(width: u32, height: u32, shift: usize) -> Vec<u8> {
-		let (w, h) = (width as usize, height as usize);
-		let mut buf = vec![0u8; w * h * 4];
-		for y in 0..h {
-			for x in 0..w {
-				let (sx, i) = (x + shift, (y * w + x) * 4);
-				buf[i] = ((sx * 7) ^ (y * 13)) as u8;
-				buf[i + 1] = ((sx / 3) ^ (y * 5)) as u8;
-				buf[i + 2] = ((sx * 3 + y * 11) % 251) as u8;
-				buf[i + 3] = 255;
-			}
-		}
-		buf
-	}
-
-	/// Encode `frames` of scrolling texture at 720p30 / 4 Mbit/s with a 30-frame
-	/// GOP and return the periodic IDR sizes, so a rate-control change can be
-	/// judged by the burst it puts on the wire.
-	fn idr_burst(frames: u64) -> Option<Vec<usize>> {
-		if !driver_available() {
-			return None;
-		}
-		let (w, h) = (1280u32, 720u32);
-		let mut config = crate::encode::Config::new(w, h, crate::FrameRate::new(30, 1).unwrap());
-		config.backend = crate::encode::Backend::Named(NAME.into());
-		config.bitrate = Some(moq_net::bandwidth::Rate::from_bps(4_000_000));
-		config.join = std::time::Duration::from_secs(1);
-		let mut encoder = crate::encode::Encoder::new(&config).ok()?;
-
-		let mut idrs = Vec::new();
-		for i in 0..frames {
-			let rgba = textured_rgba(w, h, (i * 4) as usize);
-			let surface = crate::Surface::rgba(&rgba, crate::Size::new(w, h)).unwrap();
-			let frame = crate::Frame::new(moq_net::Timestamp::from_micros(i * 33_333).unwrap(), surface);
-			for encoded in encoder.encode_all(&frame).unwrap() {
-				// Skip the first GOP: rate control is still converging there.
-				if i < 30 {
-					continue;
-				}
-				if h264_nal_types(&encoded.payload).contains(&5) {
-					idrs.push(encoded.payload.len());
-				}
-			}
-		}
-		Some(idrs)
-	}
-
-	/// The short VBV keeps a periodic IDR to a few frames of bitrate. The
-	/// preset's second-long VBV produced 300+ KB keyframes on this stream; the
-	/// 3-frame one holds them near 46 KB, about 2.75 frames of the configured
-	/// 4 Mbit/s / 30 fps, which is what a subscriber's jitter buffer has to
-	/// absorb. Only that absolute bound is checked: in constant quality mode a
-	/// P-frame of this pure motion shrinks well below the frame budget while
-	/// the IDR does not (about 7.5x the mean P-frame on an RTX 3070 Ti), so a
-	/// ratio to it would measure the target quality, not the burst.
-	#[test]
-	fn nvenc_h264_idr_burst_is_bounded() {
-		let Some(idrs) = idr_burst(120) else { return };
-		assert_eq!(idrs.len(), 3, "expected one IDR per 30-frame GOP after the first");
-		let frame_budget = 4_000_000 / 8 / 30;
-		for idr in &idrs {
-			assert!(*idr < 5 * frame_budget, "IDR {idr} bytes exceeds 5 frames of bitrate");
-		}
-	}
 }
+
+#[cfg(test)]
+mod nvidia;

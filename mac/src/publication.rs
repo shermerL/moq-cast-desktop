@@ -884,13 +884,18 @@ mod tests {
             let mut config =
                 moq_video::encode::Config::new(width, 96, moq_video::FrameRate::new(30, 1)?);
             config.backend = moq_video::encode::Backend::Software;
-            let mut video = moq_video::encode::Producer::new(
-                &broadcast,
-                catalog.clone(),
-                moq_video::encode::Options::new(config),
-            )
-            .instrument(session.capture_span())
-            .await?;
+            let mut options = moq_video::encode::Options::new(config);
+            options.track = Some(format!("video-{width}"));
+            let mut video = moq_video::encode::Producer::new(&broadcast, catalog.clone(), options)
+                .instrument(session.capture_span())
+                .await?;
+            // Producer::write drops unwatched frames. Keep a real subscriber through finish.
+            let _viewer = broadcast
+                .consume()
+                .track(&format!("video-{width}"))
+                .unwrap()
+                .subscribe(None)
+                .await?;
             let before = media::publication().unwrap();
             assert_eq!(
                 before.published_size,

@@ -45,7 +45,7 @@ async fn publish_lan_watch_test_card() -> anyhow::Result<()> {
         [83, 110, 159],
         [63, 70, 76],
     ];
-    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+    for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let x = index % 960;
         let y = index / 960;
         let [r, g, b] = if y < 390 {
@@ -83,7 +83,7 @@ async fn publish_lan_watch_test_card() -> anyhow::Result<()> {
                     video.cut().await?;
                 }
                 let stripe = (index % 960) as usize;
-                for row in pixels.chunks_exact_mut(960 * 4).skip(390).take(16) {
+                for row in pixels.as_chunks_mut::<{960 * 4}>().0.iter_mut().skip(390).take(16) {
                     row.fill(36);
                     row[stripe*4..stripe*4+4].fill(255);
                 }

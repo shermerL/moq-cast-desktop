@@ -236,7 +236,9 @@ mod tests {
         assert_eq!(
             converted
                 .rgba
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|pixel| pixel[3])
                 .collect::<Vec<_>>(),
             vec![255; 4]

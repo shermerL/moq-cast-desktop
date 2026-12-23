@@ -258,6 +258,15 @@ pub(crate) fn can_recover(excluded: &Exclusions) -> bool {
         .any(|reason| matches!(reason, Exclusion::AwaitingDescription))
 }
 
+pub(crate) fn live_options(max_age: std::time::Duration) -> moq_video::decode::Options {
+    let mut options = moq_video::decode::Options::new();
+    options.start = moq_video::decode::Start::Latest;
+    // The player schedules pictures. Keep a zero join delay even when the catalog declares jitter.
+    options.estimate = false;
+    options.delay.max = Some(max_age);
+    options
+}
+
 /// Open the actual backend before committing to a selection. Transport errors
 /// belong to the watch and must retain their original cause.
 pub(crate) async fn open<'a>(
@@ -326,6 +335,21 @@ pub(crate) async fn open<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn live_video_joins_without_an_estimated_delay() {
+        for millis in [33, 80] {
+            let budget = std::time::Duration::from_millis(millis);
+            let options = super::live_options(budget);
+            assert_eq!(options.start, moq_video::decode::Start::Latest);
+            assert!(!options.estimate);
+            assert_eq!(
+                options.delay.min.unwrap_or_default(),
+                std::time::Duration::ZERO
+            );
+            assert_eq!(options.delay.max, Some(budget));
+        }
+    }
+
     use super::*;
 
     #[test]

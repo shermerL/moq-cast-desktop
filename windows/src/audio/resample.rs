@@ -148,7 +148,7 @@ mod tests {
         let mut converter = RateConverter::new(44_100, 48_000, 2, 441).unwrap();
         let input: Vec<_> = (0..441 * 12).flat_map(|_| [0.25, -0.5]).collect();
         let output = converter.process(&input).unwrap();
-        for frame in output[output.len() - 960..].chunks_exact(2) {
+        for frame in output[output.len() - 960..].as_chunks::<2>().0 {
             assert!((frame[0] - 0.25).abs() < 0.001);
             assert!((frame[1] + 0.5).abs() < 0.001);
         }

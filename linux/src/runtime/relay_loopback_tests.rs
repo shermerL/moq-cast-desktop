@@ -50,7 +50,9 @@ impl Desktop {
                     f.identity.view_generation == generation
                         && (f.width, f.height) == (640, 360)
                         && f.rgba
-                            .chunks_exact(4)
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
                             .nth(10 * 640 + 10)
                             .is_some_and(|pixel| {
                                 pixel

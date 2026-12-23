@@ -24,7 +24,7 @@ mod sink;
 mod vui;
 
 pub use backend::{Codec, NAMES, is_integrated, software_fallback_from};
-pub use consumer::{Consumer, Delay, Options, Read, Start};
+pub use consumer::{Consumer, Delay, Options, Prepared, Read, Start};
 pub use decoder::{Backend, Config, Decoder};
 pub use sink::Sink;
 
