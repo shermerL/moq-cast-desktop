@@ -10,3 +10,14 @@ license = "Apache-2.0 OR MIT"
 # Match 0.22.0's PTR-only responder. The later ANY and QCLASS changes
 # are not part of this backport. Keep the override until the selected
 # upstream version includes the fix and passes the subtype packet tests.
+
+# Local cache recovery: expire a shared SRV for all PTR owners and resolve
+# again while a matching browse and PTR remain active.
+# A browse also requests missing TXT for an otherwise resolved service.
+# Share follow-up query timing across browses and respect per-link NSEC
+# answers while resolving missing service records.
+# End retries on an answer and keep cache-only browsers passive.
+
+# Backport keepsimple1/mdns-sd#582 (aa96cfb5f8ae47fbc6ad92f8af0b6c5540588a51)
+# to 0.22.0. Keep service records per interface while reporting one instance
+# per browse. Retain the local resolution retries and per-interface NSEC cache.

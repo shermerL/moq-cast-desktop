@@ -1283,6 +1283,13 @@ impl DnsNSec {
         }
     }
 
+    pub(crate) fn contains_type(&self, ty: RRType) -> bool {
+        let bit = ty as usize;
+        self.type_bitmap
+            .get(bit / 8)
+            .is_some_and(|byte| byte & (0x80 >> (bit % 8)) != 0)
+    }
+
     /// Returns the types marked by `type_bitmap`
     pub fn _types(&self) -> Vec<u16> {
         // From RFC 4034: 4.1.2 The Type Bit Maps Field
