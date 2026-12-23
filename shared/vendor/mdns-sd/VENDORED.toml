@@ -14,3 +14,6 @@ license = "Apache-2.0 OR MIT"
 # Local cache recovery: expire a shared SRV for all PTR owners and resolve
 # again while a matching browse and PTR remain active.
 # A browse also requests missing TXT for an otherwise resolved service.
+# Share follow-up query timing across browses and respect per-link NSEC
+# answers while resolving missing service records.
+# End retries on an answer and keep cache-only browsers passive.

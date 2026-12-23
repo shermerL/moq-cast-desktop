@@ -5,12 +5,14 @@
 #[cfg(feature = "logging")]
 use crate::log::{debug, trace};
 use crate::{
-    dns_parser::{DnsAddress, DnsPointer, DnsRecordBox, DnsSrv, InterfaceId, RRType},
+    dns_parser::{
+        DnsAddress, DnsNSec, DnsPointer, DnsRecordBox, DnsSrv, InterfaceId, RRType, CLASS_IN,
+    },
     service_info::{split_sub_domain, MyIntf},
     ScopedIp,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::BitOr,
     time::{Duration, Instant},
 };
@@ -50,6 +52,14 @@ pub(crate) struct DnsRecordIntf {
     pub(crate) src_intf: InterfaceId,
 }
 
+#[derive(Default)]
+struct NegativeAnswers {
+    records: Vec<DnsRecordIntf>,
+    // A later positive answer overrides only that type. Keep the original
+    // bitmap intact so a refresh or goodbye can still match the record.
+    confirmed: BTreeSet<RRType>,
+}
+
 /// A cache for all types of DNS records.
 pub(crate) struct DnsCache {
     /// DnsPointer records indexed by ty_domain
@@ -67,9 +77,8 @@ pub(crate) struct DnsCache {
     /// A reverse lookup table from "instance fullname" to "subtype PTR name"
     subtype: HashMap<String, String>,
 
-    /// Negative responses:
-    /// A map from "instance fullname" to DnsNSec.
-    nsec: HashMap<String, Vec<DnsRecordIntf>>,
+    /// A negative answer is valid only on the link that supplied it.
+    nsec: HashMap<(InterfaceId, String), NegativeAnswers>,
 }
 
 impl DnsCache {
@@ -106,7 +115,7 @@ impl DnsCache {
     }
 
     pub(crate) fn nsec_count(&self) -> usize {
-        self.nsec.values().map(|v| v.len()).sum()
+        self.nsec.values().map(|v| v.records.len()).sum()
     }
 
     pub(crate) fn subtype_count(&self) -> usize {
@@ -123,6 +132,41 @@ impl DnsCache {
 
     pub(crate) fn get_txt(&self, fullname: &str) -> Option<&Vec<DnsRecordIntf>> {
         self.txt.get(fullname)
+    }
+
+    /// When can we ask for this type again on this interface?
+    pub(crate) fn negative_until(
+        &self,
+        intf: &MyIntf,
+        name: &str,
+        ty: RRType,
+        now: Instant,
+    ) -> Option<Instant> {
+        let answers = self.nsec.get(&(intf.into(), name.to_ascii_lowercase()))?;
+        if answers.confirmed.contains(&ty) {
+            return None;
+        }
+
+        // Two bitmaps can coexist during a cache flush. Don't suppress a
+        // lookup if either live multicast bitmap says the type exists.
+        let mut until = None;
+        for cached in &answers.records {
+            let record = &cached.record;
+            if record.get_class() != CLASS_IN || record.get_record().is_expired(now) {
+                continue;
+            }
+            let Some(nsec) = record.any().downcast_ref::<DnsNSec>() else {
+                continue;
+            };
+            if nsec.contains_type(RRType::NSEC) {
+                continue;
+            }
+            if nsec.contains_type(ty) {
+                return None;
+            }
+            until = until.max(Some(record.get_record().get_expire_time()));
+        }
+        until
     }
 
     pub(crate) fn get_addr(&self, hostname: &str) -> Option<&Vec<DnsRecordIntf>> {
@@ -248,12 +292,13 @@ impl DnsCache {
 
         // Look up the existing records without creating an entry yet.
         let entry_name_lower = entry_name.to_lowercase();
+        let nsec_key = || (intf.into(), incoming.get_name().to_ascii_lowercase());
         let empty_records = match incoming.get_type() {
             RRType::PTR => self.ptr.get(&entry_name),
             RRType::SRV => self.srv.get(&entry_name),
             RRType::TXT => self.txt.get(&entry_name),
             RRType::A | RRType::AAAA => self.addr.get(&entry_name_lower),
-            RRType::NSEC => self.nsec.get(&entry_name),
+            RRType::NSEC => self.nsec.get(&nsec_key()).map(|answers| &answers.records),
             _ => return None,
         }
         .map_or(true, |records| records.is_empty());
@@ -271,6 +316,17 @@ impl DnsCache {
             return None;
         }
 
+        let ty = incoming.get_type();
+        if !self.nsec.is_empty()
+            && incoming.get_class() == CLASS_IN
+            && incoming.get_record().get_ttl() > 1
+            && matches!(ty, RRType::SRV | RRType::TXT | RRType::A | RRType::AAAA)
+        {
+            if let Some(answers) = self.nsec.get_mut(&nsec_key()) {
+                answers.confirmed.insert(ty);
+            }
+        }
+
         // We want to process this `incoming`. For convenience, repeats the lookup
         // above but doing `entry().or_default()` to create an empty Vec as needed.
         let record_vec = match incoming.get_type() {
@@ -278,7 +334,17 @@ impl DnsCache {
             RRType::SRV => self.srv.entry(entry_name).or_default(),
             RRType::TXT => self.txt.entry(entry_name).or_default(),
             RRType::A | RRType::AAAA => self.addr.entry(entry_name_lower).or_default(),
-            RRType::NSEC => self.nsec.entry(entry_name).or_default(),
+            RRType::NSEC => {
+                let nsec = incoming.any().downcast_ref::<DnsNSec>()?;
+                if incoming.get_class() != CLASS_IN || nsec.contains_type(RRType::NSEC) {
+                    return None;
+                }
+                let answers = self.nsec.entry(nsec_key()).or_default();
+                if incoming.get_record().get_ttl() > 1 {
+                    answers.confirmed.retain(|ty| nsec.contains_type(*ty));
+                }
+                &mut answers.records
+            }
             _ => return None,
         };
 
@@ -287,11 +353,15 @@ impl DnsCache {
         }
 
         // update TTL for existing record or create a new record.
-        let (idx, updated) = match record_vec
-            .iter_mut()
-            .enumerate()
-            .find(|(_idx, r)| r.record.matches(incoming.as_ref()))
-        {
+        let (idx, updated) = match record_vec.iter_mut().enumerate().find(|(_idx, r)| {
+            if ty == RRType::NSEC {
+                // This bucket already matches the link, name and class.
+                // A goodbye can omit the cache-flush bit.
+                r.record.rrdata_match(incoming.as_ref())
+            } else {
+                r.record.matches(incoming.as_ref())
+            }
+        }) {
             Some((i, r)) => {
                 // It is possible that this record was just updated in cache_flush
                 // processing. That's okay. We can still reset here.
@@ -343,7 +413,7 @@ impl DnsCache {
             .chain(self.srv.values_mut())
             .chain(self.txt.values_mut())
             .chain(self.addr.values_mut())
-            .chain(self.nsec.values_mut())
+            .chain(self.nsec.values_mut().map(|answers| &mut answers.records))
             .flatten();
         for r in all_records {
             r.record.age_by(elapsed);
@@ -387,6 +457,13 @@ impl DnsCache {
         &mut self,
         now: Instant,
     ) -> HashMap<String, HashSet<String>> {
+        self.nsec.retain(|_, answers| {
+            answers
+                .records
+                .retain(|r| !r.record.get_record().is_expired(now));
+            !answers.records.is_empty()
+        });
+
         let mut expired_instances = HashMap::new();
 
         // Check all ty_domain in the cache by following all PTR records, regardless
@@ -446,15 +523,26 @@ impl DnsCache {
     /// Removes all records of a service type: PTR, SRV, TXT records and any ADDR records
     /// that are not referenced by any SRV record.
     pub(crate) fn remove_service_type(&mut self, ty_domain: &str) {
-        let Some(ptr_records) = self.ptr.get_mut(ty_domain) else {
+        let Some(ptr_records) = self.ptr.remove(ty_domain) else {
             return;
         };
 
+        // A parent and subtype can still be browsing the same instance.
+        let remaining: HashSet<_> = self
+            .ptr
+            .values()
+            .flatten()
+            .filter_map(|r| r.record.any().downcast_ref::<DnsPointer>())
+            .map(|ptr| ptr.alias())
+            .collect();
         let mut hosts = HashSet::new();
 
         for ptr in ptr_records.iter() {
             if let Some(dns_ptr) = ptr.record.any().downcast_ref::<DnsPointer>() {
                 let instance_name = dns_ptr.alias();
+                if remaining.contains(instance_name) {
+                    continue;
+                }
 
                 // collect all hostnames from SRV records of this instance
                 if let Some(srv_records) = self.srv.get_mut(instance_name) {
@@ -472,8 +560,6 @@ impl DnsCache {
                 self.txt.remove(instance_name);
             }
         }
-
-        self.ptr.remove(ty_domain);
 
         // Check all hostnames in `hosts`: for each hostname, check if any SRV record
         // has `hostname` as its host. If no such SRV, remove the ADDR records of this hostname.
@@ -713,12 +799,18 @@ impl DnsCache {
     /// Removes cached address records on a disabled interface, filtered by IP version.
     /// Use `IpType::V4` for A records only, `IpType::V6` for AAAA only,
     /// or `IpType::V4 | IpType::V6` for both.
+    /// Returns the instances that lost an address.
     pub(crate) fn remove_addrs_on_disabled_intf(
         &mut self,
         disabled_if_index: u32,
         ip_type: IpType,
-    ) {
-        for (host, records) in self.addr.iter_mut() {
+    ) -> HashSet<String> {
+        if ip_type.contains(IpType::BOTH) {
+            self.nsec.retain(|(id, _), _| id.index != disabled_if_index);
+        }
+        let mut affected_hosts = HashSet::new();
+        self.addr.retain(|host, records| {
+            let before = records.len();
             records.retain(|record| {
                 let Some(dns_addr) = record.record.any().downcast_ref::<DnsAddress>() else {
                     return false; // invalid address record.
@@ -739,7 +831,14 @@ impl DnsCache {
                 }
                 true
             });
-        }
+            if records.len() != before {
+                affected_hosts.insert(host.clone());
+            }
+            !records.is_empty()
+        });
+        let mut modified_instances = HashSet::new();
+        self.add_instances_on_hosts(&affected_hosts, &mut modified_instances);
+        modified_instances
     }
 
     /// Removes all records that were received on `intf_id`.
@@ -824,29 +923,29 @@ impl DnsCache {
         });
         self.addr.retain(|_, records| !records.is_empty());
 
-        // Map affected hosts back to instances via SRV hostname lookup.
-        if !affected_hosts.is_empty() {
-            for (instance, srv_records) in self.srv.iter() {
-                for srv in srv_records {
-                    if let Some(dns_srv) = srv.record.any().downcast_ref::<DnsSrv>() {
-                        if affected_hosts.contains(&dns_srv.host().to_lowercase())
-                            && !modified_instances.contains(instance)
-                        {
-                            modified_instances.insert(instance.clone());
-                        }
-                    }
-                }
-            }
-        }
+        self.add_instances_on_hosts(&affected_hosts, &mut modified_instances);
 
-        self.nsec.values_mut().for_each(|records| {
-            records.retain(|r| r.src_intf != intf_id);
-        });
-        self.nsec.retain(|_, records| !records.is_empty());
+        self.nsec.retain(|(id, _), _| id != &intf_id);
 
         IntfRemovalResult {
             removed_instances,
             modified_instances,
+        }
+    }
+
+    fn add_instances_on_hosts(&self, hosts: &HashSet<String>, instances: &mut HashSet<String>) {
+        if hosts.is_empty() {
+            return;
+        }
+        for (instance, srv_records) in &self.srv {
+            for srv in srv_records {
+                if let Some(dns_srv) = srv.record.any().downcast_ref::<DnsSrv>() {
+                    if hosts.contains(&dns_srv.host().to_lowercase()) {
+                        instances.insert(instance.clone());
+                        break;
+                    }
+                }
+            }
         }
     }
 }

@@ -88,14 +88,8 @@ const GROUP_ADDR_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 /// behind and the channel fills, the subscription is closed (see those APIs).
 const EVENT_CHANNEL_CAPACITY: usize = 1000;
 
-/// The first fast-path follow-up resolve query fires this soon after an
-/// instance is found via PTR. Subsequent tries back off exponentially
-/// (200ms, 400ms, 800ms, 1600ms), see `exec_command_resolve`.
-const RESOLVE_RETRY_BASE_MILLIS: u64 = 200;
-
-/// Max number of fast-path resolve tries before the browse retransmission
-/// cycle takes over re-querying (see `query_unresolved_instances`).
-const RESOLVE_MAX_TRY: u16 = 4;
+/// Allow additional records to arrive before asking the first question.
+const INITIAL_RESOLVE_DELAY_MILLIS: u64 = 200;
 
 /// RFC 6762 §8.3: the two unsolicited announcements are sent "one second apart".
 /// We schedule the second one strictly wider than the §6 multicast rate-limit
@@ -1270,6 +1264,38 @@ struct MaxPacketSizeSelection {
     max_packet_size: usize,
 }
 
+struct ServiceQuerier {
+    sender: Sender<ServiceEvent>,
+    cache_only: bool,
+}
+
+struct ResolveBackoff {
+    last_sent: Instant,
+    interval: Option<Duration>,
+}
+
+impl ResolveBackoff {
+    fn next(&self) -> Instant {
+        self.last_sent + self.interval.unwrap_or(Duration::from_secs(1))
+    }
+
+    /// Keep the one-second send limit even when an answer or a stop ends the series.
+    fn end_series(&mut self) {
+        self.interval = None;
+    }
+
+    fn record_query(&mut self, now: Instant) {
+        let delay = if self.interval.is_some() {
+            let elapsed = now.duration_since(self.last_sent);
+            (elapsed * 2).min(Duration::from_secs(3600))
+        } else {
+            Duration::from_secs(1)
+        };
+        self.interval = Some(delay);
+        self.last_sent = now;
+    }
+}
+
 /// A struct holding the state. It was inspired by `zeroconf` package in Python.
 struct Zeroconf {
     /// The mDNS port number to use for socket binding.
@@ -1295,7 +1321,7 @@ struct Zeroconf {
     dns_registry_map: HashMap<u32, DnsRegistry>,
 
     /// Active "Browse" commands.
-    service_queriers: HashMap<String, Sender<ServiceEvent>>, // <ty_domain, channel::sender>
+    service_queriers: HashMap<String, ServiceQuerier>,
 
     /// Active "ResolveHostname" commands.
     ///
@@ -1352,6 +1378,9 @@ struct Zeroconf {
 
     /// Service instances that are pending for resolving SRV and TXT.
     pending_resolves: HashSet<String>,
+
+    /// Browse and Resolve share the same IN question (interface index, lowercase name, type).
+    resolve_backoff: BTreeMap<(u32, String, RRType), ResolveBackoff>,
 
     /// Service instances that are already resolved.
     resolved: HashSet<String>,
@@ -1650,6 +1679,7 @@ impl Zeroconf {
             ipv6_socket_state,
             join_failures,
             pending_resolves: HashSet::new(),
+            resolve_backoff: BTreeMap::new(),
             resolved: HashSet::new(),
             multicast_loop_v4: true,
             multicast_loop_v6: true,
@@ -1688,10 +1718,67 @@ impl Zeroconf {
         });
     }
 
+    fn set_service_querier(&mut self, ty: String, sender: Sender<ServiceEvent>, cache_only: bool) {
+        let previous = self
+            .service_queriers
+            .insert(ty, ServiceQuerier { sender, cache_only });
+        if cache_only && previous.is_some() {
+            self.prune_resolves();
+        }
+    }
+
     fn remove_service_subscription(&mut self, ty_domain: &str) -> Option<Sender<ServiceEvent>> {
-        let sender = self.service_queriers.remove(ty_domain);
+        let querier = self.service_queriers.remove(ty_domain);
         self.clear_service_retransmissions(ty_domain);
-        sender
+        self.prune_resolves();
+        querier.map(|q| q.sender)
+    }
+
+    /// Keep cached results for all browsers, but retry only for active ones.
+    fn prune_resolves(&mut self) {
+        let mut instances = HashSet::new();
+        let mut active = HashSet::new();
+        let mut names = HashSet::new();
+        for (ty, querier) in &self.service_queriers {
+            for record in self.cache.get_ptr(ty).into_iter().flatten() {
+                let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() else {
+                    continue;
+                };
+                instances.insert(ptr.alias());
+                if querier.cache_only {
+                    continue;
+                }
+                let first_browse = active.insert(ptr.alias());
+                if !first_browse || self.resolve_backoff.is_empty() {
+                    continue;
+                }
+                names.insert(ptr.alias().to_ascii_lowercase());
+                for record in self.cache.get_srv(ptr.alias()).into_iter().flatten() {
+                    if let Some(srv) = record.record.any().downcast_ref::<DnsSrv>() {
+                        names.insert(srv.host().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        self.resolved
+            .retain(|name| instances.contains(name.as_str()));
+        self.pending_resolves
+            .retain(|name| active.contains(name.as_str()));
+        self.retransmissions.retain(
+            |r| !matches!(&r.command, Command::Resolve(name) if !active.contains(name.as_str())),
+        );
+        let interfaces = &self.my_intfs;
+        let now = Instant::now();
+        self.resolve_backoff.retain(|(index, name, _), timing| {
+            if !interfaces.contains_key(index) {
+                return false;
+            }
+            if !names.contains(name) {
+                timing.end_series();
+                return timing.next() > now;
+            }
+            true
+        });
     }
 
     fn remove_hostname_subscription(
@@ -1707,7 +1794,7 @@ impl Zeroconf {
     fn service_live(&self, ty_domain: &str, sender: &Sender<ServiceEvent>) -> bool {
         self.service_queriers
             .get(ty_domain)
-            .is_some_and(|s| s.same_channel(sender))
+            .is_some_and(|q| q.sender.same_channel(sender))
     }
 
     fn hostname_live(&self, hostname: &str, sender: &Sender<HostnameResolutionEvent>) -> bool {
@@ -1717,10 +1804,10 @@ impl Zeroconf {
     }
 
     fn push_service(&mut self, ty_domain: &str, event: ServiceEvent) {
-        let Some(sender) = self.service_queriers.get(ty_domain).cloned() else {
+        let Some(querier) = self.service_queriers.get(ty_domain) else {
             return;
         };
-        match sender.try_send(event) {
+        match querier.sender.try_send(event) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 debug!(
@@ -1805,9 +1892,12 @@ impl Zeroconf {
         let browse_types: Vec<String> = self.service_queriers.keys().cloned().collect();
         for ty_domain in browse_types {
             debug!("Stopping browse during shutdown: {}", ty_domain);
-            if let Some(sender) = self.service_queriers.remove(&ty_domain) {
+            if let Some(querier) = self.service_queriers.remove(&ty_domain) {
                 // Notify the client
-                if let Err(e) = sender.try_send(ServiceEvent::SearchStopped(ty_domain.clone())) {
+                if let Err(e) = querier
+                    .sender
+                    .try_send(ServiceEvent::SearchStopped(ty_domain.clone()))
+                {
                     debug!("Failed to send SearchStopped during shutdown: {}", e);
                 }
             }
@@ -2378,6 +2468,7 @@ impl Zeroconf {
                 index: my_intf.index,
             };
             let result = self.cache.remove_records_on_intf(intf_id);
+            self.prune_resolves();
             self.notify_service_removal(result.removed_instances);
             self.resolve_updated_instances(&result.modified_instances);
         }
@@ -2471,9 +2562,13 @@ impl Zeroconf {
                 // If no more addresses, remove the interface.
                 debug!("del_interface_addr: removing interface {}", intf.name);
                 self.my_intfs.remove(&if_index);
+                self.resolve_backoff
+                    .retain(|(idx, _, _), _| *idx != if_index);
                 self.dns_registry_map.remove(&if_index);
-                self.cache
+                let modified = self
+                    .cache
                     .remove_addrs_on_disabled_intf(if_index, IpType::BOTH);
+                self.resolve_updated_instances(&modified);
             } else {
                 // Interface still has addresses of the other IP version.
                 // Remove cached address records for the disabled IP version
@@ -2486,7 +2581,8 @@ impl Zeroconf {
                 };
                 if version_gone {
                     let ip_type = if is_v4 { IpType::V4 } else { IpType::V6 };
-                    self.cache.remove_addrs_on_disabled_intf(if_index, ip_type);
+                    let modified = self.cache.remove_addrs_on_disabled_intf(if_index, ip_type);
+                    self.resolve_updated_instances(&modified);
                 }
             }
         }
@@ -2605,8 +2701,10 @@ impl Zeroconf {
         // would cause the responder to suppress its response, preventing
         // address records from being attributed to the new interface.
         if let Some(my_intf) = self.my_intfs.get(&if_index) {
-            for ty in self.service_queriers.keys() {
-                self.send_query_on_intf(ty, RRType::PTR, my_intf);
+            for (ty, querier) in &self.service_queriers {
+                if !querier.cache_only {
+                    self.send_query_on_intf(ty, RRType::PTR, my_intf);
+                }
             }
         }
 
@@ -2977,17 +3075,21 @@ impl Zeroconf {
         let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
         out.add_question(name, qtype);
 
+        self.send_query_packet(&out, intf);
+    }
+
+    fn send_query_packet(&self, out: &DnsOutgoing, intf: &MyIntf) {
         let mut invalid_intf_addrs = HashSet::new();
         if let Some(sock) = self.ipv4_sock.as_ref() {
             if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                send_dns_outgoing(out, intf, &sock.pktinfo, self.port, None, None)
             {
                 invalid_intf_addrs.insert(intf_addr);
             }
         }
         if let Some(sock) = self.ipv6_sock.as_ref() {
             if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
+                send_dns_outgoing(out, intf, &sock.pktinfo, self.port, None, None)
             {
                 invalid_intf_addrs.insert(intf_addr);
             }
@@ -2999,6 +3101,13 @@ impl Zeroconf {
 
     /// Sends out a list of `questions` (i.e. DNS questions) via multicast.
     fn send_query_vec(&self, questions: &[(&str, RRType)]) {
+        let out = self.query_packet(questions);
+        for intf in self.my_intfs.values() {
+            self.send_query_packet(&out, intf);
+        }
+    }
+
+    fn query_packet(&self, questions: &[(&str, RRType)]) -> DnsOutgoing {
         let mut out = DnsOutgoing::new(FLAGS_QR_QUERY);
         let now = Instant::now();
 
@@ -3020,27 +3129,7 @@ impl Zeroconf {
             }
         }
 
-        let mut invalid_intf_addrs = HashSet::new();
-        for intf in self.my_intfs.values() {
-            if let Some(sock) = self.ipv4_sock.as_ref() {
-                if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                    send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
-                {
-                    invalid_intf_addrs.insert(intf_addr);
-                }
-            }
-            if let Some(sock) = self.ipv6_sock.as_ref() {
-                if let Err(InternalError::IntfAddrInvalid(intf_addr)) =
-                    send_dns_outgoing(&out, intf, &sock.pktinfo, self.port, None, None)
-                {
-                    invalid_intf_addrs.insert(intf_addr);
-                }
-            }
-        }
-
-        if !invalid_intf_addrs.is_empty() {
-            let _ = self.send_cmd_to_self(Command::InvalidIntfAddrs(invalid_intf_addrs));
-        }
+        out
     }
 
     /// Reads one UDP datagram from the socket of `intf`.
@@ -3154,55 +3243,77 @@ impl Zeroconf {
         self.cache.get_txt(instance).map_or(true, Vec::is_empty)
     }
 
-    /// Returns true when a follow-up query was sent.
-    fn query_unresolved(&mut self, instance: &str) -> bool {
-        if !valid_instance_name(instance) {
-            trace!("instance name {} not valid", instance);
-            return false;
-        }
+    fn missing_questions<'a>(&'a self, instance: &'a str) -> (&'a str, &'static [RRType]) {
+        let Some(records) = self
+            .cache
+            .get_srv(instance)
+            .filter(|records| !records.is_empty())
+        else {
+            return if self.needs_txt(instance) {
+                (instance, &[RRType::SRV, RRType::TXT])
+            } else {
+                (instance, &[RRType::SRV])
+            };
+        };
 
-        if let Some(records) = self.cache.get_srv(instance) {
-            for record in records {
-                if let Some(srv) = record.record.any().downcast_ref::<DnsSrv>() {
-                    if self.cache.get_addr(srv.host()).is_none() {
-                        debug!(
-                            "query_unresolved: SRV record found for instance: {}, host: {}, sending address query",
-                            instance,
-                            srv.host()
-                        );
-                        self.send_query_vec(&[(srv.host(), RRType::A), (srv.host(), RRType::AAAA)]);
-                        return true;
-                    }
+        for record in records {
+            if let Some(srv) = record.record.any().downcast_ref::<DnsSrv>() {
+                if self.cache.get_addr(srv.host()).map_or(true, Vec::is_empty) {
+                    return (srv.host(), &[RRType::A, RRType::AAAA]);
                 }
             }
-        } else {
-            debug!(
-                "query_unresolved: SRV record not found for instance: {}, sending SRV+TXT query",
-                instance
-            );
-            // Query SRV and TXT explicitly rather than RRType::ANY. RFC 6762 §6.5 makes
-            // ANY legal, but SRV+TXT is what Bonjour's DNSServiceResolve and Avahi send,
-            // so it is the path every responder is actually exercised on; it also lets
-            // known-answer suppression apply (`get_known_answers` has no ANY case).
-            self.send_query_vec(&[(instance, RRType::SRV), (instance, RRType::TXT)]);
-            return true;
         }
-
-        // A valid host and address can precede the TXT carrying application
-        // metadata. Ask for the missing record without rejecting that service.
         if self.needs_txt(instance) {
-            self.send_query(instance, RRType::TXT);
-            return true;
+            return (instance, &[RRType::TXT]);
         }
-
-        false
+        (instance, &[])
     }
 
-    /// Re-issues follow-up queries for live PTRs missing SRV, addresses or TXT.
-    ///
-    /// This is meant to be driven by the browse retransmission cycle so a
-    /// pending instance keeps being queried for as long as the browse is
-    /// active.
+    /// RFC 6762 §5.2 applies to the question, regardless of which timer fired.
+    /// Return the earliest retry, including any question deferred by another browse.
+    fn query_unresolved(&mut self, instance: &str, now: Instant) -> Option<Instant> {
+        if !valid_instance_name(instance) {
+            return None;
+        }
+        let (name, types) = self.missing_questions(instance);
+        if types.is_empty() {
+            return None;
+        }
+        let name = name.to_owned();
+        let mut next = None;
+        for intf in self.my_intfs.values() {
+            let mut questions = Vec::new();
+            for &ty in types {
+                let key = (intf.index, name.to_ascii_lowercase(), ty);
+                let due = if let Some(until) = self.cache.negative_until(intf, &name, ty, now) {
+                    until
+                } else if let Some(timing) = self.resolve_backoff.get_mut(&key) {
+                    if now >= timing.next() {
+                        questions.push((name.as_str(), ty));
+                        timing.record_query(now);
+                    }
+                    timing.next()
+                } else {
+                    questions.push((name.as_str(), ty));
+                    let timing = ResolveBackoff {
+                        last_sent: now,
+                        interval: Some(Duration::from_secs(1)),
+                    };
+                    let due = timing.next();
+                    self.resolve_backoff.insert(key, timing);
+                    due
+                };
+                next = Some(next.map_or(due, |old: Instant| old.min(due)));
+            }
+
+            if !questions.is_empty() {
+                self.send_query_packet(&self.query_packet(&questions), intf);
+            }
+        }
+        next
+    }
+
+    /// Browsing can start a missing lookup but must not race an active retry.
     fn query_unresolved_instances(&mut self, ty_domain: &str) {
         let now = Instant::now();
         let mut instances = Vec::new();
@@ -3215,8 +3326,10 @@ impl Zeroconf {
         }
 
         for instance in instances {
-            if !self.resolved.contains(&instance) || self.needs_txt(&instance) {
-                self.query_unresolved(&instance);
+            if !self.pending_resolves.contains(&instance)
+                && (!self.resolved.contains(&instance) || self.needs_txt(&instance))
+            {
+                self.add_pending_resolve(instance);
             }
         }
     }
@@ -3228,6 +3341,7 @@ impl Zeroconf {
         ty_domain: &str,
         sender: &Sender<ServiceEvent>,
         now: Instant,
+        cache_only: bool,
     ) {
         let aliases: Vec<String> = self
             .cache
@@ -3282,9 +3396,12 @@ impl Zeroconf {
                     return;
                 }
                 debug!("sent service resolved: {}", alias);
-                self.pending_resolves.remove(&alias);
-                self.resolved.insert(alias);
-            } else {
+                if cache_only {
+                    self.resolved.insert(alias);
+                } else {
+                    self.mark_resolved(alias);
+                }
+            } else if !cache_only {
                 self.add_pending_resolve(alias);
             }
         }
@@ -3310,11 +3427,59 @@ impl Zeroconf {
         }
     }
 
+    fn mark_resolved(&mut self, instance: String) {
+        if self.needs_txt(&instance) {
+            self.add_pending_resolve(instance.clone());
+        } else {
+            let was_pending = self.pending_resolves.remove(&instance);
+            if was_pending {
+                self.retransmissions
+                    .retain(|r| !matches!(&r.command, Command::Resolve(name) if *name == instance));
+            }
+        }
+        self.resolved.insert(instance);
+    }
+
+    fn has_active_browse(&self, instance: &str, now: Instant) -> bool {
+        for (ty, querier) in &self.service_queriers {
+            if querier.cache_only {
+                continue;
+            }
+            for record in self.cache.get_ptr(ty).into_iter().flatten() {
+                let Some(ptr) = record.record.any().downcast_ref::<DnsPointer>() else {
+                    continue;
+                };
+                if ptr.alias() == instance && !record.record.expires_soon(now) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn add_pending_resolve(&mut self, instance: String) {
-        if !self.pending_resolves.contains(&instance) {
-            let next_time = Instant::now() + Duration::from_millis(RESOLVE_RETRY_BASE_MILLIS);
-            self.add_retransmission(next_time, Command::Resolve(instance.clone(), 1));
-            self.pending_resolves.insert(instance);
+        let now = Instant::now();
+        if !self.has_active_browse(&instance, now) {
+            return;
+        }
+        let next_time = now + Duration::from_millis(INITIAL_RESOLVE_DELAY_MILLIS);
+        let newly_pending = self.pending_resolves.insert(instance.clone());
+        if newly_pending {
+            self.add_retransmission(next_time, Command::Resolve(instance));
+            return;
+        }
+
+        // A newly missing SRV must not wait for an unrelated TXT deadline.
+        // Keep the earlier timer and preserve each question's own backoff.
+        if let Some(retry) = self
+            .retransmissions
+            .iter_mut()
+            .find(|r| matches!(&r.command, Command::Resolve(name) if *name == instance))
+        {
+            if next_time < retry.next_time {
+                retry.next_time = next_time;
+                self.add_timer(next_time);
+            }
         }
     }
 
@@ -3472,6 +3637,9 @@ impl Zeroconf {
         msg.answers_mut().retain(&mut record_predicate);
         msg.authorities_mut().retain(&mut record_predicate);
         msg.additionals_mut().retain(&mut record_predicate);
+        if !removed_ptrs.is_empty() {
+            self.prune_resolves();
+        }
         for (name, alias) in removed_ptrs {
             self.push_service(&name, ServiceEvent::ServiceRemoved(name.clone(), alias));
         }
@@ -3524,18 +3692,16 @@ impl Zeroconf {
         let mut changes = Vec::new();
         let mut timers = Vec::new();
         let mut found = Vec::new();
+        let mut nsec_changes = HashSet::new();
         let Some(my_intf) = self.my_intfs.get(&if_index) else {
             return;
         };
         for record in msg.all_records() {
-            match self
+            let dns_record = match self
                 .cache
                 .add_or_update(my_intf, record, &mut timers, is_for_us)
             {
                 Some((dns_record, true)) => {
-                    timers.push(dns_record.record.get_record().get_expire_time());
-                    timers.push(dns_record.record.get_record().get_refresh_time());
-
                     let ty = dns_record.record.get_type();
                     let name = dns_record.record.get_name();
 
@@ -3571,14 +3737,42 @@ impl Zeroconf {
                             name: name.to_string(),
                         });
                     }
+                    dns_record
                 }
-                Some((dns_record, false)) => {
-                    timers.push(dns_record.record.get_record().get_expire_time());
-                    timers.push(dns_record.record.get_record().get_refresh_time());
+                Some((dns_record, false)) => dns_record,
+                None => continue,
+            };
+
+            let record = &dns_record.record;
+            timers.push(record.get_record().get_expire_time());
+            timers.push(record.get_record().get_refresh_time());
+
+            let ty = record.get_type();
+            let name = record.get_name();
+            if ty == RRType::NSEC {
+                nsec_changes.insert(name.to_ascii_lowercase());
+            } else if !self.resolve_backoff.is_empty()
+                && record.get_class() == CLASS_IN
+                && record.get_record().get_ttl() > 1
+            {
+                // One address is sufficient. The positive cache is shared across links.
+                let answered: &[RRType] = match ty {
+                    RRType::A | RRType::AAAA => &[RRType::A, RRType::AAAA],
+                    RRType::TXT => &[RRType::TXT],
+                    RRType::SRV => &[RRType::SRV],
+                    _ => &[],
+                };
+                for &idx in self.my_intfs.keys() {
+                    for &rr_type in answered {
+                        let key = (idx, name.to_ascii_lowercase(), rr_type);
+                        if let Some(timing) = self.resolve_backoff.get_mut(&key) {
+                            timing.end_series();
+                        }
+                    }
                 }
-                _ => {}
             }
         }
+
         for (ty_domain, event) in found {
             self.push_service(&ty_domain, event);
         }
@@ -3618,6 +3812,37 @@ impl Zeroconf {
         }
 
         self.resolve_updated_instances(&updated_instances);
+
+        if !nsec_changes.is_empty() {
+            self.handle_nsec_changes(if_index, &nsec_changes, now);
+        }
+    }
+
+    /// Evaluate denials after applying every record in the packet.
+    fn handle_nsec_changes(&mut self, if_index: u32, names: &HashSet<String>, now: Instant) {
+        let Some(intf) = self.my_intfs.get(&if_index) else {
+            return;
+        };
+        for ((index, name, ty), timing) in &mut self.resolve_backoff {
+            if *index != if_index || !names.contains(name) {
+                continue;
+            }
+            if self.cache.negative_until(intf, name, *ty, now).is_some() {
+                timing.end_series();
+            }
+        }
+
+        // A goodbye, a shorter TTL or a new bitmap can change a pending deadline.
+        let mut wake = Vec::new();
+        for instance in &self.pending_resolves {
+            let (name, _) = self.missing_questions(instance);
+            if names.contains(&name.to_ascii_lowercase()) {
+                wake.push(instance.clone());
+            }
+        }
+        for instance in wake {
+            self.add_pending_resolve(instance);
+        }
     }
 
     fn conflict_handler(&mut self, msg: &DnsIncoming, if_index: u32) {
@@ -3893,12 +4118,7 @@ impl Zeroconf {
         }
 
         for instance in resolved.drain() {
-            if self.needs_txt(&instance) {
-                self.add_pending_resolve(instance.clone());
-            } else {
-                self.pending_resolves.remove(&instance);
-            }
-            self.resolved.insert(instance);
+            self.mark_resolved(instance);
         }
 
         for instance in unresolved.drain() {
@@ -4220,6 +4440,8 @@ impl Zeroconf {
     }
 
     fn expire_services(&mut self, now: Instant) {
+        self.resolve_backoff
+            .retain(|_, timing| timing.interval.is_some() || now < timing.next());
         let expired = self.cache.evict_expired_services(now);
         if expired.is_empty() {
             return;
@@ -4235,6 +4457,7 @@ impl Zeroconf {
             }
         }
         debug!("run: send {} service removal to listeners", expired.len());
+        self.prune_resolves();
         self.notify_service_removal(expired);
         self.resolve_updated_instances(&missing_srv);
     }
@@ -4305,7 +4528,7 @@ impl Zeroconf {
                 self.exec_command_stop_resolve_hostname(hostname.to_lowercase())
             }
 
-            Command::Resolve(instance, try_count) => self.exec_command_resolve(instance, try_count),
+            Command::Resolve(instance) => self.exec_command_resolve(instance),
 
             Command::GetMetrics(resp_s) => self.exec_command_get_metrics(resp_s),
 
@@ -4429,9 +4652,9 @@ impl Zeroconf {
             // Binds a `listener` to querying mDNS domain type `ty`.
             //
             // If there is already a `listener`, it will be updated, i.e. overwritten.
-            self.service_queriers.insert(ty.clone(), listener.clone());
+            self.set_service_querier(ty.clone(), listener.clone(), cache_only);
             let now = Instant::now();
-            self.query_cache_for_service(&ty, &listener, now);
+            self.query_cache_for_service(&ty, &listener, now, cache_only);
             if !self.service_live(&ty, &listener) {
                 return;
             }
@@ -4546,31 +4769,16 @@ impl Zeroconf {
         }
     }
 
-    fn exec_command_resolve(&mut self, instance: String, try_count: u16) {
+    fn exec_command_resolve(&mut self, instance: String) {
         // A goodbye or a stopped browse can race a queued follow-up.
         let now = Instant::now();
-        let still_browsed = self.service_queriers.keys().any(|ty| {
-            self.cache.get_ptr(ty).is_some_and(|records| {
-                records
-                    .iter()
-                    .filter(|r| !r.record.expires_soon(now))
-                    .filter_map(|r| r.record.any().downcast_ref::<DnsPointer>())
-                    .any(|ptr| ptr.alias() == instance)
-            })
-        });
-        let pending_query = still_browsed && self.query_unresolved(&instance);
-        if pending_query && try_count < RESOLVE_MAX_TRY {
-            // Note that if the current try already succeeds, the next retransmission
-            // will be no-op as the cache has been updated.
-            //
-            // Back off exponentially
-            let next_delay = RESOLVE_RETRY_BASE_MILLIS << try_count;
-            let next_time = Instant::now() + Duration::from_millis(next_delay);
-            self.add_retransmission(next_time, Command::Resolve(instance, try_count + 1));
-        } else {
-            // This fast-path retry chain is ending.
-            self.pending_resolves.remove(&instance);
+        if self.has_active_browse(&instance, now) {
+            if let Some(next) = self.query_unresolved(&instance, now) {
+                self.add_retransmission(next, Command::Resolve(instance));
+                return;
+            }
         }
+        self.pending_resolves.remove(&instance);
     }
 
     fn exec_command_unregister(
@@ -4782,7 +4990,10 @@ impl Zeroconf {
         let mut new_timers = HashSet::new();
         let mut query_addr_count = 0;
 
-        for ty_domain in self.service_queriers.keys() {
+        for (ty_domain, querier) in &self.service_queriers {
+            if querier.cache_only {
+                continue;
+            }
             let refreshed_timers = self.cache.refresh_due_ptr(ty_domain);
             if !refreshed_timers.is_empty() {
                 trace!("sending refresh query for PTR: {}", ty_domain);
@@ -5135,7 +5346,7 @@ enum Command {
 
     /// Send query to resolve a service instance.
     /// This is used when a PTR record exists but SRV & TXT records are missing.
-    Resolve(String, u16), // (service_instance_fullname, try_count)
+    Resolve(String), // service_instance_fullname
 
     /// Read the current values of the counters
     GetMetrics(Sender<Metrics>),
@@ -5179,7 +5390,7 @@ impl fmt::Display for Command {
             Self::StopResolveHostname(_) => write!(f, "Command StopResolveHostname"),
             Self::Unregister(_, _) => write!(f, "Command Unregister"),
             Self::UnregisterResend(_, _, _) => write!(f, "Command UnregisterResend"),
-            Self::Resolve(_, _) => write!(f, "Command Resolve"),
+            Self::Resolve(_) => write!(f, "Command Resolve"),
             Self::Verify(_, _) => write!(f, "Command VerifyResource"),
             Self::InvalidIntfAddrs(_) => write!(f, "Command InvalidIntfAddrs"),
         }
@@ -5932,8 +6143,7 @@ mod tests {
         DaemonEvent, HostnameResolutionEvent, IfKind, MaxPacketSizeSelection, MyIntf, SendConfig,
         ServiceDaemon, ServiceEvent, ServiceInfo, GROUP_ADDR_V4, INITIAL_QUERY_DELAY_MAX_MILLIS,
         INITIAL_QUERY_DELAY_MIN_MILLIS, MAX_PKT_ABSOLUTE_IPV6, MAX_PKT_DEFAULT, MDNS_PORT,
-        MIN_MAX_PACKET_SIZE, RESOLVE_MAX_TRY, SHARED_RESPONSE_DELAY_MAX_MILLIS,
-        SHARED_RESPONSE_DELAY_MIN_MILLIS,
+        MIN_MAX_PACKET_SIZE, SHARED_RESPONSE_DELAY_MAX_MILLIS, SHARED_RESPONSE_DELAY_MIN_MILLIS,
     };
     use crate::{
         dns_parser::{
@@ -5954,7 +6164,7 @@ mod tests {
     use test_log::test;
 
     /// Builds an interface address for the max packet size tests below.
-    fn test_interface(name: &str, index: u32, addr: IfAddr) -> Interface {
+    pub(super) fn test_interface(name: &str, index: u32, addr: IfAddr) -> Interface {
         Interface {
             name: name.to_string(),
             addr,
@@ -8688,12 +8898,8 @@ mod tests {
         let browse_rx = daemon.browse(&ty_domain).expect("start browse");
         send_all(announce_packets());
 
-        // The number of address-query packets we must see before we start
-        // answering. We withhold past the fast-path budget (`RESOLVE_MAX_TRY`
-        // tries in `exec_command_resolve`) so that resolution can only come
-        // from the browse retransmission cycle. The buggy code went silent
-        // once the fast path was exhausted and never resolved the instance.
-        let answer_after = RESOLVE_MAX_TRY as i32;
+        // Withhold the first four answers, past the original fast retry budget.
+        let answer_after = 4;
         let mut addr_query_count = 0;
         let mut resolved = false;
         let mut buf = [0u8; 2048];
@@ -9011,7 +9217,7 @@ mod tests {
         let mut zc = new_test_zeroconf();
         let ty = "_blocked._tcp.local.";
         let (sender, receiver) = flume::bounded(10);
-        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        zc.set_service_querier(ty.to_string(), sender.clone(), false);
         zc.add_retransmission(
             Instant::now() + Duration::from_secs(60),
             super::Command::Browse(ty.to_string(), 1, false, sender.clone()),
@@ -9091,8 +9297,7 @@ mod tests {
         let mut zc = new_test_zeroconf();
         let ty = "_stale._tcp.local.";
         let (old_sender, old_receiver) = flume::bounded(10);
-        zc.service_queriers
-            .insert(ty.to_string(), old_sender.clone());
+        zc.set_service_querier(ty.to_string(), old_sender.clone(), false);
         for i in 0..10 {
             old_sender
                 .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
@@ -9104,14 +9309,14 @@ mod tests {
         );
         assert!(!zc.service_queriers.contains_key(ty));
         let (new_sender, new_receiver) = flume::bounded(10);
-        zc.service_queriers
-            .insert(ty.to_string(), new_sender.clone());
+        zc.set_service_querier(ty.to_string(), new_sender.clone(), false);
         let retrans_before = zc.retransmissions.len();
         zc.exec_command_browse(true, ty.to_string(), 1, false, old_sender.clone());
         assert!(zc
             .service_queriers
             .get(ty)
             .unwrap()
+            .sender
             .same_channel(&new_sender));
         assert_eq!(new_receiver.len(), 0);
         assert_eq!(zc.retransmissions.len(), retrans_before);
@@ -9172,7 +9377,7 @@ mod tests {
         let mut zc = new_test_zeroconf();
         let ty = "_retr._tcp.local.";
         let (sender, receiver) = flume::bounded(10);
-        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        zc.set_service_querier(ty.to_string(), sender.clone(), false);
         for i in 0..10 {
             sender
                 .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
@@ -9276,7 +9481,7 @@ mod tests {
         let mut zc = new_test_zeroconf();
         let ty = "_restall._tcp.local.";
         let (sender, receiver) = flume::bounded(10);
-        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        zc.set_service_querier(ty.to_string(), sender.clone(), false);
         zc.add_retransmission(
             Instant::now() + Duration::from_secs(60),
             super::Command::Browse(ty.to_string(), 1, false, sender.clone()),
@@ -9297,7 +9502,7 @@ mod tests {
             Err(flume::TryRecvError::Disconnected)
         ));
         let (sender2, receiver2) = flume::bounded(10);
-        zc.service_queriers.insert(ty.to_string(), sender2);
+        zc.set_service_querier(ty.to_string(), sender2, false);
         zc.push_service(
             ty,
             ServiceEvent::ServiceFound(ty.to_string(), "new".to_string()),
@@ -9340,7 +9545,7 @@ mod tests {
         let mut zc = new_test_zeroconf();
         let ty = "_cleanup._tcp.local.";
         let (sender, _receiver) = flume::bounded(10);
-        zc.service_queriers.insert(ty.to_string(), sender.clone());
+        zc.set_service_querier(ty.to_string(), sender.clone(), false);
         for i in 0..10 {
             sender
                 .try_send(ServiceEvent::ServiceFound(ty.to_string(), format!("i{i}")))
@@ -9366,7 +9571,12 @@ mod tests {
         let (sender_a, receiver_a) = flume::bounded(10);
         let probe_a = sender_a.clone();
         zc.exec_command_browse(false, ty.to_string(), 1, false, sender_a);
-        assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_a));
+        assert!(zc
+            .service_queriers
+            .get(ty)
+            .unwrap()
+            .sender
+            .same_channel(&probe_a));
         assert!(zc.retransmissions.iter().any(|r| matches!(
             &r.command,
             super::Command::Browse(t, _, _, s) if t == ty && s.same_channel(&probe_a)
@@ -9375,7 +9585,12 @@ mod tests {
         let (sender_b, receiver_b) = flume::bounded(10);
         let probe_b = sender_b.clone();
         zc.exec_command_browse(false, ty.to_string(), 1, false, sender_b);
-        assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_b));
+        assert!(zc
+            .service_queriers
+            .get(ty)
+            .unwrap()
+            .sender
+            .same_channel(&probe_b));
         assert!(!zc.retransmissions.iter().any(|r| matches!(
             &r.command,
             super::Command::Browse(t, _, _, s) if t == ty && s.same_channel(&probe_a)
@@ -9388,7 +9603,12 @@ mod tests {
         ));
 
         zc.exec_command_browse(true, ty.to_string(), 1, false, probe_b.clone());
-        assert!(zc.service_queriers.get(ty).unwrap().same_channel(&probe_b));
+        assert!(zc
+            .service_queriers
+            .get(ty)
+            .unwrap()
+            .sender
+            .same_channel(&probe_b));
         assert!(matches!(
             receiver_b.try_recv(),
             Ok(ServiceEvent::SearchStarted(_))
