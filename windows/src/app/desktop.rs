@@ -2482,11 +2482,13 @@ mod tests {
         app.snapshot = app.runtime.snapshot();
         let out = render(&ctx, &mut app, size, vec![]);
         assert!(painted(&out, "Found").is_positive());
+        assert!(painted(&out, "1 nearby").is_positive());
         assert!(!can_watch(
             &app.snapshot,
             &app.snapshot.peers["peer"],
             false
         ));
+        snapshot.discovery = DiscoveryState::Empty;
         snapshot.peers.get_mut("peer").unwrap().present = false;
         snapshot.peers.get_mut("peer").unwrap().screen = ScreenAvailability::Available;
         snapshot.remote_screens.insert(
@@ -2501,6 +2503,7 @@ mod tests {
         app.snapshot = app.runtime.snapshot();
         let out = render(&ctx, &mut app, size, vec![]);
         assert!(painted(&out, "Available").is_positive());
+        assert!(painted(&out, "1 nearby").is_positive());
         assert!(can_watch(&app.snapshot, &app.snapshot.peers["peer"], false));
         snapshot.remote_screens.clear();
         snapshot.peers.get_mut("peer").unwrap().screen = ScreenAvailability::Withdrawn;
@@ -2508,6 +2511,7 @@ mod tests {
         app.snapshot = app.runtime.snapshot();
         assert_eq!(visible_peer_views(&app.snapshot).count(), 0);
         let out = render(&ctx, &mut app, size, vec![]);
+        assert!(painted(&out, "Nearby is on").is_positive());
         assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text == "Nearby device · peer")));
     }
 
