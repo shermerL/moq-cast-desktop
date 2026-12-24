@@ -16,7 +16,7 @@ fn with_decoder() -> (History, DecoderCounter) {
         ..History::default()
     };
     h.set_enabled(Duration::ZERO, true);
-    let source = h.video.attach();
+    let source = h.video.attach(Duration::ZERO);
     (
         h,
         DecoderCounter {
@@ -605,7 +605,7 @@ fn audio_observation_keeps_latest_under_contention() {
     };
 
     while !stop.load(Acquire) {
-        if let (Some(mbps), _) = audio_rate.sample(Some(1.0)) {
+        if let Some(mbps) = audio_rate.sample(Some(1.0)) {
             assert!(mbps.is_finite() && mbps >= 0.0);
         }
     }
@@ -617,7 +617,7 @@ fn audio_observation_keeps_latest_under_contention() {
     }
     assert_eq!(audio_rate.previous, Some(total_writes * 128));
     // One more sample with no new write leaves a gap instead of fake zero.
-    assert_eq!(audio_rate.sample(Some(1.0)), (None, 0));
+    assert_eq!(audio_rate.sample(Some(1.0)), None);
     assert_eq!(audio_rate.previous, None);
 }
 
@@ -711,44 +711,125 @@ fn sparse_audio_with_poll_requested_reconciles_without_starvation() {
 
 #[test]
 fn audio_gap_does_not_forge_zero_and_tracks_discontinuity_separately_from_end() {
-    let (mut h, _) = with_decoder();
-    let audio = attach_audio(&mut h, true);
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(1);
+    let audio = watch.audio();
+    watch
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .set_enabled(Duration::ZERO, true);
+    let tick = |ms| {
+        let mut h = watch.session.state.lock().unwrap();
+        h.tick(secs(ms), false);
+        h.samples.back().unwrap().audio_mbps
+    };
 
     audio.observe_at(secs(1_000), || Some(12_000));
-    h.tick(secs(1_000), false);
+    assert_eq!(tick(1_000), None);
     audio.observe_at(secs(2_000), || Some(24_000));
-    h.tick(secs(2_000), false);
-    assert!((h.samples.back().unwrap().audio_mbps.unwrap() - 0.096).abs() < 1e-10);
+    assert!((tick(2_000).unwrap() - 0.096).abs() < 1e-10);
 
     // Packet loss triggers Read::Gap without new bytes: must report None (not fake 0.0) and count the gap.
     audio.observe_gap();
-    h.tick(secs(3_000), false);
-    assert_eq!(h.samples.back().unwrap().audio_mbps, None);
-    assert_eq!(h.audio_gaps, 1);
+    assert_eq!(tick(3_000), None);
+    assert_eq!(owner.snapshot(1).unwrap().audio_gaps, 1);
 
     // Even if a poll returns the unchanged byte total in a gapped interval, zero must not be forged.
     audio.observe_at(secs(4_000), || Some(24_000));
-    h.tick(secs(4_000), false);
-    assert_eq!(h.samples.back().unwrap().audio_mbps, None);
+    assert_eq!(tick(4_000), None);
     audio.observe_gap();
     audio.observe_at(secs(4_975), || Some(24_000));
-    h.tick(secs(5_000), false);
-    assert_eq!(h.samples.back().unwrap().audio_mbps, None);
-    assert_eq!(h.audio_gaps, 2);
+    assert_eq!(tick(5_000), None);
+    assert_eq!(owner.snapshot(1).unwrap().audio_gaps, 2);
 
     // Explicit publisher Read::End with no new bytes proves zero at the silence boundary.
     audio.observe_end(|| Some(24_000));
-    h.tick(secs(6_000), false);
-    assert_eq!(h.samples.back().unwrap().audio_mbps, Some(0.0));
-    assert_eq!(h.audio_gaps, 2);
+    assert_eq!(tick(6_000), Some(0.0));
+    assert_eq!(owner.snapshot(1).unwrap().audio_gaps, 2);
 
     // Real frames arriving after a gap inside the same window still count received bytes accurately.
     audio.observe_gap();
     audio.observe_at(secs(6_200), || Some(24_240));
     audio.observe_at(secs(7_000), || Some(33_600));
-    h.tick(secs(7_000), false);
-    assert!((h.samples.back().unwrap().audio_mbps.unwrap() - 0.0768).abs() < 1e-10);
-    assert_eq!(h.audio_gaps, 3);
+    assert!((tick(7_000).unwrap() - 0.0768).abs() < 1e-10);
+    assert_eq!(owner.snapshot(1).unwrap().audio_gaps, 3);
+}
+
+#[test]
+fn audio_gaps_survive_finish_replacement_and_disabling_before_a_tick() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(1);
+    let audio = watch.audio();
+    let count = || owner.snapshot(1).unwrap().audio_gaps;
+    let sampling = |enabled| {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(watch.session.now(), enabled);
+    };
+
+    audio.observe_gap();
+    sampling(true);
+    assert_eq!(count(), 0);
+    audio.observe_gap();
+    audio.observe(|| Some(400));
+    audio.finish(|| Some(400));
+    audio.observe_gap();
+    assert_eq!(count(), 1);
+
+    let old = watch.audio();
+    old.observe_gap();
+    drop(old);
+    let stale = watch.audio();
+    let current = watch.audio();
+    stale.observe_gap();
+    assert_eq!(count(), 2);
+
+    current.observe_gap();
+    sampling(false);
+    current.observe_gap();
+    sampling(true);
+    assert_eq!(count(), 3);
+    current.observe_gap();
+    current.observe_gap();
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        let next = h.deadline;
+        h.tick(next, false);
+        h.tick(next + PERIOD, true);
+    }
+    assert_eq!(count(), 5);
+}
+
+#[test]
+fn final_payload_does_not_start_before_the_current_reader() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(1);
+    let old_video = watch.decoder(1);
+    let old_audio = watch.audio();
+    watch
+        .session
+        .state
+        .lock()
+        .unwrap()
+        .set_enabled(Duration::ZERO, true);
+
+    let before = watch.session.now().as_secs_f64();
+    let video = watch.decoder(2);
+    let audio = watch.audio();
+    let after = watch.session.now().as_secs_f64();
+    video.set_payload_source(|| 350);
+    old_audio.finish(|| Some(400));
+    old_video.finish();
+    audio.finish(|| Some(240));
+    video.finish();
+
+    let snap = owner.snapshot(1).unwrap();
+    for end in [snap.final_video.unwrap(), snap.final_audio.unwrap()] {
+        assert_eq!(end.generation, 2);
+        assert!((before..=after).contains(&end.start));
+        assert!(end.at >= end.start);
+    }
 }
 
 #[test]

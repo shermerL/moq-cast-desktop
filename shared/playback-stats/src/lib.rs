@@ -230,7 +230,7 @@ impl DecoderCounter {
                 && let Some(decoder) = &h.decoder
             {
                 let at = session.clock.now().as_secs_f64();
-                let start = h.last_tick.as_secs_f64();
+                let start = h.last_tick.max(h.video.attached_at).as_secs_f64();
                 h.final_video = Some(FinalPayload {
                     generation: decoder.generation,
                     bytes,
@@ -251,13 +251,15 @@ impl DecoderCounter {
 
 #[derive(Debug, Default)]
 struct VideoRate {
+    attached_at: Duration,
     source: Weak<VideoSource>,
     previous: Option<(u64, u64)>,
 }
 
 impl VideoRate {
-    fn attach(&mut self) -> Arc<VideoSource> {
+    fn attach(&mut self, now: Duration) -> Arc<VideoSource> {
         self.retire();
+        self.attached_at = now;
         let source = Arc::<VideoSource>::default();
         self.source = Arc::downgrade(&source);
         self.previous = None;
@@ -337,7 +339,6 @@ struct ObservationSnapshot {
     obs_seq: u64,
     value: Option<u64>,
     at_ns: u64,
-    gaps: u64,
 }
 
 impl Observation {
@@ -350,16 +351,6 @@ impl Observation {
         snap.value = value;
         snap.at_ns = at_ns;
         true
-    }
-
-    fn record_gap(&self) {
-        let epoch = self.enable_epoch.load(Acquire);
-        if epoch != 0 {
-            let mut snap = self.snapshot.lock().unwrap();
-            if self.enable_epoch.load(Acquire) == epoch {
-                snap.gaps = snap.gaps.saturating_add(1);
-            }
-        }
     }
 
     fn load(&self) -> ObservationSnapshot {
@@ -407,7 +398,19 @@ impl PayloadCounter {
 
     /// Record a `Read::Gap` discontinuity without forging a zero-bitrate sample.
     pub fn observe_gap(&self) {
-        self.obs.record_gap();
+        let epoch = self.obs.enable_epoch.load(Acquire);
+        if epoch == 0 {
+            return;
+        }
+        let Some(session) = self.session.upgrade() else {
+            return;
+        };
+        let mut h = session.state.lock().unwrap();
+        if h.audio.is_current(&self.obs) && self.obs.enable_epoch.load(Acquire) == epoch {
+            // The reader may finish or be replaced before the next sampling tick.
+            h.audio_gaps = h.audio_gaps.saturating_add(1);
+            h.audio.gap_in_window = true;
+        }
     }
 
     /// Wait until the sampler asks an idle audio reader for a fresh cumulative total.
@@ -450,7 +453,7 @@ impl PayloadCounter {
                 && let Some(bytes) = value
             {
                 let at = session.clock.now().as_secs_f64();
-                let start = h.last_tick.as_secs_f64();
+                let start = h.last_tick.max(h.audio.attached_at).as_secs_f64();
                 h.final_audio = Some(FinalPayload {
                     generation: h.audio.generation,
                     bytes,
@@ -485,11 +488,12 @@ fn next_nonzero(v: u64) -> u64 {
 
 #[derive(Debug, Default)]
 struct AudioRate {
+    attached_at: Duration,
     generation: u64,
     enable_epoch: u64,
     reader: Weak<Observation>,
     seen_seq: u64,
-    seen_gaps: u64,
+    gap_in_window: bool,
     previous: Option<u64>,
 }
 
@@ -501,6 +505,7 @@ impl AudioRate {
         session: Weak<Session>,
     ) -> PayloadCounter {
         self.retire();
+        self.attached_at = clock.now();
         self.generation = next_nonzero(self.generation);
         let reader = Arc::<Observation>::default();
         if enabled {
@@ -509,7 +514,6 @@ impl AudioRate {
         }
         self.reader = Arc::downgrade(&reader);
         self.seen_seq = 0;
-        self.seen_gaps = 0;
         self.previous = None;
         PayloadCounter {
             obs: reader,
@@ -533,17 +537,18 @@ impl AudioRate {
             old.retire();
         }
         self.reader = Weak::new();
+        self.gap_in_window = false;
         self.previous = None;
     }
 
     fn set_enabled(&mut self, enabled: bool) {
         self.previous = None;
+        self.gap_in_window = false;
         if let Some(reader) = self.reader.upgrade() {
             if enabled {
                 self.enable_epoch = next_nonzero(self.enable_epoch);
                 let snap = reader.load();
                 self.seen_seq = snap.obs_seq;
-                self.seen_gaps = snap.gaps;
                 reader.enable_epoch.store(self.enable_epoch, Release);
                 // Prompt an idle audio reader to capture an immediate baseline at enable time.
                 reader.poll.request();
@@ -553,16 +558,12 @@ impl AudioRate {
         }
     }
 
-    fn reset_after_gap(&mut self) -> u64 {
+    fn reset_after_gap(&mut self) {
         self.previous = None;
-        let Some(reader) = self.reader.upgrade() else {
-            return 0;
-        };
-        let snap = reader.load();
-        self.seen_seq = snap.obs_seq;
-        let new_gaps = snap.gaps.saturating_sub(self.seen_gaps);
-        self.seen_gaps = snap.gaps;
-        new_gaps
+        self.gap_in_window = false;
+        if let Some(reader) = self.reader.upgrade() {
+            self.seen_seq = reader.load().obs_seq;
+        }
     }
 
     fn poll_target(&self, now: Duration) -> Option<Arc<Observation>> {
@@ -577,40 +578,27 @@ impl AudioRate {
         }
     }
 
-    fn sample(&mut self, seconds: Option<f64>) -> (Option<f64>, u64) {
+    fn sample(&mut self, seconds: Option<f64>) -> Option<f64> {
+        let gap = std::mem::take(&mut self.gap_in_window);
         let Some(reader) = self.reader.upgrade() else {
             self.previous = None;
-            return (None, 0);
+            return None;
         };
         let snap = reader.load();
-        let new_gaps = snap.gaps.saturating_sub(self.seen_gaps);
-        self.seen_gaps = snap.gaps;
-
         if snap.obs_seq == self.seen_seq {
             // No read or poll completed in this interval: leave a gap and re-baseline on
             // recovery so stale totals are neither reported as zero nor divided by 1s.
             self.previous = None;
-            return (None, new_gaps);
+            return None;
         }
         self.seen_seq = snap.obs_seq;
-        let current = snap.value;
-        let previous = std::mem::replace(&mut self.previous, current);
-
-        let Some(curr) = current else {
-            return (None, new_gaps);
-        };
-        if let Some(prev) = previous {
-            let Some(delta) = curr.checked_sub(prev) else {
-                return (None, new_gaps);
-            };
-            if new_gaps > 0 && delta == 0 {
-                return (None, new_gaps);
-            }
-            return (rate_mbps(delta, seconds), new_gaps);
-        }
-
         // A first or recovered observation establishes the baseline only.
-        (None, new_gaps)
+        let previous = std::mem::replace(&mut self.previous, snap.value)?;
+        let delta = snap.value?.checked_sub(previous)?;
+        if gap && delta == 0 {
+            return None;
+        }
+        rate_mbps(delta, seconds)
     }
 }
 
@@ -744,15 +732,13 @@ impl History {
         }
         if skipped != 0 || interrupted || too_short {
             self.video.rebaseline();
-            let new_gaps = self.audio.reset_after_gap();
-            self.audio_gaps = self.audio_gaps.saturating_add(new_gaps);
+            self.audio.reset_after_gap();
             self.missed = self.missed.saturating_add(skipped);
             // Only the portion inside the visible window can be retained after a long suspend.
             self.gap(start.max(now.saturating_sub(WINDOW)), now);
         } else {
             let video_mbps = self.video.sample(elapsed);
-            let (audio_mbps, new_gaps) = self.audio.sample(elapsed);
-            self.audio_gaps = self.audio_gaps.saturating_add(new_gaps);
+            let audio_mbps = self.audio.sample(elapsed);
             let rate = |new: u64, old| {
                 let seconds = elapsed?;
                 new.checked_sub(old).map(|n| n as f64 / seconds)
@@ -986,7 +972,7 @@ impl WatchSession {
         self.replace_decoder(&mut h, Some(decoder));
         DecoderCounter {
             counts,
-            source: h.video.attach(),
+            source: h.video.attach(self.session.now()),
             session: Arc::downgrade(&self.session),
         }
     }
