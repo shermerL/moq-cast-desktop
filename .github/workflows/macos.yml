@@ -78,6 +78,8 @@ jobs:
     name: Verify macOS app
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      RELEASE_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Validate workflow contract
@@ -119,8 +121,8 @@ jobs:
       - name: Build static video libraries
         working-directory: .
         run: |
-          target=$(rustc -vV | sed -n 's/^host: //p'); if [[ "$target" == x86_64-* ]]; then command -v nasm || brew install nasm; fi
-          bash shared/software-codecs/prepare.sh "$target" "$RUNNER_TEMP/codec-build"
+          rustc -vV | grep -Fx "host: $RELEASE_TARGET"
+          bash shared/software-codecs/prepare.sh "$RELEASE_TARGET" "$RUNNER_TEMP/codec-build"
       - name: Prepare locked MoQ sources
         working-directory: .
         run: python3 .github/scripts/prepare-ci-moq-source.py mac/Cargo.lock
@@ -144,24 +146,35 @@ jobs:
       - name: Run default-feature Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      # Reuse the verification runner and its native codec libraries for arm64.
+      - name: Build release app
+        run: cargo build --locked --release --target "$RELEASE_TARGET"
+        env:
+          MOQCAST_BUILD_IDENTITY: macos-universal2-adhoc
+          MOQCAST_PROVENANCE_OUTPUT: target/${{ env.RELEASE_TARGET }}/release/moqcast-build-info.txt
+          MOQCAST_SOURCE_COMMIT: ${{ github.sha }}
+      - name: Upload release binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MoQCast-macOS-binary-${{ env.RELEASE_TARGET }}
+          path: |
+            ${{ github.workspace }}/mac/target/${{ env.RELEASE_TARGET }}/release/moqcast-macos
+            ${{ github.workspace }}/mac/target/${{ env.RELEASE_TARGET }}/release/moqcast-build-info.txt
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
   build-release:
-    name: Build ${{ matrix.target }}
-    runs-on: ${{ matrix.runner }}
+    name: Build x86_64-apple-darwin
+    runs-on: macos-15-intel
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runner: macos-15
-          - target: x86_64-apple-darwin
-            runner: macos-15-intel
+    env:
+      RELEASE_TARGET: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master 2026-08-30
         with:
           toolchain: 1.98.1
-          targets: ${{ matrix.target }}
       - name: Cache Rust dependencies
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
@@ -174,25 +187,26 @@ jobs:
       - name: Build static video libraries
         working-directory: .
         run: |
-          if [[ "${{ matrix.target }}" == x86_64-* ]]; then command -v nasm || brew install nasm; fi
-          bash shared/software-codecs/prepare.sh "${{ matrix.target }}" "$RUNNER_TEMP/codec-build"
+          rustc -vV | grep -Fx "host: $RELEASE_TARGET"
+          command -v nasm || brew install nasm
+          bash shared/software-codecs/prepare.sh "$RELEASE_TARGET" "$RUNNER_TEMP/codec-build"
       - name: Prepare locked MoQ sources
         working-directory: .
         run: python3 .github/scripts/prepare-ci-moq-source.py mac/Cargo.lock
 
       - name: Build release app
-        run: cargo build --locked --release --target "${{ matrix.target }}"
+        run: cargo build --locked --release --target "$RELEASE_TARGET"
         env:
           MOQCAST_BUILD_IDENTITY: macos-universal2-adhoc
-          MOQCAST_PROVENANCE_OUTPUT: target/${{ matrix.target }}/release/moqcast-build-info.txt
+          MOQCAST_PROVENANCE_OUTPUT: target/${{ env.RELEASE_TARGET }}/release/moqcast-build-info.txt
           MOQCAST_SOURCE_COMMIT: ${{ github.sha }}
       - name: Upload release binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: MoQCast-macOS-binary-${{ matrix.target }}
+          name: MoQCast-macOS-binary-${{ env.RELEASE_TARGET }}
           path: |
-            ${{ github.workspace }}/mac/target/${{ matrix.target }}/release/moqcast-macos
-            ${{ github.workspace }}/mac/target/${{ matrix.target }}/release/moqcast-build-info.txt
+            ${{ github.workspace }}/mac/target/${{ env.RELEASE_TARGET }}/release/moqcast-macos
+            ${{ github.workspace }}/mac/target/${{ env.RELEASE_TARGET }}/release/moqcast-build-info.txt
           if-no-files-found: error
           retention-days: 1
           compression-level: 0

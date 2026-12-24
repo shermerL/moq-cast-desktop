@@ -26,8 +26,31 @@ reject_pattern() {
     fi
 }
 
-require_text "verify:"
-require_text "build-release:"
+require_release_job() {
+    local job=$1 runner=$2 target=$3
+    local section expected
+    section=$(sed -n "/^  $job:$/,/^  [^ ]/p" "$workflow" | sed 's/^[[:space:]]*//')
+    for expected in \
+        "runs-on: $runner" \
+        "RELEASE_TARGET: $target" \
+        'rustc -vV | grep -Fx "host: $RELEASE_TARGET"' \
+        'bash shared/software-codecs/prepare.sh "$RELEASE_TARGET" "$RUNNER_TEMP/codec-build"' \
+        'run: cargo build --locked --release --target "$RELEASE_TARGET"' \
+        'MOQCAST_BUILD_IDENTITY: macos-universal2-adhoc' \
+        'MOQCAST_PROVENANCE_OUTPUT: target/${{ env.RELEASE_TARGET }}/release/moqcast-build-info.txt' \
+        'MOQCAST_SOURCE_COMMIT: ${{ github.sha }}' \
+        'name: MoQCast-macOS-binary-${{ env.RELEASE_TARGET }}' \
+        '${{ github.workspace }}/mac/target/${{ env.RELEASE_TARGET }}/release/moqcast-macos' \
+        '${{ github.workspace }}/mac/target/${{ env.RELEASE_TARGET }}/release/moqcast-build-info.txt'; do
+        if ! grep -Fxq -- "$expected" <<< "$section"; then
+            echo "macOS workflow job $job is missing: $expected" >&2
+            exit 1
+        fi
+    done
+}
+
+require_release_job verify macos-15 aarch64-apple-darwin
+require_release_job build-release macos-15-intel x86_64-apple-darwin
 require_text "package:"
 require_text "needs: [verify, build-release]"
 require_text "permissions:"
@@ -49,12 +72,6 @@ require_text "name: Run no-default-features contract tests"
 require_text "cargo test --locked --no-default-features --lib"
 require_text "name: Run default-feature Clippy"
 require_text "cargo clippy --locked --all-targets -- -D warnings"
-require_text "aarch64-apple-darwin"
-require_text "x86_64-apple-darwin"
-require_text 'cargo build --locked --release --target "${{ matrix.target }}"'
-require_text "MOQCAST_BUILD_IDENTITY: macos-universal2-adhoc"
-require_text 'MOQCAST_PROVENANCE_OUTPUT: target/${{ matrix.target }}/release/moqcast-build-info.txt'
-require_text 'MoQCast-macOS-binary-${{ matrix.target }}'
 require_text "MoQCast-macOS-binary-aarch64-apple-darwin"
 require_text "MoQCast-macOS-binary-x86_64-apple-darwin"
 require_text 'path: ${{ runner.temp }}/moqcast-binary/aarch64-apple-darwin'
