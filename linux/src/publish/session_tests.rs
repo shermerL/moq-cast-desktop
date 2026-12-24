@@ -2,6 +2,7 @@
 use super::*;
 use crate::relay::{self, Event, Phase, PublishPrefix, Selection};
 use moq_mux::catalog::Stream;
+use moqcast_diagnostics::media::{Session, Source};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -123,12 +124,18 @@ async fn exercise() {
             );
             stop.send(()).unwrap();
         };
+        let session = Session::publish(1, Source::Display, false);
         tokio::join!(
-            publication.run_tracks(video, async move |error| {
-                failed.send(error).unwrap();
-            }),
+            publication.run_tracks(
+                video,
+                session.publication_tracks().audio,
+                async move |error| {
+                    failed.send(error).unwrap();
+                }
+            ),
             received
         );
+        session.stopped();
         drop(publication);
         while state.entries.contains_key(&path) {
             match viewer.recv().await {
