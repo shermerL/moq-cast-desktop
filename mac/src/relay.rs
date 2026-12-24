@@ -8,6 +8,10 @@ include!("../../shared/relay/lifecycle.rs");
 
 include!("../../shared/relay/transport.rs");
 
+#[cfg(feature = "publish")]
+#[path = "../../shared/relay/bitrate.rs"]
+mod bitrate;
+
 #[cfg(feature = "app")]
 #[path = "../../shared/relay/remember.rs"]
 pub(crate) mod remember;

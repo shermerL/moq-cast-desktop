@@ -21,7 +21,7 @@ async fn roundtrip(config: Config) {
             .unwrap()
             .as_nanos()
     );
-    let publish = publisher.publish_origin(&name).unwrap();
+    let publish = publisher.publish_target(&name).unwrap().origin;
     let mut snapshot = Snapshot::default();
     snapshot.lifecycle.begin(Phase::Connected);
     network_tests::probe_roundtrip(

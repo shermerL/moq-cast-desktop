@@ -46,8 +46,9 @@ async fn exercise() {
     let mut publisher = relay::Owner::start(config.clone()).unwrap();
     assert!(matches!(publisher.recv().await, relay::Event::Connected));
     let source = publisher
-        .publish_origin("fixture")
+        .publish_target("fixture")
         .unwrap()
+        .origin
         .route("fixture", Default::default())
         .unwrap();
 
@@ -173,8 +174,9 @@ async fn exercise() {
     assert_eq!(snapshot.view.generation, active_generation);
     assert!(!snapshot.access().media_idle);
     let reopened = publisher
-        .publish_origin("fixture")
+        .publish_target("fixture")
         .unwrap()
+        .origin
         .route("fixture", Default::default())
         .unwrap();
     while !snapshot.relay.entries.contains_key("fixture") {

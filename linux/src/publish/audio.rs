@@ -29,21 +29,26 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) async fn publish(
     broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
+    bandwidth: Option<&moq_net::bandwidth::Allocator>,
 ) -> anyhow::Result<()> {
     let capture = Capture::open(catalog.clock()).await?;
     tracing::info!(backend = capture.backend, "system-audio capture started");
-    encode_capture(broadcast, catalog, &capture.queue).await
+    encode_capture(broadcast, catalog, &capture.queue, bandwidth).await
 }
 
 async fn encode_capture(
     broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
     queue: &PcmQueue,
+    bandwidth: Option<&moq_net::bandwidth::Allocator>,
 ) -> anyhow::Result<()> {
     let input = moq_audio::encode::Input::new(SAMPLE_RATE, moq_audio::Layout::Stereo);
     let options = moq_audio::encode::Options::default();
     let mut producer = moq_audio::encode::Producer::new(&broadcast, catalog, input, &options)
         .context("open Opus system-audio producer")?;
+    // The raw Opus producer leaves reservation ownership to its caller.
+    let _audio_budget =
+        bandwidth.map(|uplink| uplink.reserve(&producer.demand(), producer.bitrate()));
     let mut timeline = Timeline::default();
 
     loop {
@@ -412,7 +417,7 @@ mod tests {
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
         let queue = PcmQueue::new(2);
         queue.push(0, vec![0; 960 * CHANNELS as usize * BYTES_PER_SAMPLE]);
-        let encode = encode_capture(broadcast, catalog.clone(), &queue);
+        let encode = encode_capture(broadcast, catalog.clone(), &queue, None);
         tokio::pin!(encode);
         tokio::select! {
             biased;
@@ -436,7 +441,7 @@ mod tests {
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default()).unwrap();
         let subscriber = broadcast.consume();
         let queue = PcmQueue::new(QUEUE_CAPACITY);
-        let encode = encode_capture(broadcast, catalog.clone(), &queue);
+        let encode = encode_capture(broadcast, catalog.clone(), &queue, None);
         let decode = async {
             let (name, config) = catalog
                 .snapshot()

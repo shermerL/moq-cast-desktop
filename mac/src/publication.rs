@@ -151,7 +151,7 @@ impl Owner {
     pub(crate) fn start(
         &mut self,
         generation: u64,
-        origin: moq_net::origin::Producer,
+        target: crate::relay::PublishTarget,
         destination: Destination,
         selection: Selection,
         video: crate::video_format::ShareVideo,
@@ -171,7 +171,7 @@ impl Owner {
             generation,
             operation: Box::pin(async move {
                 let publication =
-                    prepare(origin, destination, selection, video, system_audio).await?;
+                    prepare(target, destination, selection, video, system_audio).await?;
                 publication.start_video(span).await
             }),
         };
@@ -293,6 +293,7 @@ struct Publication {
     source_size: (u32, u32),
     video: crate::video_format::ShareVideo,
     audio: AudioPlan,
+    bandwidth: Option<moq_net::bandwidth::Allocator>,
 }
 
 impl Publication {
@@ -357,6 +358,9 @@ impl Publication {
         let mut options = moq_video::encode::Capture::default();
         options.capture = capture;
         options.on_demand = true;
+        if let Some(bandwidth) = &self.bandwidth {
+            options.bandwidth = bandwidth.clone();
+        }
         let (width, height) = self.video.limit.bounds();
         options.max_size = Some(moq_video::Size::new(width, height));
         options.codec = match self.video.format {
@@ -430,11 +434,16 @@ impl Publication {
 
                 let audio_broadcast = self.route.broadcast().clone();
                 let audio_catalog = self.catalog.clone();
+                let bandwidth = self.bandwidth.clone();
                 Some(Box::pin(async move {
                     tracing::info!(codec = "Opus", "system audio publication requested");
                     let audio = async {
                         let input = moq_audio::capture::Producer::open(capture).await?;
                         let mut options = moq_audio::encode::Capture::new(input.consume());
+                        // The SDK capture driver reserves the actual Opus rate once it opens.
+                        if let Some(bandwidth) = bandwidth {
+                            options.encode.bandwidth = bandwidth;
+                        }
                         options.encode.config.codec = moq_audio::encode::Codec::Opus;
                         options.encode.config.sample_rate = 48_000;
                         options.encode.config.layout = moq_audio::Layout::Stereo;
@@ -499,7 +508,7 @@ impl Drop for Publication {
 }
 
 async fn prepare(
-    origin: moq_net::origin::Producer,
+    target: crate::relay::PublishTarget,
     destination: Destination,
     selection: Selection,
     video: crate::video_format::ShareVideo,
@@ -510,7 +519,8 @@ async fn prepare(
     let (source, source_size) = resolve(selection).await?;
     let audio = audio_plan(system_audio, supports_system_audio, &source);
     let path = destination.path()?;
-    let route = origin
+    let route = target
+        .origin
         .route(path.as_str(), moq_net::origin::RouteOptions::hidden())
         .map_err(|error| {
             tracing::warn!(%error, "could not create screen broadcast");
@@ -539,6 +549,7 @@ async fn prepare(
         source_size,
         video,
         audio,
+        bandwidth: target.video_bandwidth(video.format),
     })
 }
 
@@ -637,7 +648,7 @@ mod tests {
         let mut owner = Owner::default();
         owner.start(
             1,
-            origin,
+            crate::relay::PublishTarget::nearby(origin),
             Destination::Nearby("native-fixture".into()),
             Selection::Window {
                 window_id,

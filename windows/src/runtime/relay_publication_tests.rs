@@ -62,8 +62,9 @@ async fn publication(end: End, audio: bool, check_receipt_count: impl Fn(usize))
     let (permit, release) = oneshot::channel();
     let (drained, finished) = oneshot::channel();
     let origin = link
-        .publish_origin(&mut snapshot.relay, connection, PATH)
-        .unwrap();
+        .publish_target(&mut snapshot.relay, connection, PATH)
+        .unwrap()
+        .origin;
     owner.start(
         Session::publish(generation, Source::Window, false),
         move |stop| async move {

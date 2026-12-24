@@ -352,8 +352,9 @@ async fn watch_owner_recovery() {
     let mut source = relay::Owner::start(config.clone()).unwrap();
     assert!(matches!(source.recv().await, relay::Event::Connected));
     let first_route = source
-        .publish_origin("fixture")
+        .publish_target("fixture")
         .unwrap()
+        .origin
         .route("fixture", moq_net::origin::RouteOptions::hidden())
         .unwrap();
     let mut first = first_route.broadcast().clone();
@@ -419,8 +420,9 @@ async fn watch_owner_recovery() {
     first.close();
     drop(first_route);
     let replacement = source
-        .publish_origin("fixture")
+        .publish_target("fixture")
         .unwrap()
+        .origin
         .route("fixture", Default::default())
         .unwrap();
     while !owner.state.relay.entries.contains_key("fixture") {

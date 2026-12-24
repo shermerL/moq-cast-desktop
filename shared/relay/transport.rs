@@ -186,6 +186,12 @@ enum RelayConnection {
     Connected(Connection),
 }
 
+/// Keep the publishing origin and its uplink tied to the same authorized connection.
+pub(crate) struct PublishTarget {
+    pub(crate) origin: moq_net::origin::Producer,
+    uplink: Option<moq_net::bandwidth::Allocator>,
+}
+
 pub(crate) struct Owner {
     driver: tokio::task::JoinHandle<()>,
     client: Client,
@@ -253,10 +259,7 @@ impl Owner {
         }
     }
 
-    pub(crate) fn publish_origin(
-        &self,
-        path: &str,
-    ) -> Result<moq_net::origin::Producer, &'static str> {
+    pub(crate) fn publish_target(&self, path: &str) -> Result<PublishTarget, &'static str> {
         let RelayConnection::Connected(connection) = &self.connection else {
             return Err("Relay is not connected.");
         };
@@ -272,18 +275,17 @@ impl Owner {
         {
             return Err("Relay has not confirmed publishing permissions yet.");
         }
-        Ok(self.publish.clone())
+        Ok(PublishTarget {
+            origin: self.publish.clone(),
+            uplink: Some(connection.allocator()),
+        })
     }
 
-    pub(crate) fn start_publish(
-        &self,
-        state: &mut Snapshot,
-        path: &str,
-    ) -> Option<moq_net::origin::Producer> {
-        match self.publish_origin(path) {
-            Ok(origin) => {
+    pub(crate) fn start_publish(&self, state: &mut Snapshot, path: &str) -> Option<PublishTarget> {
+        match self.publish_target(path) {
+            Ok(target) => {
                 state.error = None;
-                Some(origin)
+                Some(target)
             }
             Err(message) => {
                 state.error = Some(message.into());

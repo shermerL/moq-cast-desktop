@@ -1,6 +1,7 @@
 //! Relay state shared by the Windows and Linux supervisors.
 include!("lifecycle.rs");
 include!("transport.rs");
+mod bitrate;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MediaRoute {
@@ -57,12 +58,12 @@ impl Link {
         }
     }
 
-    pub(crate) fn publish_origin(
+    pub(crate) fn publish_target(
         &self,
         state: &mut Snapshot,
         connection: Generation,
         path: &str,
-    ) -> Option<moq_net::origin::Producer> {
+    ) -> Option<PublishTarget> {
         if state.lifecycle.phase() != Phase::Connected || state.lifecycle.generation() != connection
         {
             return None;
@@ -163,7 +164,7 @@ mod link_tests {
             let mut publisher = Owner::start(config.clone()).unwrap();
             assert!(matches!(publisher.recv().await, Event::Connected));
             let path = "test/reconnect";
-            let origin = publisher.publish_origin(path).unwrap();
+            let origin = publisher.publish_target(path).unwrap().origin;
             let claim = origin.route(path, Default::default()).unwrap();
             let mut previous = None;
             for _ in 0..2 {
@@ -172,7 +173,7 @@ mod link_tests {
                 assert!(matches!(link.next(&mut state).await, Update::Directory));
                 assert_eq!(state.lifecycle.phase(), Phase::Connected);
                 assert!(
-                    link.publish_origin(&mut state, generation, "test/local")
+                    link.publish_target(&mut state, generation, "test/local")
                         .is_some()
                 );
                 while !state.entries.contains_key(path) {
@@ -188,7 +189,7 @@ mod link_tests {
                     assert_ne!(old.generation, current.generation);
                     assert_eq!(old.revision, current.revision);
                     assert!(
-                        link.publish_origin(&mut state, old.generation, "test/local")
+                        link.publish_target(&mut state, old.generation, "test/local")
                             .is_none()
                     );
                 }
