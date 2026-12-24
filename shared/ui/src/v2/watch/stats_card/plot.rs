@@ -1,5 +1,5 @@
-//! Fixed 60-second charts. Missing intervals and decoder changes break both series.
-use super::{Labels, Palette};
+//! Fixed 60-second charts. Each line breaks at gaps in its own observations.
+use super::{Labels, Palette, Series};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use moqcast_playback_stats::{MarkKind, Sample, StatsSnapshot};
 
@@ -58,11 +58,46 @@ fn gap(paint: &Painter, plot: Rect, left: f32, right: f32, p: Palette, t: Labels
     }
 }
 
-pub(super) fn background(paint: &Painter, r: Rect, data: &StatsSnapshot, p: Palette, t: Labels) {
+#[derive(Clone, Copy)]
+pub(super) enum Chart {
+    Frames,
+    Payload,
+}
+
+impl Chart {
+    fn series(self) -> [Series; 2] {
+        match self {
+            Self::Frames => [Series::Decoded, Series::Ui],
+            Self::Payload => [Series::Video, Series::Audio],
+        }
+    }
+
+    fn limits(self, samples: &[Sample]) -> [f64; 2] {
+        let [left, right] = self.series().map(|series| {
+            samples
+                .iter()
+                .filter_map(|s| series.value(s))
+                .fold(0.0_f64, f64::max)
+        });
+        match self {
+            Self::Frames => [((left.max(right) / 15.0).ceil() * 15.0).max(30.0); 2],
+            Self::Payload => [
+                left.ceil().max(1.0),
+                ((right * 10.0).ceil() / 10.0).max(0.1),
+            ],
+        }
+    }
+}
+
+fn background(paint: &Painter, r: Rect, data: &StatsSnapshot, p: Palette, t: Labels, chart: Chart) {
     // Draw the complement of observed intervals. This includes unsampled time before opt-in.
     let mut previous = r.left();
     for s in &data.samples {
-        if s.decoded_fps.is_some() || s.ui_fps.is_some() {
+        if chart
+            .series()
+            .iter()
+            .any(|series| series.value(s).is_some())
+        {
             let start = x(r, data.now, s.start);
             gap(paint, r, previous, start, p, t);
             previous = x(r, data.now, s.at).max(previous);
@@ -78,18 +113,18 @@ pub(super) fn background(paint: &Painter, r: Rect, data: &StatsSnapshot, p: Pale
     }
 }
 
-fn segments(
-    samples: &[Sample],
-    value: impl Fn(&Sample) -> Option<f64>,
-    mut draw: impl FnMut(&[(f64, f64)]),
-) {
+fn segments(samples: &[Sample], series: Series, mut draw: impl FnMut(&[(f64, f64)])) {
     let mut points = Vec::with_capacity(samples.len());
     let mut previous: Option<&Sample> = None;
     for sample in samples {
-        let active = value(sample);
+        let active = series.value(sample);
         if active.is_none()
             || previous.is_some_and(|last| {
-                last.codec_generation != sample.codec_generation || last.at != sample.start
+                (if series == Series::Audio {
+                    last.audio_generation != sample.audio_generation
+                } else {
+                    last.codec_generation != sample.codec_generation
+                }) || last.at != sample.start
             })
         {
             if !points.is_empty() {
@@ -107,68 +142,78 @@ fn segments(
     }
 }
 
-pub(super) fn frame_rates(
+pub(super) fn rates(
     paint: &Painter,
     r: Rect,
     data: &StatsSnapshot,
-    decoded: bool,
-    ui: bool,
+    chart: Chart,
+    visible: [bool; 2],
     c: Colors,
-    p: Palette,
+    (p, t): (Palette, Labels),
 ) {
-    let peak = data
-        .samples
-        .iter()
-        .flat_map(|s| [s.decoded_fps, s.ui_fps])
-        .flatten()
-        .fold(0.0_f64, f64::max);
-    let max = ((peak / 15.0).ceil() * 15.0).max(30.0);
+    background(paint, r, data, p, t, chart);
+    let limits = chart.limits(&data.samples);
     let base = r.bottom() - 4.0;
-    let y = |v: f64| base - (v / max) as f32 * (base - r.top() - 3.0);
-    for val in [0.0, max / 2.0, max] {
-        let at = y(val);
+    let y = |fraction: f64| base - fraction as f32 * (base - r.top() - 3.0);
+    for fraction in [0.0, 0.5, 1.0] {
+        let at = y(fraction);
         paint.line_segment(
             [pos2(r.left(), at), pos2(r.right(), at)],
             Stroke::new(0.7, p.border),
         );
-        paint.text(
-            pos2(r.left() - 3.0, at),
-            Align2::RIGHT_CENTER,
-            val.to_string(),
-            FontId::monospace(9.5),
-            p.muted,
-        );
+        for (i, series) in chart.series().into_iter().enumerate() {
+            let value = limits[i] * fraction;
+            let (text, color) = match chart {
+                Chart::Frames if i == 1 => continue,
+                Chart::Frames => (value.to_string(), p.muted),
+                Chart::Payload => (
+                    format!("{value:.2}")
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned(),
+                    series.color(c),
+                ),
+            };
+            let (x, align) = if i == 0 {
+                (r.left() - 3.0, Align2::RIGHT_CENTER)
+            } else {
+                (r.right() + 3.0, Align2::LEFT_CENTER)
+            };
+            paint.text(pos2(x, at), align, text, FontId::monospace(9.5), color);
+        }
     }
     let clipped = paint.with_clip_rect(r);
-    // Paint the thinner dashed decoder curve last so coincident real values stay legible.
-    for (is_decoded, visible) in [(false, ui), (true, decoded)] {
-        if !visible {
+    // Draw the dashed curve last so coincident readings remain legible.
+    let order = match chart {
+        Chart::Frames => [1, 0],
+        Chart::Payload => [0, 1],
+    };
+    for i in order {
+        if !visible[i] {
             continue;
         }
-        let color = if is_decoded { c.decoded } else { c.ui };
-        let stroke = Stroke::new(if is_decoded { 1.7 } else { 2.5 }, color);
-        segments(
-            &data.samples,
-            |s| if is_decoded { s.decoded_fps } else { s.ui_fps },
-            |series| {
-                let pts: Vec<Pos2> = series
-                    .iter()
-                    .map(|(at, v)| pos2(x(r, data.now, *at), y(*v)))
-                    .collect();
-                if pts.len() >= 2 {
-                    if is_decoded {
-                        clipped.extend(Shape::dashed_line(&pts, stroke, 4.0, 3.0));
-                    } else {
-                        clipped.add(Shape::line(pts.clone(), stroke));
-                    }
+        let series = chart.series()[i];
+        let color = series.color(c);
+        let dashed = series.dashed();
+        let stroke = Stroke::new(if dashed { 1.7 } else { 2.5 }, color);
+        segments(&data.samples, series, |series| {
+            let pts: Vec<Pos2> = series
+                .iter()
+                .map(|(at, v)| pos2(x(r, data.now, *at), y(*v / limits[i])))
+                .collect();
+            if pts.len() >= 2 {
+                if dashed {
+                    clipped.extend(Shape::dashed_line(&pts, stroke, 4.0, 3.0));
+                } else {
+                    clipped.add(Shape::line(pts.clone(), stroke));
                 }
-                for (pos, (_, v)) in pts.iter().zip(series) {
-                    if pts.len() == 1 || *v == 0.0 {
-                        clipped.circle_filled(*pos, if is_decoded { 1.6 } else { 2.5 }, color);
-                    }
+            }
+            for (pos, (_, v)) in pts.iter().zip(series) {
+                if pts.len() == 1 || *v == 0.0 {
+                    clipped.circle_filled(*pos, if dashed { 1.6 } else { 2.5 }, color);
                 }
-            },
-        );
+            }
+        });
     }
 }
 
@@ -231,7 +276,10 @@ mod tests {
             at,
             decoded_fps: rate,
             ui_fps: rate,
+            audio_mbps: rate.map(|r| r / 300.0),
+            video_mbps: rate.map(|r| r / 10.0),
             codec_generation: Some(generation),
+            audio_generation: Some(1),
         };
         let history = [
             make(1.0, 2.0, Some(30.0), 1),
@@ -242,7 +290,7 @@ mod tests {
             make(15.0, 16.0, Some(28.0), 2),
         ];
         let mut observed = Vec::new();
-        segments(&history, |s| s.ui_fps, |path| observed.push(path.to_vec()));
+        segments(&history, Series::Ui, |path| observed.push(path.to_vec()));
         assert_eq!(
             observed,
             vec![
@@ -256,6 +304,15 @@ mod tests {
             super::super::sample_at(&history, 6.0).unwrap().decoded_fps,
             None
         );
+        assert_eq!(Chart::Payload.limits(&history), [4.0, 0.2]);
+        let mut audio = vec![];
+        segments(&history, Series::Audio, |path| audio.push(path.len()));
+        assert_eq!(audio, [2, 2, 1]);
+        let mut replaced = history;
+        replaced[4].audio_generation = Some(2);
+        audio.clear();
+        segments(&replaced, Series::Audio, |path| audio.push(path.len()));
+        assert_eq!(audio, [2, 1, 1, 1]);
         assert!(super::super::sample_at(&history, 12.0).is_none());
         assert!(super::super::sample_at(&history, 0.5).is_none());
         assert_eq!(

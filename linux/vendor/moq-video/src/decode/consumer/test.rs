@@ -261,6 +261,40 @@ async fn the_default_reads_every_cached_group() {
 	);
 }
 
+#[tokio::test]
+async fn payload_counter_survives_a_pending_read_without_holding_demand() {
+	let (broadcast, track) = live_track();
+	let published = track.clone();
+	let mut producer = moq_mux::container::Producer::new(
+		track,
+		moq_mux::catalog::hang::Wire::legacy(moq_mux::container::Kind::Data),
+	);
+	let mut options = Options::new();
+	options.decoder.backend = Backend::Named(probe::BUFFERED_NAME.into());
+	let mut consumer = Consumer::new(&broadcast.consume(), &catalog(), "video", options)
+		.await
+		.unwrap();
+	let payload_bytes = consumer.payload_counter();
+	assert!(published.subscription().is_some());
+	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert_eq!(payload_bytes(), 0);
+
+	// The decoder buffers the picture, but the bytes have already been read.
+	let payload = Bytes::from_static(b"first picture");
+	let length = payload.len() as u64;
+	producer
+		.write(moq_mux::container::Frame::new(Timestamp::ZERO, payload).with_keyframe(true))
+		.unwrap();
+	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert_eq!(payload_bytes(), length);
+	consumer.set_max_delay(Duration::from_millis(100));
+	assert!(futures::poll!(Box::pin(consumer.read())).is_pending());
+	assert_eq!(payload_bytes(), length);
+	drop(consumer);
+	assert!(published.subscription().is_none());
+	assert_eq!(payload_bytes(), length);
+}
+
 /// The priority reaches the publisher's aggregate subscription at hang's video default, and a
 /// change while a read waits moves that subscription in place: the waiting read still gets
 /// the next picture.
@@ -900,14 +934,21 @@ async fn an_end_drains_the_pictures_before_it() {
 			None => "none".to_string(),
 		});
 	};
+	let payload_bytes = consumer.payload_counter();
+	assert_eq!(payload_bytes(), 0);
 	// Nothing follows the end yet.
 	read(&mut consumer).await;
 	read(&mut consumer).await;
 
+	assert_eq!(payload_bytes(), b"old access unit".len() as u64);
 	producer.write(picture(200_000, b"new access unit")).unwrap();
 	let _finished = producer.finish().unwrap();
 	read(&mut consumer).await;
 	read(&mut consumer).await;
+	assert_eq!(
+		payload_bytes(),
+		(b"old access unit".len() + b"new access unit".len()) as u64
+	);
 	// The cut ended the group whole at the content's end, where the discontinuity marker starts.
 	assert_eq!(reads, ["frame 100000", "end 133333", "frame 200000", "none"]);
 }
@@ -1329,6 +1370,7 @@ async fn a_refused_access_unit_does_not_lend_its_arrival() {
 	}
 	let _track = track.finish().unwrap();
 
+	let payload_bytes = consumer.payload_counter();
 	let Err(err) = consumer.next_frame().await else {
 		panic!("the refused access unit did not fail the read");
 	};
@@ -1338,6 +1380,7 @@ async fn a_refused_access_unit_does_not_lend_its_arrival() {
 		.await
 		.unwrap()
 		.expect("the next access unit decodes");
+	assert_eq!(payload_bytes(), (probe::CORRUPT.len() + b"access unit".len()) as u64);
 	assert_eq!(consumer.arrival(), Some(landed[1]));
 	assert_eq!(consumer.reader().arrivals.len(), 0, "nothing stays queued");
 }
