@@ -2,7 +2,7 @@
 name = "moqcast-windows"
 default-run = "moqcast-windows"
 description = "Native Windows desktop application for MoQCast"
-version = "0.9.5"
+version = "0.9.6"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT OR Apache-2.0"

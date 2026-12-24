@@ -38,17 +38,17 @@ Audio and source selection differ by platform:
 
 ## Download and install
 
-The current stable release is [v0.9.5](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.9.5). Each download has a matching SHA-256 checksum file.
+The current stable release is [v0.9.6](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.9.6). Each download has a matching SHA-256 checksum file.
 
 ### Windows
 
-Download the [Windows x64 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.9.5/moqcast-windows-v0.9.5.zip), extract it, and run `moqcast-windows.exe` with the `licenses` folder alongside it.
+Download the [Windows x64 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.9.6/moqcast-windows-v0.9.6.zip), extract it, and run `moqcast-windows.exe` with the `licenses` folder alongside it.
 
 Screen and window capture requires Windows 10 version 2004 or later and a supported graphics environment. Allow the app through the firewall for your local network when prompted.
 
 ### macOS
 
-Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.9.5/MoQCast-macOS-0.9.5.zip), extract it, and open MoQCast.
+Download the [macOS Universal 2 ZIP](https://github.com/shermerL/moq-cast-desktop/releases/download/v0.9.6/MoQCast-macOS-0.9.6.zip), extract it, and open MoQCast.
 
 Requires macOS 14.2 or later. The same package supports Apple Silicon and Intel. Grant screen recording and related audio permissions when prompted.
 
@@ -56,7 +56,7 @@ The app is currently ad hoc signed and is not notarized by Apple. You may need t
 
 ### Linux
 
-Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.9.5).
+Choose an x86-64 AppImage for Ubuntu 22.04, Ubuntu 24.04, Debian 12, or Debian 13 on the [release page](https://github.com/shermerL/moq-cast-desktop/releases/tag/v0.9.6).
 
 Make the file executable, then run it:
 
@@ -71,7 +71,7 @@ On Linux with X11 and multiple monitors, stop sharing before connecting, disconn
 
 ## Quick start
 
-New installations share H.264 by default. In Settings you can save a different default, or choose a format just for the current share. The player selects its decoder automatically. When sharing or watching, MoQCast tries hardware first, then an available software backend for the same format. You can start a session with a fresh installation.
+New installations share H.264 by default. In Settings you can save a different default, or choose a format just for the current share. Choose a 720p or 1080p limit for each share. Larger images scale down to fit. Native landscape QHD on Windows still requires hardware encoding. The player selects its decoder automatically. When sharing or watching, MoQCast tries hardware first, then an available software backend for the same format. You can start a session with a fresh installation.
 
 ### Nearby
 

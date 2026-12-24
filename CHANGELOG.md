@@ -4,6 +4,44 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.9.6 - 2026-12-24
+
+### 中文
+
+MoQCast Desktop v0.9.6 新增共享分辨率选择，优化附近设备发现，并将 [moq-dev/moq](https://github.com/moq-dev/moq) 的传输组件升级到 0.22.4，音视频组件升级到 0.22.5。
+
+#### 更新
+
+- **共享分辨率。** 开播前可选择 720p 或 1080p 上限。超出上限的画面会等比缩小，保留完整内容。Windows 的原生横屏 QHD 模式仍仅使用硬件编码。
+- **附近设备。** 在设备详情中查看对方声明的音视频收发格式。设备信息不完整或过期时，应用会重新查询，帮助恢复设备列表。
+- **硬件编解码。** 在支持的硬件和驱动上，Windows 恢复 AV1 硬件编码及 VP9、AV1 硬件解码，Linux 恢复 NVIDIA NVENC 的 AV1 编码。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
+
+### English
+
+MoQCast Desktop v0.9.6 adds per-share resolution limits, improves Nearby discovery and updates the [moq-dev/moq](https://github.com/moq-dev/moq) transport components to 0.22.4 and media components to 0.22.5.
+
+#### Changes
+
+- **Sharing resolution.** Choose a 720p or 1080p limit before sharing. Larger images scale down without cropping or changing the aspect ratio. Native landscape QHD on Windows still requires hardware encoding.
+- **Nearby.** Device details show the audio and video formats a peer reports it can send and receive. MoQCast queries incomplete or expired records again to help rediscover devices.
+- **Hardware codecs.** On supported hardware and drivers, Windows regains AV1 encoding and VP9 and AV1 decoding. Linux regains AV1 encoding through NVIDIA NVENC.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
+
 ## 0.9.5 - 2026-12-17
 
 ### 中文

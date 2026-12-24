@@ -3078,7 +3078,7 @@ version = "0.1.0"
 
 [[package]]
 name = "moqcast-macos"
-version = "0.9.5"
+version = "0.9.6"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
