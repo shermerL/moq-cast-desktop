@@ -190,6 +190,8 @@ impl Publication {
                 let video = driver.run_until(async {
                     let _ = cancelled.changed().await;
                 });
+                // Keep the capture future out of the nested monitoring and readiness futures.
+                tokio::pin!(video);
                 let video = payload::video(tracks.video, &self.catalog, publication, video);
                 let video = local_video::run(video, &self.catalog, ready);
                 self.run_tracks(video, tracks.audio, audio_failed).await?;
