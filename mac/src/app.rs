@@ -595,8 +595,10 @@ fn global_summary(snapshot: &AppSnapshot, locale: Locale) -> String {
         DiscoveryPhase::Scanning => text(locale, "附近设备已开启", "Nearby is on").to_owned(),
         DiscoveryPhase::Failed => text(locale, "附近设备不可用", "Nearby unavailable").to_owned(),
         DiscoveryPhase::Stopped => text(locale, "附近设备已关闭", "Nearby is off").to_owned(),
-        DiscoveryPhase::Empty => text(locale, "未发现设备", "No devices found").to_owned(),
-        DiscoveryPhase::Ready => count_summary(snapshot, locale),
+        DiscoveryPhase::Empty if snapshot.peers.is_empty() => {
+            text(locale, "未发现设备", "No devices found").to_owned()
+        }
+        DiscoveryPhase::Empty | DiscoveryPhase::Ready => count_summary(snapshot, locale),
     }
 }
 

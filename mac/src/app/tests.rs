@@ -109,6 +109,24 @@ fn watch_idle_and_failed_use_state_panels_while_active_phases_use_the_player() {
 }
 
 #[test]
+fn nearby_summary_counts_visible_peers_after_discovery_loss() {
+    let mut snapshot = AppSnapshot::default();
+    snapshot.discovery.begin(DiscoveryPhase::Empty);
+    assert_eq!(
+        global_summary(&snapshot, Locale::English),
+        "No devices found"
+    );
+
+    snapshot
+        .peers
+        .insert("remote".into(), peer(false, PeerSession::Connected));
+    assert_eq!(
+        global_summary(&snapshot, Locale::Chinese),
+        "1 台设备 · 1 个连接"
+    );
+}
+
+#[test]
 fn nearby_copy_and_confirmation_follow_the_network_and_media_lifecycles() {
     let mut snapshot = AppSnapshot::default();
     snapshot.discovery.begin(DiscoveryPhase::Starting);

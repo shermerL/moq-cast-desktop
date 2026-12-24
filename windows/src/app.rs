@@ -575,14 +575,15 @@ fn peer_status(locale: Locale, peer: &PeerView) -> &'static str {
 
 fn discovery_summary(locale: Locale, snapshot: &RuntimeSnapshot) -> String {
     match (locale, snapshot.discovery) {
-        (Locale::Chinese, DiscoveryState::Ready) => {
-            format!("{} 台附近设备", snapshot.present_peer_count())
+        (_, DiscoveryState::Ready | DiscoveryState::Empty) => {
+            let count = visible_peer_views(snapshot).count();
+            match (locale, count) {
+                (Locale::Chinese, 0) => "附近设备已开启".to_owned(),
+                (Locale::English, 0) => "Nearby is on".to_owned(),
+                (Locale::Chinese, _) => format!("{count} 台附近设备"),
+                (Locale::English, _) => format!("{count} nearby"),
+            }
         }
-        (Locale::English, DiscoveryState::Ready) => {
-            format!("{} nearby", snapshot.present_peer_count())
-        }
-        (Locale::Chinese, DiscoveryState::Empty) => "附近设备已开启".to_owned(),
-        (Locale::English, DiscoveryState::Empty) => "Nearby is on".to_owned(),
         (Locale::Chinese, DiscoveryState::Starting) => "正在开启".to_owned(),
         (Locale::English, DiscoveryState::Starting) => "Turning on".to_owned(),
         (Locale::Chinese, DiscoveryState::Stopping) => "正在关闭".to_owned(),
@@ -658,6 +659,30 @@ mod tests {
     }
 
     #[test]
+    fn nearby_footer_counts_a_temporary_share_only_while_visible() {
+        let mut snapshot = RuntimeSnapshot {
+            discovery: DiscoveryState::Ready,
+            ..Default::default()
+        };
+        let mut route = peer("route");
+        route.present = false;
+        route.screen = ScreenAvailability::Available;
+        for peer in [peer("first"), peer("second"), route] {
+            snapshot.peers.insert(peer.id.clone(), peer);
+        }
+        assert_eq!(snapshot.present_peer_count(), 2);
+        assert_eq!(visible_peers(&snapshot).len(), 3);
+        assert_eq!(
+            discovery_summary(Locale::Chinese, &snapshot),
+            "3 台附近设备"
+        );
+
+        snapshot.peers.get_mut("route").unwrap().screen = ScreenAvailability::Withdrawn;
+        assert_eq!(visible_peers(&snapshot).len(), 2);
+        assert_eq!(discovery_summary(Locale::English, &snapshot), "2 nearby");
+    }
+
+    #[test]
     fn configured_fonts_cover_core_simplified_chinese() {
         let context = egui::Context::default();
         install_ui_font(
@@ -689,7 +714,10 @@ mod tests {
 
     #[test]
     fn nearby_projection_keeps_presence_and_healthy_outbound_sessions_separate() {
-        let mut snapshot = RuntimeSnapshot::default();
+        let mut snapshot = RuntimeSnapshot {
+            discovery: DiscoveryState::Ready,
+            ..Default::default()
+        };
         let present = peer("present");
         let mut connected = peer("connected");
         connected.present = false;
@@ -708,6 +736,7 @@ mod tests {
         assert_eq!(snapshot.present_peer_count(), 1);
         let projected = visible_peers(&snapshot);
         assert_eq!(projected.len(), 2);
+        assert_eq!(discovery_summary(Locale::English, &snapshot), "2 nearby");
         assert!(projected.iter().any(|peer| peer.id == "present"));
         let connected = projected
             .iter()
