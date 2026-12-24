@@ -1,5 +1,7 @@
 use moq_net::origin::{RouteKind, RouteOptions};
+use std::io::{Error, ErrorKind};
 use std::time::Duration;
+use tokio::net::TcpListener;
 
 async fn announcement(viewer: &mut Owner) -> moq_net::origin::RouteEvent {
     match viewer.recv().await {
@@ -114,12 +116,56 @@ async fn relay_protocols_reopen_the_same_path_with_a_fresh_selection() {
 }
 
 #[tokio::test]
+async fn http_bootstrap_reselects_the_port_after_a_tcp_conflict() {
+    let mut attempts = 0;
+    let (_http, _, server) = test_server::listen_with_http(async |addr| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(ErrorKind::AddrInUse.into());
+        }
+        TcpListener::bind(addr).await
+    })
+    .await
+    .expect("reserve HTTP and QUIC on one port");
+    assert!(attempts > 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn http_bootstrap_bounds_conflicts_and_propagates_other_bind_errors() {
+    async fn check(bind_error: impl Fn() -> Error, expected_attempts: usize) {
+        let mut attempts = 0;
+        let mut last_addr = None;
+        let result = test_server::listen_with_http(async |addr| {
+            attempts += 1;
+            last_addr = Some(addr);
+            Err(bind_error())
+        })
+        .await;
+        let Err((addr, error)) = result else {
+            panic!("unexpected HTTP listener");
+        };
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(Some(addr), last_addr);
+        assert_eq!(error.kind(), bind_error().kind());
+        assert_eq!(error.raw_os_error(), bind_error().raw_os_error());
+    }
+
+    check(|| ErrorKind::AddrInUse.into(), 4).await;
+    check(|| ErrorKind::InvalidInput.into(), 1).await;
+    #[cfg(windows)]
+    check(|| Error::from_raw_os_error(10013), 4).await;
+}
+
+#[tokio::test]
 async fn http_bootstrap_fetches_only_the_fingerprint_then_connects_over_webtransport() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        let (addr, pin, server) = test_server::listen().await;
-        let http = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let (http, pin, server) = test_server::listen_with_http(TcpListener::bind)
+            .await
+            .expect("reserve HTTP and QUIC on one port");
+        let addr = http.local_addr().unwrap();
         let respond = async {
             let (mut socket, _) = http.accept().await.unwrap();
             let mut lines = BufReader::new(&mut socket).lines();

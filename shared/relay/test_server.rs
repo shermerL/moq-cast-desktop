@@ -1,4 +1,7 @@
 //! Isolated pinned SDK listener for native transport/owner tests.
+use std::{io, net::SocketAddr};
+use tokio::net::TcpListener;
+
 pub(crate) struct Server {
     listener: tokio::task::JoinHandle<()>,
     disconnect: tokio::sync::watch::Sender<u64>,
@@ -13,13 +16,13 @@ impl Server {
     }
 }
 
-pub(crate) async fn listen() -> (std::net::SocketAddr, String, Server) {
+pub(crate) async fn listen() -> (SocketAddr, String, Server) {
     listen_with_versions(Vec::new()).await
 }
 
 pub(super) async fn bind(
     versions: Vec<moq_net::Version>,
-) -> (std::net::SocketAddr, String, moq_tokio::Listener) {
+) -> (SocketAddr, String, moq_tokio::Listener) {
     moq_tokio::crypto::install_default();
     let mut config = moq_tokio::listen::Config::default();
     config.bind = Some(moq_tokio::listen::Bind::Addr(
@@ -36,8 +39,35 @@ pub(super) async fn bind(
 
 pub(crate) async fn listen_with_versions(
     versions: Vec<moq_net::Version>,
-) -> (std::net::SocketAddr, String, Server) {
-    let (address, pin, mut listener) = bind(versions).await;
+) -> (SocketAddr, String, Server) {
+    let (address, pin, listener) = bind(versions).await;
+    (address, pin, serve(listener))
+}
+
+pub(super) async fn listen_with_http(
+    mut bind_http: impl AsyncFnMut(SocketAddr) -> io::Result<TcpListener>,
+) -> Result<(TcpListener, String, Server), (SocketAddr, io::Error)> {
+    // QUIC reserves a UDP port, but HTTP needs the same number on TCP.
+    // An exclusive TCP binding on Windows can report WSAEACCES instead of AddrInUse.
+    let mut retries = 3;
+    loop {
+        let (addr, pin, listener) = bind(Vec::new()).await;
+        match bind_http(addr).await {
+            Ok(http) => return Ok((http, pin, serve(listener))),
+            Err(error) => {
+                listener.close().await;
+                let conflict = error.kind() == io::ErrorKind::AddrInUse
+                    || (cfg!(windows) && error.raw_os_error() == Some(10013));
+                if !conflict || retries == 0 {
+                    return Err((addr, error));
+                }
+                retries -= 1;
+            }
+        }
+    }
+}
+
+fn serve(mut listener: moq_tokio::Listener) -> Server {
     // Only the relay forwards announcements between sessions.
     let mut routes = moq_net::origin::Config::default();
     routes.proxy = true;
@@ -64,12 +94,8 @@ pub(crate) async fn listen_with_versions(
             });
         }
     });
-    (
-        address,
-        pin,
-        Server {
-            listener: server,
-            disconnect,
-        },
-    )
+    Server {
+        listener: server,
+        disconnect,
+    }
 }
