@@ -419,13 +419,11 @@ pub(crate) fn overload_advice_copy(chinese: bool) -> &'static str {
     }
 }
 
-pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, developer: bool) {
-    let ctx = ui.ctx().clone();
-    let Some(record) = media::publication_on_change(move || ctx.request_repaint()) else {
-        return;
-    };
-    let text = |zh, en| if chinese { zh } else { en };
-    let health = record.health();
+fn render_overload_advice(
+    ui: &mut egui::Ui,
+    chinese: bool,
+    health: &moqcast_diagnostics::health::HealthView,
+) {
     // Ordinary-mode advice is strictly passive: never offer an encoder-restarting
     // downgrade button or auto-switch resolution.
     if health.suggest_720p_next_share {
@@ -436,6 +434,16 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, deve
         );
         ui.add_space(6.0);
     }
+}
+
+pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, developer: bool) {
+    let ctx = ui.ctx().clone();
+    let Some(record) = media::publication_on_change(move || ctx.request_repaint()) else {
+        return;
+    };
+    let text = |zh, en| if chinese { zh } else { en };
+    let health = record.health();
+    render_overload_advice(ui, chinese, &health);
     let render = |ui: &mut egui::Ui| {
         let p = moqcast_ui::v2::Palette::for_ui(ui);
         let unavailable = text("未提供", "Unavailable");
@@ -798,7 +806,7 @@ mod format_recovery_tests {
     #[test]
     fn ordinary_mode_overload_advice_is_passive_localized_and_hidden_at_720p() {
         use moqcast_diagnostics::health::{
-            PublisherWindowInput, TransportAttribution, TransportSnapshot,
+            PublisherWindowInput, Role, SessionTracker, TransportAttribution, TransportSnapshot,
         };
         use std::time::Duration;
 
@@ -824,13 +832,15 @@ mod format_recovery_tests {
                 },
             };
 
+        // Use a local SessionTracker rather than the process-global media::Session::publish
+        // so parallel UI layout tests in the same crate never see transient publication banners.
         // Case 1: 1080p publication with 2 consecutive severe skipped windows triggers passive 720p advice.
-        let session_1080 = media::Session::publish(41, media::Source::Display, false);
-        session_1080.set_send_limit((1920, 1080));
-        let tracks = session_1080.publication_tracks();
-        tracks.health.observe(&make_input(1, 30, 0, (1920, 1080)));
-        tracks.health.observe(&make_input(2, 50, 10, (1920, 1080)));
-        tracks.health.observe(&make_input(3, 70, 20, (1920, 1080)));
+        let mut tracker_1080 = SessionTracker::new(Role::Publisher, 41);
+        tracker_1080.observe_publisher(&make_input(1, 30, 0, (1920, 1080)));
+        tracker_1080.observe_publisher(&make_input(2, 50, 10, (1920, 1080)));
+        tracker_1080.observe_publisher(&make_input(3, 70, 20, (1920, 1080)));
+        let health_1080 = tracker_1080.view();
+        assert!(health_1080.suggest_720p_next_share);
 
         for (chinese, expected) in [
             (true, overload_advice_copy(true)),
@@ -838,7 +848,7 @@ mod format_recovery_tests {
         ] {
             let mut out = egui::Context::default().run_ui(Default::default(), |root| {
                 egui::CentralPanel::default().show(root, |ui| {
-                    sharing(ui, chinese, false, false);
+                    render_overload_advice(ui, chinese, &health_1080);
                 });
             });
             let texts: Vec<_> = out
@@ -855,19 +865,18 @@ mod format_recovery_tests {
             );
             out.textures_delta.clear();
         }
-        session_1080.stopped();
 
         // Case 2: 720p publication must never repeat the 720p suggestion even under overload.
-        let session_720 = media::Session::publish(42, media::Source::Display, false);
-        session_720.set_send_limit((1280, 720));
-        let tracks = session_720.publication_tracks();
-        tracks.health.observe(&make_input(1, 30, 0, (1280, 720)));
-        tracks.health.observe(&make_input(2, 50, 10, (1280, 720)));
-        tracks.health.observe(&make_input(3, 70, 20, (1280, 720)));
+        let mut tracker_720 = SessionTracker::new(Role::Publisher, 42);
+        tracker_720.observe_publisher(&make_input(1, 30, 0, (1280, 720)));
+        tracker_720.observe_publisher(&make_input(2, 50, 10, (1280, 720)));
+        tracker_720.observe_publisher(&make_input(3, 70, 20, (1280, 720)));
+        let health_720 = tracker_720.view();
+        assert!(!health_720.suggest_720p_next_share);
 
         let mut out = egui::Context::default().run_ui(Default::default(), |root| {
             egui::CentralPanel::default().show(root, |ui| {
-                sharing(ui, false, false, false);
+                render_overload_advice(ui, false, &health_720);
             });
         });
         let texts: Vec<_> = out
@@ -883,6 +892,5 @@ mod format_recovery_tests {
             "720p share must not suggest 720p: {texts:?}"
         );
         out.textures_delta.clear();
-        session_720.stopped();
     }
 }

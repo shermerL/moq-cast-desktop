@@ -604,18 +604,27 @@ fn audio_observation_keeps_latest_under_contention() {
         })
     };
 
+    let mut last_seen = None;
     while !stop.load(Acquire) {
         if let Some(mbps) = audio_rate.sample(Some(1.0)) {
             assert!(mbps.is_finite() && mbps >= 0.0);
+        }
+        if audio_rate.previous.is_some() {
+            last_seen = audio_rate.previous;
         }
     }
     writer.join().unwrap();
 
     // After the writer stops, the final cumulative total must be visible without any lost update.
-    if audio_rate.previous != Some(total_writes * 128) {
+    // The loop above may have already consumed the final write and then sampled once more before
+    // `stop` became visible, clearing `audio_rate.previous` to `None` as an idle gap.
+    if last_seen != Some(total_writes * 128) {
         let _ = audio_rate.sample(Some(1.0));
+        if audio_rate.previous.is_some() {
+            last_seen = audio_rate.previous;
+        }
     }
-    assert_eq!(audio_rate.previous, Some(total_writes * 128));
+    assert_eq!(last_seen, Some(total_writes * 128));
     // One more sample with no new write leaves a gap instead of fake zero.
     assert_eq!(audio_rate.sample(Some(1.0)), None);
     assert_eq!(audio_rate.previous, None);
