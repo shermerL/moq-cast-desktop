@@ -4,6 +4,10 @@
 #[path = "../../../shared/relay/publication.rs"]
 mod local_video;
 
+#[cfg(target_os = "linux")]
+#[path = "../../../shared/diagnostics/publication_payload.rs"]
+mod payload;
+
 use super::source::CaptureSource;
 
 use tokio::sync::watch;
@@ -119,15 +123,18 @@ impl Publication {
     async fn run_tracks<V: std::future::Future>(
         &self,
         video: V,
+        mut audio_track: moqcast_diagnostics::media::PayloadTrack,
         audio_failed: impl AsyncFnOnce(String),
     ) -> V::Output {
         local_video::with_audio(video, self.system_audio, || async {
+            payload::bind_audio(&mut audio_track, &self.catalog);
             let result = audio::publish(
                 self.route.broadcast().clone(),
                 self.catalog.clone(),
                 self.bandwidth.as_ref(),
             )
             .await;
+            drop(audio_track);
             let message = match result {
                 Err(error) => format!("{error:#}"),
                 Ok(()) => "System audio capture ended.".to_owned(),
@@ -142,6 +149,7 @@ impl Publication {
     pub(crate) async fn run(
         mut self,
         mut cancelled: watch::Receiver<bool>,
+        tracks: moqcast_diagnostics::media::PublicationTracks,
         ready: Option<impl std::future::Future<Output = ()>>,
         audio_failed: impl AsyncFnOnce(String),
     ) -> anyhow::Result<()> {
@@ -187,7 +195,7 @@ impl Publication {
                 "screen publication requested"
             );
             let result = async {
-                let (_publication, driver) = moq_video::encode::publish_capture(
+                let (publication, driver) = moq_video::encode::publish_capture(
                     self.route.broadcast().clone(),
                     self.catalog.clone(),
                     options,
@@ -195,8 +203,11 @@ impl Publication {
                 let video = driver.run_until(async {
                     let _ = cancelled.changed().await;
                 });
+                // Keep the capture future out of the nested monitoring and readiness futures.
+                tokio::pin!(video);
+                let video = payload::video(tracks.video, &self.catalog, publication, video);
                 let video = local_video::run(video, &self.catalog, ready);
-                self.run_tracks(video, audio_failed).await?;
+                self.run_tracks(video, tracks.audio, audio_failed).await?;
                 self.catalog.finish()?;
                 Ok::<(), anyhow::Error>(())
             }
@@ -215,7 +226,7 @@ impl Publication {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (&mut cancelled, ready, audio_failed);
+            let _ = (&mut cancelled, tracks, ready, audio_failed);
             unreachable!("non-Linux publication cannot be prepared")
         }
     }

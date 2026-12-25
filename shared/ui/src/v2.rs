@@ -14,6 +14,15 @@ pub use peer_details::{
     PeerDetailsState, PeerNotice, peer_details_modal,
 };
 
+/// Decimal Mbps for sender and receiver details. Reserve zero for a measured idle interval.
+pub fn payload_mbps_text(value: f64) -> String {
+    if value > 0.0 && value < 0.001 {
+        "<0.001".into()
+    } else {
+        format!("{value:.3}")
+    }
+}
+
 /// Semantic colors for the S2 desktop shell.
 #[derive(Clone, Copy)]
 pub struct Palette {

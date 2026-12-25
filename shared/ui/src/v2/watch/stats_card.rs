@@ -9,6 +9,44 @@ use std::time::Duration;
 
 mod plot;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Series {
+    Decoded,
+    Ui,
+    Video,
+    Audio,
+}
+
+impl Series {
+    fn value(self, s: &Sample) -> Option<f64> {
+        match self {
+            Self::Decoded => s.decoded_fps,
+            Self::Ui => s.ui_fps,
+            Self::Video => s.video_mbps,
+            Self::Audio => s.audio_mbps,
+        }
+    }
+
+    fn dashed(self) -> bool {
+        matches!(self, Self::Decoded | Self::Audio)
+    }
+
+    fn color(self, colors: plot::Colors) -> Color32 {
+        if self.dashed() {
+            colors.decoded
+        } else {
+            colors.ui
+        }
+    }
+
+    fn format(self, value: f64) -> String {
+        match self {
+            Self::Decoded | Self::Ui => format!("{value:.1}"),
+            Self::Video | Self::Audio => crate::v2::payload_mbps_text(value),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StatsCard {
     pub(super) open: bool,
@@ -16,6 +54,8 @@ pub(super) struct StatsCard {
     grab_offset: Option<Vec2>,
     hidden_decoded: bool,
     hidden_ui: bool,
+    hidden_video: bool,
+    hidden_audio: bool,
     selected: Option<f64>,
     cached: Option<(f64, StatsSnapshot)>,
 }
@@ -347,40 +387,25 @@ impl StatsCard {
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 legend_ui.spacing_mut().item_spacing.x = 5.0;
-                series_legend(
-                    &mut legend_ui,
-                    t,
-                    sample.and_then(|s| s.decoded_fps),
-                    &mut self.hidden_decoded,
-                    colors.decoded,
-                    true,
-                    p,
-                );
-                series_legend(
-                    &mut legend_ui,
-                    t,
-                    sample.and_then(|s| s.ui_fps),
-                    &mut self.hidden_ui,
-                    colors.ui,
-                    false,
-                    p,
-                );
+                for (series, hidden) in [
+                    (Series::Decoded, &mut self.hidden_decoded),
+                    (Series::Ui, &mut self.hidden_ui),
+                ] {
+                    series_legend(&mut legend_ui, t, sample, hidden, colors, series, p);
+                }
                 legend_ui.label(
                     RichText::new(t.get("SDK 解码输入 · 未接入", "Decoder input · Unavailable"))
                         .size(10.5)
                         .color(p.muted),
                 );
-                for r in [frame_plot, payload_plot] {
-                    plot::background(ui.painter(), r, data, p, t);
-                }
-                plot::frame_rates(
+                plot::rates(
                     ui.painter(),
                     frame_plot,
                     data,
-                    !self.hidden_decoded,
-                    !self.hidden_ui,
+                    plot::Chart::Frames,
+                    [!self.hidden_decoded, !self.hidden_ui],
                     colors,
-                    p,
+                    (p, t),
                 );
                 label(
                     ui,
@@ -392,26 +417,29 @@ impl StatsCard {
                 ui.painter().text(
                     pos2(blocks.right(), blocks.top() + 165.0),
                     Align2::RIGHT_TOP,
-                    "Mbit/s",
+                    "Mbps",
                     FontId::proportional(11.0),
                     p.muted,
                 );
-                label(
-                    ui,
-                    blocks.min + vec2(0.0, 188.0),
-                    t.get(
-                        "视频负载 · 未提供     音频负载 · 未提供",
-                        "Video · Unavailable      Audio · Unavailable",
-                    ),
-                    p.muted,
-                    11.0,
+                let mut payload_legend = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(legend_rect.translate(vec2(0.0, 158.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
                 );
-                ui.painter().text(
-                    payload_plot.center(),
-                    Align2::CENTER_CENTER,
-                    t.get("有效载荷码率暂未提供", "Payload bitrate unavailable"),
-                    FontId::proportional(12.0),
-                    p.muted,
+                for (series, hidden) in [
+                    (Series::Video, &mut self.hidden_video),
+                    (Series::Audio, &mut self.hidden_audio),
+                ] {
+                    series_legend(&mut payload_legend, t, sample, hidden, colors, series, p);
+                }
+                plot::rates(
+                    ui.painter(),
+                    payload_plot,
+                    data,
+                    plot::Chart::Payload,
+                    [!self.hidden_video, !self.hidden_audio],
+                    colors,
+                    (p, t),
                 );
                 plot::time_labels(ui.painter(), payload_plot, p);
                 for r in [frame_plot, payload_plot] {
@@ -561,7 +589,12 @@ fn cursor_readout(
             MarkKind::User => t.get("标记", "Mark"),
             MarkKind::DecoderChanged => t.get("解码器重建", "Decoder rebuilt"),
         }
-    } else if sample.is_none_or(|s| s.decoded_fps.is_none() && s.ui_fps.is_none()) {
+    } else if sample.is_none_or(|s| {
+        s.decoded_fps.is_none()
+            && s.ui_fps.is_none()
+            && s.video_mbps.is_none()
+            && s.audio_mbps.is_none()
+    }) {
         t.get("缺测", "Missing")
     } else {
         t.get("实测", "Measured")
@@ -577,8 +610,8 @@ fn cursor_readout(
 
 fn plot_rect(blocks: Rect, top: f32, bottom: f32) -> Rect {
     Rect::from_min_max(
-        pos2(blocks.left() + 24.0, blocks.top() + top),
-        pos2(blocks.right() - 8.0, blocks.top() + bottom),
+        pos2(blocks.left() + 33.0, blocks.top() + top),
+        pos2(blocks.right() - 33.0, blocks.top() + bottom),
     )
 }
 
@@ -599,32 +632,50 @@ fn label(ui: &Ui, at: Pos2, text: &str, color: Color32, size: f32) {
 fn series_legend(
     ui: &mut Ui,
     t: Labels,
-    value: Option<f64>,
+    sample: Option<&Sample>,
     hidden: &mut bool,
-    color: Color32,
-    decoded: bool,
+    colors: plot::Colors,
+    series: Series,
     p: Palette,
 ) {
-    let (name, tooltip) = if decoded {
-        (
+    let color = series.color(colors);
+    let (name, tooltip) = match series {
+        Series::Decoded => (
             t.get("解码输出", "Decoded"),
             t.get(
                 "解码成功返回的帧数，计于调度丢帧前",
                 "Frames returned by the decoder before scheduling",
             ),
-        )
-    } else {
-        (
+        ),
+        Series::Ui => (
             t.get("UI 新接收", "UI received"),
             t.get(
                 "UI 首次接收的唯一帧数，同一帧重复重绘只计一次",
                 "Unique new frames accepted by the UI",
             ),
-        )
+        ),
+        Series::Video => (
+            t.get("视频 · 左轴", "Video · Left"),
+            t.get(
+                "接收的视频负载码率，不含传输开销。点击切换曲线。",
+                "Received video payload excluding transport overhead. Click to toggle.",
+            ),
+        ),
+        Series::Audio => (
+            t.get("音频 · 右轴", "Audio · Right"),
+            t.get(
+                "接收的音频负载码率，本机静音仍计数。点击切换曲线。",
+                "Received audio payload, including while muted. Click to toggle.",
+            ),
+        ),
     };
-    let value = value
-        .map(|v| format!("{v:.1}"))
-        .unwrap_or_else(|| t.get("缺测", "Missing").into());
+    let value = sample
+        .and_then(|s| series.value(s))
+        .map(|v| series.format(v))
+        .unwrap_or_else(|| match series {
+            Series::Video | Series::Audio => "—".into(),
+            Series::Decoded | Series::Ui => t.get("缺测", "Missing").into(),
+        });
     let text = format!("{name} {value}");
     let galley = ui.painter().layout_no_wrap(
         text.clone(),
@@ -646,7 +697,7 @@ fn series_legend(
         pos2(r.left() + 15.0, r.center().y),
     ];
     let stroke = Stroke::new(2.0, if *hidden { p.muted } else { color });
-    if decoded {
+    if series.dashed() {
         ui.painter()
             .extend(egui::Shape::dashed_line(&swatch, stroke, 3.0, 2.0));
     } else {

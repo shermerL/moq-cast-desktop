@@ -1,4 +1,17 @@
 //! Process-local media observations for the explicitly requested local export.
+mod payload;
+pub use payload::PayloadTrack;
+
+/// Generation and exclusive observation slots handed to the publishing operation.
+pub struct PublicationTracks {
+    /// Runtime generation of this publication.
+    pub generation: u64,
+    /// Observer owned by the video driver.
+    pub video: PayloadTrack,
+    /// Observer owned by the optional audio driver.
+    pub audio: PayloadTrack,
+}
+
 use serde_json::{Value, json};
 use std::sync::{LazyLock, Mutex};
 use tracing::field::{Field, Visit};
@@ -51,6 +64,7 @@ fn now() -> i64 {
 /// Allowlisted observations for one local media session.
 #[derive(Clone, Debug)]
 pub struct Record {
+    payload: Option<payload::Payload>,
     id: u64,
     generation: u64,
     source: SessionSource,
@@ -79,6 +93,14 @@ pub struct Record {
 }
 
 impl Record {
+    /// Video and audio production rates in decimal Mbps, excluding transport overhead.
+    pub fn payload_mbps(&self) -> (Option<f64>, Option<f64>) {
+        self.payload
+            .as_ref()
+            .map(|p| p.sample())
+            .unwrap_or_default()
+    }
+
     fn observe_backend(&mut self, backend: Option<&'static str>) {
         self.backend = backend;
         self.output_execution = None;
@@ -162,6 +184,7 @@ impl History {
         self.serial += 1;
         let time = now();
         self.current = Some(Record {
+            payload: (!source.is_watch()).then(payload::Payload::default),
             id: self.serial,
             generation,
             source,
@@ -216,6 +239,22 @@ impl Session {
             if hardware_only { "hardware" } else { "auto" },
         );
         Self { id, generation }
+    }
+    /// Give the video and audio producers separate slots for this publication only.
+    pub fn publication_tracks(&self) -> PublicationTracks {
+        let h = HISTORY.lock().unwrap();
+        let (video, audio) = h
+            .current
+            .as_ref()
+            .filter(|r| r.id == self.id)
+            .and_then(|r| r.payload.clone())
+            .unwrap_or_default()
+            .tracks();
+        PublicationTracks {
+            generation: self.generation,
+            video,
+            audio,
+        }
     }
     /// Record the selected limit before opening the publisher.
     pub fn set_send_limit(&self, bounds: (u32, u32)) {

@@ -1,5 +1,8 @@
 //! Remote audio selection, decode, and default-output ownership.
 
+#[path = "../../../../shared/playback-stats/audio.rs"]
+mod payload_read;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -211,11 +214,13 @@ impl Playback {
     async fn read(
         &mut self,
         clock: &AudioLease,
+        payload: &moqcast_playback_stats::PayloadCounter,
     ) -> Result<Option<(moq_audio::Frame, Duration)>, moq_audio::Error> {
         use moq_audio::decode::Read;
 
         loop {
-            match self.consumer.read().await? {
+            let read = payload_read::read(&mut self.consumer, payload).await;
+            match read? {
                 Some(Read::Frame(frame)) => {
                     let start = Duration::try_from(frame.timestamp)?;
                     if self
@@ -271,6 +276,7 @@ impl Task {
         engine: &Arc<OnceCell<moq_audio::playback::Engine>>,
         clock: &Arc<MediaClock>,
         volume: watch::Receiver<u8>,
+        payload: moqcast_playback_stats::PayloadCounter,
     ) -> Self {
         let broadcast = broadcast.clone();
         let selection = selection.clone();
@@ -293,6 +299,7 @@ impl Task {
                 clock,
                 task_teardown,
                 volume,
+                payload,
             )
             .await;
         });
@@ -340,6 +347,7 @@ async fn run(
     clock: AudioLease,
     teardown: Arc<TeardownControl>,
     volume: watch::Receiver<u8>,
+    payload: moqcast_playback_stats::PayloadCounter,
 ) {
     events
         .send(RemoteAudioSnapshot {
@@ -451,7 +459,7 @@ async fn run(
     // A PCM frame may exceed the sink capacity, so pace one aligned second at a time.
     let chunk = (sample_rate as usize * stride).max(stride);
     loop {
-        let (frame, start) = match playback.read(&clock).await {
+        let (frame, start) = match playback.read(&clock, &payload).await {
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 events

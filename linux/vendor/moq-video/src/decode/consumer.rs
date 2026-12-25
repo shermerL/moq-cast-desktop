@@ -126,6 +126,7 @@ impl Options {
 struct Tuning {
 	delay: Duration,
 	retune: Option<Duration>,
+	payload_bytes: u64,
 }
 
 /// Subscribe to a moq-mux video track and emit decoded frames.
@@ -245,6 +246,13 @@ impl Consumer {
 			options,
 			decoder,
 		})
+	}
+
+	/// Read the cumulative encoded frame bytes, even during a pending decode.
+	/// Keeping the counter does not hold a subscription or the decoder open.
+	pub fn payload_counter(&self) -> impl Fn() -> u64 + Send + Sync + use<> {
+		let state = self.tuning.clone();
+		move || state.lock().payload_bytes
 	}
 
 	/// The decoder backend name in use, e.g. `"videotoolbox"` or `"openh264"`.
@@ -478,7 +486,11 @@ impl Prepared<'_> {
 			leading_floor: None,
 			target,
 			stated,
-			tuning: kio::Lock::new(Tuning { delay, retune: None }),
+			tuning: kio::Lock::new(Tuning {
+				delay,
+				retune: None,
+				payload_bytes: 0,
+			}),
 		};
 		let tuning = reader.tuning.clone();
 		Ok(Consumer {
@@ -523,7 +535,13 @@ impl Reader {
 			if let Some(item) = &read {
 				self.target.read(&self.track, item);
 				let delay = self.target.delay();
-				self.tuning.lock().delay = delay;
+				{
+					let mut state = self.tuning.lock();
+					state.delay = delay;
+					if let Encoded::Frame { frame, .. } = item {
+						state.payload_bytes = state.payload_bytes.wrapping_add(frame.payload.len() as u64);
+					}
+				}
 				if self.stated.min.is_some_and(|min| min != delay) {
 					self.stated.min = Some(delay);
 					self.track.set_delay(self.stated);

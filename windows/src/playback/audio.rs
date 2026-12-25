@@ -1,5 +1,8 @@
 //! Remote audio selection, decode, and system-output ownership.
 
+#[path = "../../../shared/playback-stats/audio.rs"]
+mod payload_read;
+
 use std::time::{Duration, Instant};
 
 use hang::catalog::Reference;
@@ -204,12 +207,13 @@ impl Task {
         selection: &Selection,
         events: Events,
         volume: watch::Receiver<u8>,
+        payload: moqcast_playback_stats::PayloadCounter,
     ) -> Self {
         let broadcast = broadcast.clone();
         let selection = selection.clone();
         let (writer, clock) = sync::audio_clock();
         let task = tokio::spawn(async move {
-            run(broadcast, selection, events, writer, volume).await;
+            run(broadcast, selection, events, writer, volume, payload).await;
         });
         Self { task, clock }
     }
@@ -232,6 +236,7 @@ async fn run(
     events: Events,
     clock: AudioClockWriter,
     volume: watch::Receiver<u8>,
+    payload: moqcast_playback_stats::PayloadCounter,
 ) {
     let started_at = Instant::now();
     events
@@ -348,7 +353,7 @@ async fn run(
 
     loop {
         tokio::select! {
-            decoded = playback.consumer.read() => {
+            decoded = payload_read::read(&mut playback.consumer, &payload) => {
                 use moq_audio::decode::Read;
                 let frame = match decoded {
                     Ok(Some(Read::Frame(frame))) => frame,

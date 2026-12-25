@@ -1862,11 +1862,12 @@ async fn start_publication(
             source_height = info.height,
             "screen publication configured"
         );
+        let tracks = session.publication_tracks();
         publication.start(
             session,
             |stop| {
                 ready.run(
-                    generation,
+                    tracks,
                     video,
                     system_audio,
                     audio_updates.clone(),

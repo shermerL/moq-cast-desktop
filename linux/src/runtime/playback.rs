@@ -238,6 +238,7 @@ impl VideoTask {
     ) -> Self {
         let updates = updates.clone();
         let (failed, failure) = watch::channel(None);
+        counter.set_payload_source(decoder.payload_counter());
         let (max_delay, mut delay) = watch::channel(decoder.max_delay());
         let handle = tokio::spawn(async move {
             let mut decoded_any = false;
@@ -284,6 +285,9 @@ impl VideoTask {
                     }
                 };
                 let terminal = !matches!(&event, VideoEvent::Frame(_) | VideoEvent::Discontinuity);
+                if terminal {
+                    counter.finish();
+                }
                 if updates
                     .send(VideoUpdate { generation, event })
                     .await
@@ -441,6 +445,7 @@ pub(super) async fn run(
         &audio_engine,
         &media_clock,
         volume.clone(),
+        watch.stats.audio(),
     );
 
     let result = async {
@@ -534,6 +539,7 @@ pub(super) async fn run(
                             &audio_engine,
                             &media_clock,
                             volume.clone(),
+                            watch.stats.audio(),
                         );
                     }
                     let video_max_age = next.video_max_age();
@@ -777,6 +783,8 @@ mod tests {
                     if snapshot.samples.iter().any(|sample| {
                         sample.codec_generation == Some(frame.identity.decoder_generation)
                             && sample.decoded_fps.is_some_and(|rate| rate > 0.0)
+                            && sample.video_mbps.is_some_and(|rate| rate > 0.0)
+                            && sample.audio_mbps.is_none()
                             && sample.ui_fps == Some(0.0)
                     }) {
                         break;

@@ -1,5 +1,8 @@
 //! Remote Opus selection, decode, and default-output ownership.
 
+#[path = "../../../shared/playback-stats/audio.rs"]
+mod payload_read;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -281,6 +284,7 @@ pub(super) struct TaskConfig<'a> {
     pub(super) engine: &'a Arc<OnceCell<moq_audio::playback::Engine>>,
     pub(super) clock: &'a Arc<MediaClock>,
     pub(super) volume: watch::Receiver<u8>,
+    pub(super) payload: moqcast_playback_stats::PayloadCounter,
 }
 
 impl Task {
@@ -294,6 +298,7 @@ impl Task {
             engine,
             clock,
             volume,
+            payload,
         } = config;
         let broadcast = broadcast.clone();
         let selection = selection.clone();
@@ -306,7 +311,7 @@ impl Task {
         let engine = engine.clone();
         let clock = OutputClock::new(clock.clone(), generation);
         let handle = tokio::spawn(async move {
-            run(broadcast, selection, events, engine, clock, volume).await;
+            run(broadcast, selection, events, engine, clock, volume, payload).await;
         });
         Self {
             handle: Some(handle),
@@ -349,6 +354,7 @@ async fn run(
     engine: Arc<OnceCell<moq_audio::playback::Engine>>,
     mut clock: OutputClock,
     volume: watch::Receiver<u8>,
+    payload: moqcast_playback_stats::PayloadCounter,
 ) {
     events.send(AudioSnapshot::pending()).await;
 
@@ -496,7 +502,8 @@ async fn run(
     // This limits how far a writer can run ahead. It is not startup prebuffering.
     let chunk = (sample_rate as usize * stride).max(stride);
     loop {
-        let frame = match playback.consumer.read().await {
+        let read = payload_read::read(&mut playback.consumer, &payload).await;
+        let frame = match read {
             Ok(Some(moq_audio::decode::Read::Frame(frame))) => frame,
             Ok(Some(event)) => {
                 // The track may resume after a gap or an encoder boundary.
