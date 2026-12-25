@@ -1266,14 +1266,19 @@ impl Supervisor {
                 .await;
         });
         let audio_events = self.operation_tx.clone();
-        let capture = publication.run(cancelled.clone(), ready, async move |message| {
-            let _ = audio_events
-                .send(OperationEvent::PublishAudioFailed {
-                    generation,
-                    message,
-                })
-                .await;
-        });
+        let capture = publication.run(
+            cancelled.clone(),
+            session.publication_tracks(),
+            ready,
+            async move |message| {
+                let _ = audio_events
+                    .send(OperationEvent::PublishAudioFailed {
+                        generation,
+                        message,
+                    })
+                    .await;
+            },
+        );
         let completion = PublishCompletion {
             session,
             events: self.operation_tx.clone(),

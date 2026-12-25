@@ -1,5 +1,8 @@
 //! ScreenCaptureKit source selection and screen publication ownership.
 
+#[path = "../../shared/diagnostics/publication_payload.rs"]
+mod payload;
+use moqcast_diagnostics::media::PublicationTracks;
 use std::future::{Future, pending};
 use std::pin::Pin;
 
@@ -166,13 +169,14 @@ impl Owner {
         let session = Session::publish(generation, source, false);
         session.set_send_limit(video.limit.bounds());
         let span = session.capture_span();
+        let tracks = session.publication_tracks();
         self.observation = Some(session);
         self.stage = Stage::Preparing {
             generation,
             operation: Box::pin(async move {
                 let publication =
                     prepare(origin, destination, selection, video, system_audio).await?;
-                publication.start_video(span).await
+                publication.start_video(span, tracks).await
             }),
         };
     }
@@ -304,7 +308,11 @@ impl Publication {
         }
     }
 
-    async fn start_video(self, span: tracing::Span) -> Result<ActivePublication, Failure> {
+    async fn start_video(
+        self,
+        span: tracing::Span,
+        tracks: PublicationTracks,
+    ) -> Result<ActivePublication, Failure> {
         use moq_mux::catalog::Stream;
         use tracing::Instrument;
         let mut catalog = self
@@ -317,7 +325,7 @@ impl Publication {
         let format = self.video.format;
         let audio = self.audio_status();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let mut operation: Running = Box::pin(self.run(tx, stopped).instrument(span));
+        let mut operation: Running = Box::pin(self.run(tx, stopped, tracks).instrument(span));
         // Only advertise Sharing to the UI once the requested encoder produced a rendition.
         loop {
             tokio::select! {
@@ -348,6 +356,7 @@ impl Publication {
         mut self,
         audio_events: tokio::sync::mpsc::UnboundedSender<String>,
         stopped: tokio::sync::oneshot::Receiver<()>,
+        tracks: PublicationTracks,
     ) -> Result<(), Failure> {
         let mut capture = moq_video::capture::Config::default();
         capture.source = self.source.clone();
@@ -382,13 +391,15 @@ impl Publication {
                 "screen publication requested"
             );
             let encode = async {
-                let (_publication, driver) =
-                    moq_video::encode::publish_capture(video_broadcast, video_catalog, options)?;
-                driver
-                    .run_until(async {
-                        let _ = stopped.await;
-                    })
-                    .await
+                let (publication, driver) = moq_video::encode::publish_capture(
+                    video_broadcast,
+                    video_catalog.clone(),
+                    options,
+                )?;
+                let capture = driver.run_until(async {
+                    let _ = stopped.await;
+                });
+                payload::video(tracks.video, &video_catalog, publication, capture).await
             };
             encode.await.map_err(|error| {
                 tracing::warn!(%error, "screen publication ended");
@@ -438,14 +449,14 @@ impl Publication {
                         options.encode.config.codec = moq_audio::encode::Codec::Opus;
                         options.encode.config.sample_rate = 48_000;
                         options.encode.config.layout = moq_audio::Layout::Stereo;
-                        let (_publication, driver) = moq_audio::encode::publish_capture(
+                        let (publication, driver) = moq_audio::encode::publish_capture(
                             audio_broadcast,
-                            audio_catalog,
+                            audio_catalog.clone(),
                             options,
                         )?;
                         tokio::select! {
                             result = input.run() => result,
-                            result = driver.run() => result,
+                            result = payload::audio(tracks.audio, &audio_catalog, publication, driver.run()) => result,
                         }
                     };
                     audio.await.map_err(|error| {
@@ -838,16 +849,22 @@ mod tests {
     }
 
     #[cfg(feature = "app")]
-    fn render_sharing_info(ctx: &eframe::egui::Context, width: u32) {
+    fn render_sharing_info(ctx: &eframe::egui::Context, width: u32, developer: bool) {
         use eframe::egui;
         let input = egui::RawInput {
             focused: false,
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            crate::app::sharing_information(ui, false, false, false)
+            crate::app::sharing_information(ui, false, false, developer)
         });
         output.textures_delta.clear();
+        for label in ["Video payload bitrate", "Audio payload bitrate"] {
+            let visible = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            });
+            assert_eq!(visible, developer, "{label}");
+        }
         let size = format!("{width} × 96");
         assert!(
             output.shapes.iter().any(|shape| {
@@ -866,6 +883,8 @@ mod tests {
             Config::without_file(BuildInfo::new("test"), "in-memory check").with_stderr(false),
         );
         let session = media::Session::publish(9, media::Source::Window, false);
+        let mut tracks = session.publication_tracks();
+        let retained = media::publication().unwrap();
         let mut broadcast = moq_net::broadcast::Info::new().produce();
         let catalog = moq_mux::catalog::Producer::new(&mut broadcast, Default::default())?;
         #[cfg(feature = "app")]
@@ -904,7 +923,7 @@ mod tests {
             #[cfg(feature = "app")]
             if width == 320 {
                 for _ in 0..3 {
-                    render_sharing_info(&ctx, 160);
+                    render_sharing_info(&ctx, 160, false);
                 }
                 assert!(!ctx.has_requested_repaint());
             }
@@ -928,10 +947,51 @@ mod tests {
                     ctx.has_requested_repaint(),
                     "new output did not wake the sharing panel"
                 );
-                render_sharing_info(&ctx, 320);
+                render_sharing_info(&ctx, 320, true);
+            }
+            if width == 160 {
+                payload::bind_video(&mut tracks.video, &catalog);
+                let mut audio = moq_audio::encode::Producer::new(
+                    &broadcast,
+                    catalog.clone(),
+                    Default::default(),
+                    &Default::default(),
+                )?;
+                payload::bind_audio(&mut tracks.audio, &catalog);
+                let mut silence = moq_audio::Frame::new(
+                    moq_net::Timestamp::from_micros(0)?,
+                    vec![0; 1920 * 2 * 4].into(),
+                );
+                audio.write(&silence)?;
+                assert_eq!(retained.payload_mbps(), (None, None));
+                silence.timestamp = moq_net::Timestamp::from_micros(40_000)?;
+                audio.write(&silence)?;
+                video
+                    .write(moq_video::Frame::new(
+                        silence.timestamp,
+                        moq_video::Surface::rgba(&pixels, size)?,
+                    ))
+                    .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(1010)).await;
+                let (v, a) = retained.payload_mbps();
+                eprintln!("Developer payload readings in Mbps: {v:?} / {a:?}");
+                assert!(v.is_some_and(|r| r > 0.0) && a.is_some_and(|r| r > 0.0));
+                drop(audio.finish()?);
+                tracks.audio.idle();
+                assert_eq!(retained.payload_mbps(), (v, None));
+                tracks.video.idle();
+            } else {
+                payload::bind_video(&mut tracks.video, &catalog);
+                assert_eq!(retained.payload_mbps(), (None, None));
             }
             drop(video.finish().await?);
         }
+        let consumer = broadcast.consume();
+        drop(tracks);
+        drop(catalog);
+        drop(broadcast);
+        tokio::time::timeout(std::time::Duration::from_secs(1), consumer.closed()).await?;
+        assert_eq!(retained.payload_mbps(), (None, None));
         session.stopped();
         assert!(media::publication().is_none());
         let _new = media::Session::publish(10, media::Source::Window, false);

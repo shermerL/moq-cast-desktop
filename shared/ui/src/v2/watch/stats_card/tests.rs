@@ -491,7 +491,10 @@ fn shared_cursor_reads_the_hovered_interval_in_either_chart_and_clears_in_new_se
         at,
         decoded_fps,
         ui_fps,
+        video_mbps: decoded_fps.map(|v| v / 10.0),
+        audio_mbps: ui_fps.map(|v| v * 0.0032),
         codec_generation: Some(3),
+        audio_generation: Some(1),
     };
     p.chrome.stats.cached = Some((
         p.time,
@@ -507,20 +510,28 @@ fn shared_cursor_reads_the_hovered_interval_in_either_chart_and_clears_in_new_se
             marks: vec![],
             missed: 9,
             overwritten_marks: 0,
+            audio_gaps: 0,
+            final_video: None,
+            final_audio: None,
         },
     ));
     let out = p.frame(vec![]);
     assert!(text_rect(&out, "22.5").is_some());
     let mid_x = text_rect(&out, "−30").unwrap().center().x;
     let fps_y = text_rect(&out, "Video frame rate").unwrap().bottom() + 72.0;
-    let payload_y = text_rect(&out, "Payload bitrate unavailable")
-        .unwrap()
-        .center()
-        .y;
+    assert!(text_rect(&out, "Video · Left 3.100").unwrap().is_positive());
+    assert!(
+        text_rect(&out, "Audio · Right 0.096")
+            .unwrap()
+            .is_positive()
+    );
+    let payload_y = text_rect(&out, "Media payload bitrate").unwrap().bottom() + 60.0;
     for y in [fps_y, payload_y] {
         let hovered = p.frame(vec![Event::PointerMoved(pos2(mid_x, y))]);
         assert!(text_rect(&hovered, "Decoded 30.0").is_some());
         assert!(text_rect(&hovered, "UI received 0.0").is_some());
+        assert!(text_rect(&hovered, "Video · Left 3.000").is_some());
+        assert!(text_rect(&hovered, "Audio · Right 0.000").is_some());
         let delay = hovered.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         assert!(delay <= Duration::from_secs(1));
     }
@@ -529,6 +540,11 @@ fn shared_cursor_reads_the_hovered_interval_in_either_chart_and_clears_in_new_se
     let later_x = (mid_x + text_rect(&out, "−15").unwrap().center().x) * 0.5;
     let gap = p.click(pos2(later_x, fps_y));
     assert!(text_rect(&gap, "Decoded Missing").is_some());
+    assert!(text_rect(&gap, "Video · Left —").is_some());
+    let audio = text_rect(&gap, "Audio · Right —").unwrap();
+    p.click(audio.center());
+    assert!(p.chrome.stats.hidden_audio);
+    assert!(!p.chrome.stats.hidden_video && !p.chrome.stats.hidden_decoded);
     assert!(p.chrome.stats.selected.is_some());
     p.session = p.stats.begin(8);
     p.frame(vec![]);
@@ -619,6 +635,10 @@ fn chinese_labels_fit_the_real_ui_font_at_normal_and_minimum_sizes() {
             "解码输出 缺测",
             "UI 新接收 缺测",
             "SDK 解码输入 · 未接入",
+            "媒体负载码率",
+            "视频 · 左轴 —",
+            "音频 · 右轴 —",
+            "Mbps",
         ] {
             let glyphs = painted
                 .shapes
@@ -639,5 +659,14 @@ fn chinese_labels_fit_the_real_ui_font_at_normal_and_minimum_sizes() {
                 "{label} clipped at {size:?}"
             );
         }
+    }
+}
+
+#[test]
+fn a_small_payload_never_rounds_down_to_zero() {
+    for series in [Series::Video, Series::Audio] {
+        assert_eq!(series.format(0.0), "0.000");
+        assert_eq!(series.format(0.000008), "<0.001");
+        assert_eq!(series.format(0.096), "0.096");
     }
 }

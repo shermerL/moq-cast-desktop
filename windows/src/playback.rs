@@ -316,6 +316,9 @@ impl VideoTask {
                     &event,
                     VideoEvent::Ended | VideoEvent::DecoderRejected { .. } | VideoEvent::Failed(_)
                 );
+                if terminal {
+                    counter.finish();
+                }
                 if updates
                     .send(VideoUpdate { generation, event })
                     .await
@@ -699,6 +702,7 @@ pub(crate) async fn run(
             &audio_selection,
             audio_events.clone(),
             volume.clone(),
+            watch.stats.audio(),
         );
         let mut scheduler = sync::VideoScheduler::<PendingFrame>::default();
         let mut audio_sync_allowed = audio_selection.playable();
@@ -824,6 +828,7 @@ pub(crate) async fn run(
                             }
                             audio_task = audio::Task::spawn(
                                 &broadcast, &next_audio, audio_events.clone(), volume.clone(),
+                                watch.stats.audio(),
                             );
                             audio_selection = next_audio;
                         }
@@ -851,9 +856,11 @@ pub(crate) async fn run(
                                 track = %selection.name,
                                 "remote video decoder opened"
                             );
+                            let counter = watch.stats.decoder(decoder_generation);
+                            counter.set_payload_source(decoder.payload_counter());
                             video_task = Some(VideoTask::spawn(
                                 decoder_generation,
-                                watch.stats.decoder(decoder_generation),
+                                counter,
                                 LiveVideo { decoder, max_age: max_age.subscribe() },
                                 &video_updates_tx,
                             ));

@@ -4,6 +4,10 @@
 #[path = "../../shared/relay/publication.rs"]
 mod local_video;
 
+#[cfg(target_os = "windows")]
+#[path = "../../shared/diagnostics/publication_payload.rs"]
+mod payload;
+
 use crate::audio::{AudioSnapshot, StatusUpdate as AudioStatusUpdate};
 #[cfg(test)]
 use crate::screen_path;
@@ -555,7 +559,7 @@ impl ReadyPublication {
 
     pub(crate) async fn run(
         self,
-        generation: u64,
+        tracks: moqcast_diagnostics::media::PublicationTracks,
         video: crate::video_format::ShareVideo,
         system_audio: bool,
         audio_updates: tokio::sync::watch::Sender<Option<AudioStatusUpdate>>,
@@ -620,7 +624,7 @@ impl ReadyPublication {
                 );
                 classify_publication_failure(self.plan.policy, &error)
             };
-            let (_observer, driver) = moq_video::encode::publish_capture(
+            let (publication, driver) = moq_video::encode::publish_capture(
                 self.publication.route.broadcast().clone(),
                 self.publication.catalog.clone(),
                 options,
@@ -630,15 +634,22 @@ impl ReadyPublication {
             let catalog = self.publication.catalog.clone();
             let ready_catalog = catalog.clone();
             let (stop_video, stopped) = tokio::sync::oneshot::channel();
+            let moqcast_diagnostics::media::PublicationTracks {
+                generation,
+                video: video_track,
+                audio: mut audio_track,
+            } = tracks;
             let video = async {
                 let capture = driver.run_until(async {
                     let _ = stopped.await;
                 });
+                let capture = payload::video(video_track, &ready_catalog, publication, capture);
                 local_video::run(capture, &ready_catalog, ready)
                     .await
                     .map_err(video_error)
             };
             let audio = async move |stop| {
+                payload::bind_audio(&mut audio_track, &catalog);
                 crate::audio::publish(broadcast, catalog, generation, audio_updates, stop)
                     .await
                     .map_err(|error| {
@@ -661,7 +672,7 @@ impl ReadyPublication {
 
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (generation, video, system_audio, audio_updates, ready, stop);
+            let _ = (tracks, video, system_audio, audio_updates, ready, stop);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }

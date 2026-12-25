@@ -349,6 +349,25 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, deve
                     ui.label(egui::RichText::new(value).size(13.0).color(p.text));
                     ui.end_row();
                 }
+                if developer {
+                    let (video, audio) = record.payload_mbps();
+                    for (label, rate) in [
+                        (text("视频负载码率", "Video payload bitrate"), video),
+                        (text("音频负载码率", "Audio payload bitrate"), audio),
+                    ] {
+                        ui.label(egui::RichText::new(label).size(13.0).color(p.muted));
+                        let value = rate
+                            .map(|v| format!("{} Mbps", moqcast_ui::v2::payload_mbps_text(v)))
+                            .unwrap_or_else(|| "—".into());
+                        ui.label(egui::RichText::new(value).size(13.0).color(p.text))
+                            .on_hover_text(text(
+                                "本机生成的媒体负载，不含传输开销。多个观看者只计一次。",
+                                "Media produced here, excluding transport overhead. Counted once across all viewers.",
+                            ));
+                        ui.end_row();
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+                }
             });
     };
     let label = text("共享信息", "Sharing information");

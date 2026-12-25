@@ -228,6 +228,7 @@ jobs:
           features=(--no-default-features --features capture,nvidia,openh264,pipewire)
           exact "$nvenc_av1"
           exact "$av1"
+          video_tests decode::consumer::test::payload_counter_survives_a_pending_read_without_holding_demand decode::consumer::test::
           exact capture::tests::linux_application_capture_is_refused_without_opening_a_backend
           video_tests capture::cleanup::tests::source_loss_remains_terminal_when_demand_idle_wins capture::cleanup::tests
           video_tests capture::pipewire::test::negotiated_nv12_color_overrides_size_inference capture::pipewire::test

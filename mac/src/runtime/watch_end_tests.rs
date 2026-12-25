@@ -747,3 +747,66 @@ async fn audio_changes_retune_the_same_live_video_subscription() -> anyhow::Resu
     })
     .await?
 }
+
+#[tokio::test]
+#[ignore = "requires a macOS audio output device"]
+async fn muted_playback_measures_both_payloads_without_ui_frame_delivery() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let stats = moqcast_playback_stats::PlaybackStats::default();
+        let mut watch = Watch::new();
+        watch.player = playback::Owner::with_stats(stats.clone());
+        let mut broadcast = net::broadcast::Info::new().produce();
+        let clock = moq_mux::Clock::new();
+        let catalog = moq_mux::catalog::Producer::new(
+            &mut broadcast,
+            moq_mux::catalog::Config::default().with_clock(clock.clone()),
+        )?;
+        let mut audio = moq_audio::encode::Producer::new(
+            &broadcast, catalog.clone(), Default::default(), &Default::default(),
+        )?;
+        let mut video = video_track(&broadcast, &catalog, "screen", 160).await?;
+        let generation = watch.start_relay(&broadcast).value();
+        assert!(watch.player.set_volume(generation, 0));
+        stats.set_sampling(generation, true);
+        let mut ticks = tokio::time::interval(Duration::from_nanos(1_000_000_000 / 30));
+        let size = moq_video::Size::new(160, 96);
+        let mut pixels = vec![0; size.pixels() as usize * 4];
+        let mut silence = moq_audio::Frame::new(clock.now(), vec![0; 1600 * 2 * 4].into());
+        let mut index = 0_u64;
+        loop {
+            tokio::select! {
+                event = watch.inbox.recv() => {
+                    let event = event.expect("reader exited before sampling");
+                    if let PlaybackEvent::Ended { result, .. } = &event {
+                        anyhow::bail!("playback ended unexpectedly: {result:?}");
+                    }
+                    apply_playback_event(&mut watch.snapshot, &watch.frames, event);
+                }
+                _ = ticks.tick() => {
+                    let now = clock.now();
+                    silence.timestamp = now;
+                    audio.write(&silence)?;
+                    pixels.fill(index as u8);
+                    video.write(moq_video::Frame::new(now, moq_video::Surface::rgba(&pixels, size)?)).await?;
+                    index += 1;
+                    if index.is_multiple_of(10) {
+                        let snapshot = stats.snapshot(generation).unwrap();
+                        if let Some(s) = snapshot.samples.last()
+                            && s.video_mbps.is_some_and(|rate| rate > 0.0)
+                            && s.audio_mbps.is_some_and(|rate| rate > 0.0)
+                        {
+                            eprintln!("muted playback: {s:?}");
+                            assert!(s.decoded_fps.is_some_and(|fps| fps > 0.0));
+                            assert_eq!(s.ui_fps, Some(0.0));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        stop_watch(&mut watch.snapshot, &mut watch.player, &watch.frames).await;
+        assert!(stats.snapshot(generation).is_none());
+        watch.directory.stop().await.map_err(anyhow::Error::msg)?;
+        Ok(())
+    }).await?
+}
