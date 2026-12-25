@@ -271,7 +271,7 @@ impl MoqCastApp {
     fn update_playback_texture(&mut self, context: &egui::Context) {
         if matches!(
             self.snapshot.view.phase,
-            crate::runtime::ViewPhase::Preparing | crate::runtime::ViewPhase::Viewing
+            crate::playback::ViewPhase::Preparing | crate::playback::ViewPhase::Viewing
         ) {
             let minimized = context.input(|i| i.viewport().minimized.unwrap_or(false));
             self.runtime

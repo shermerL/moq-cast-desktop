@@ -213,7 +213,7 @@ impl Publication {
                     tracks.health,
                     &self.catalog,
                     publication,
-                    self.monitor,
+                    self.monitor.take(),
                     video,
                 );
                 let video = local_video::run(video, &self.catalog, ready);
