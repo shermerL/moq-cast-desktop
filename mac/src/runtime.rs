@@ -1241,13 +1241,13 @@ async fn run(
                 if snapshot.relay.lifecycle.generation() == connection
                     && snapshot.relay.lifecycle.phase() == relay::Phase::Connected
                     && let Some(owner) = &relay_owner
-                    && let Some(origin) = owner.start_publish(&mut snapshot.relay, &path)
+                    && let Some(target) = owner.start_publish(&mut snapshot.relay, &path)
                     && let Some(start) = snapshot.begin_share()
                 {
                     snapshot.media_source = MediaSource::RelayShare(connection);
                     publication.start(
                         start.generation.value(),
-                        origin,
+                        target,
                         publication::Destination::Relay(path),
                         start.selection,
                         video,
@@ -1573,7 +1573,7 @@ fn start_share(
     };
     publication.start(
         start.generation.value(),
-        services.publish_origin(),
+        relay::PublishTarget::nearby(services.publish_origin()),
         publication::Destination::Nearby(services.local_peer_id().to_owned()),
         start.selection,
         video,

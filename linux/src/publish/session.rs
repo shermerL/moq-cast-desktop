@@ -66,6 +66,8 @@ pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
     route: moq_net::origin::Route,
     #[cfg(target_os = "linux")]
+    bandwidth: Option<moq_net::bandwidth::Allocator>,
+    #[cfg(target_os = "linux")]
     catalog: moq_mux::catalog::Producer,
     #[cfg(target_os = "linux")]
     video: crate::video_format::ShareVideo,
@@ -78,13 +80,15 @@ pub(crate) struct Publication {
 impl Publication {
     /// Create the announced broadcast before opening the selected source.
     pub(crate) fn prepare(
-        origin: &moq_net::origin::Producer,
+        target: &crate::relay::PublishTarget,
         path: &str,
         options: Options,
     ) -> anyhow::Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            let route = origin.route(path, moq_net::origin::RouteOptions::hidden())?;
+            let route = target
+                .origin
+                .route(path, moq_net::origin::RouteOptions::hidden())?;
             let mut broadcast = route.broadcast().clone();
             let clock = moq_mux::Clock::new();
             let catalog = moq_mux::catalog::Producer::new(
@@ -95,6 +99,7 @@ impl Publication {
             Ok(Self {
                 route,
                 catalog,
+                bandwidth: target.video_bandwidth(options.video.format),
                 system_audio: options.system_audio,
                 video: options.video,
                 source: options.source,
@@ -104,7 +109,7 @@ impl Publication {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (
-                origin,
+                target,
                 path,
                 options.system_audio,
                 options.video,
@@ -123,7 +128,12 @@ impl Publication {
     ) -> V::Output {
         local_video::with_audio(video, self.system_audio, || async {
             payload::bind_audio(&mut audio_track, &self.catalog);
-            let result = audio::publish(self.route.broadcast().clone(), self.catalog.clone()).await;
+            let result = audio::publish(
+                self.route.broadcast().clone(),
+                self.catalog.clone(),
+                self.bandwidth.as_ref(),
+            )
+            .await;
             drop(audio_track);
             let message = match result {
                 Err(error) => format!("{error:#}"),
@@ -173,6 +183,9 @@ impl Publication {
             };
             options.backend = moq_video::encode::Backend::Auto;
             options.on_demand = true;
+            if let Some(bandwidth) = &self.bandwidth {
+                options.bandwidth = bandwidth.clone();
+            }
             let (width, height) = self.video.limit.bounds();
             options.max_size = Some(moq_video::Size::new(width, height));
             tracing::info!(

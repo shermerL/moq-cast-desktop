@@ -536,6 +536,8 @@ pub(crate) struct ReadyPublication {
     #[cfg(target_os = "windows")]
     publication: Publication,
     #[cfg(target_os = "windows")]
+    bandwidth: Option<moq_net::bandwidth::Allocator>,
+    #[cfg(target_os = "windows")]
     source: moq_video::capture::Source,
     #[cfg(target_os = "windows")]
     source_kind: CaptureSourceKind,
@@ -584,6 +586,10 @@ impl ReadyPublication {
             options.capture = capture;
             // Probe the source for the catalog, then release WGC between viewers.
             options.on_demand = true;
+            let bandwidth = self.bandwidth;
+            if let Some(uplink) = &bandwidth {
+                options.bandwidth = uplink.clone();
+            }
             options.max_size = self
                 .plan
                 .policy
@@ -650,12 +656,19 @@ impl ReadyPublication {
             };
             let audio = async move |stop| {
                 payload::bind_audio(&mut audio_track, &catalog);
-                crate::audio::publish(broadcast, catalog, generation, audio_updates, stop)
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!(stage = "audio-publish", %error, "could not finish Opus audio");
-                        PublicationFailure::Unexpected
-                    })
+                crate::audio::publish(
+                    broadcast,
+                    catalog,
+                    bandwidth,
+                    generation,
+                    audio_updates,
+                    stop,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(stage = "audio-publish", %error, "could not finish Opus audio");
+                    PublicationFailure::Unexpected
+                })
             };
             self.publication
                 .run_tracks(
@@ -795,6 +808,7 @@ impl Publication {
         self,
         selected: &CaptureSourceChoice,
         policy: VideoEncodingPolicy,
+        bandwidth: Option<moq_net::bandwidth::Allocator>,
     ) -> Result<ReadyPublication, PublicationFailure> {
         #[cfg(target_os = "windows")]
         {
@@ -848,6 +862,7 @@ impl Publication {
             })?;
             Ok(ReadyPublication {
                 publication: self,
+                bandwidth,
                 source,
                 source_kind: selected.kind,
                 plan,
@@ -858,7 +873,7 @@ impl Publication {
         {
             let _ = self;
             let _ = selected;
-            let _ = policy;
+            let _ = (policy, bandwidth);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }

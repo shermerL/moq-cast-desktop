@@ -88,7 +88,7 @@ async fn relay_protocols_reopen_the_same_path_with_a_fresh_selection() {
                 let mut snapshot = Snapshot::default();
                 snapshot.lifecycle.begin(Phase::Connected);
                 let path = "test/desktop";
-                let publish = publisher.publish_origin(path).unwrap();
+                let publish = publisher.publish_target(path).unwrap().origin;
                 let first =
                     probe_roundtrip(&publish, &mut viewer, &mut snapshot, path, b"first").await;
                 let next =
@@ -372,10 +372,12 @@ async fn check_publish_grant(version: &str) {
         None
     } else {
         // Without AUTH the relay itself must filter unauthorized announcements.
-        let publish = publisher.start_publish(&mut state, denied).unwrap();
+        let publish = publisher.start_publish(&mut state, denied).unwrap().origin;
         Some(publish.route(denied, Default::default()).unwrap())
     };
-    let publish = publisher.start_publish(&mut state, allowed).unwrap();
+    let target = publisher.start_publish(&mut state, allowed).unwrap();
+    assert!(target.uplink.is_some());
+    let publish = target.origin;
     assert!(state.error.is_none());
     let accepted = publish.route(allowed, Default::default()).unwrap();
     let mut viewer = Owner::start(config).unwrap();

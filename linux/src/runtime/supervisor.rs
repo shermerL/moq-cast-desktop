@@ -660,9 +660,9 @@ impl Supervisor {
                 self.state.relay.publish_request += 1;
                 let path = prefix.broadcast_path();
                 if self.state.media == MediaState::Idle
-                    && let Some(origin) =
+                    && let Some(target) =
                         self.relay
-                            .publish_origin(&mut self.state.relay, connection, &path)
+                            .publish_target(&mut self.state.relay, connection, &path)
                 {
                     self.state.route = MediaRoute::Publishing {
                         connection,
@@ -670,7 +670,7 @@ impl Supervisor {
                     };
                     self.state.media = MediaState::PreparingPublish;
                     self.state.last_error = None;
-                    self.launch_publish(system_audio, video, source, Some((origin, path)));
+                    self.launch_publish(system_audio, video, source, Some((target, path)));
                 }
                 LoopAction::Changed
             }
@@ -1203,7 +1203,12 @@ impl Supervisor {
             .local_peer_id
             .as_ref()
             .zip(self.origins.as_ref())
-            .map(|(peer, origins)| (origins.publish.clone(), crate::screen_path::for_peer(peer)));
+            .map(|(peer, origins)| {
+                (
+                    relay::PublishTarget::nearby(origins.publish.clone()),
+                    crate::screen_path::for_peer(peer),
+                )
+            });
         self.launch_publish(system_audio, video, source, destination)
     }
 
@@ -1212,7 +1217,7 @@ impl Supervisor {
         system_audio: bool,
         video: crate::video_format::ShareVideo,
         source: CaptureSource,
-        destination: Option<(moq_net::origin::Producer, String)>,
+        destination: Option<(relay::PublishTarget, String)>,
     ) -> LoopAction {
         use moqcast_diagnostics::media::{Session, Source};
         self.state.failed_encoder = None;
@@ -1230,7 +1235,7 @@ impl Supervisor {
             _ => None,
         };
         session.format(video.format.label(), dimensions);
-        let Some((origin, path)) = destination else {
+        let Some((target, path)) = destination else {
             session.finish(true);
             self.state
                 .fail_publish("LAN services are not ready.")
@@ -1239,7 +1244,7 @@ impl Supervisor {
         };
 
         let publication = match Publication::prepare(
-            &origin,
+            &target,
             &path,
             PublishOptions {
                 system_audio,
@@ -2405,8 +2410,9 @@ mod tests {
             assert!(matches!(source.recv().await, relay::Event::Connected));
             let path = "test/owner";
             let route = source
-                .publish_origin(path)
+                .publish_target(path)
                 .unwrap()
+                .origin
                 .route(path, Default::default())
                 .unwrap();
             let mut owner = supervisor();

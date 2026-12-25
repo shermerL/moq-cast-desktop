@@ -36,7 +36,7 @@ async fn exercise() {
             .unwrap()
             .broadcast_path();
         let publication = Publication::prepare(
-            &publisher.publish_origin(&path).unwrap(),
+            &publisher.publish_target(&path).unwrap(),
             &path,
             Options {
                 source: CaptureSource::Portal,

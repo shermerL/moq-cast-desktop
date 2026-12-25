@@ -1420,7 +1420,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
             snapshot.relay.publish_request += 1;
             let path = prefix.broadcast_path();
             if snapshot.access().media_idle
-                && let Some(origin) = relay.publish_origin(&mut snapshot.relay, connection, &path)
+                && let Some(target) = relay.publish_target(&mut snapshot.relay, connection, &path)
             {
                 snapshot.route = MediaRoute::Publishing {
                     connection,
@@ -1428,7 +1428,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 };
                 start_publication(
                     snapshot,
-                    &origin,
+                    &target,
                     PublicationRequest {
                         path,
                         system_audio,
@@ -1513,7 +1513,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 snapshot.route = MediaRoute::Nearby;
                 start_publication(
                     snapshot,
-                    active.sessions.publish_origin(),
+                    &relay::PublishTarget::nearby(active.sessions.publish_origin().clone()),
                     PublicationRequest {
                         path,
                         system_audio,
@@ -1779,7 +1779,7 @@ struct PublicationRequest {
 
 async fn start_publication(
     snapshot: &mut RuntimeSnapshot,
-    origin: &moq_net::origin::Producer,
+    target: &relay::PublishTarget,
     request: PublicationRequest,
     publication: &mut PublicationOwner,
     media_events: &mpsc::Sender<MediaEvent>,
@@ -1823,7 +1823,7 @@ async fn start_publication(
     if let Some(bounds) = policy.send_limit(video.limit) {
         session.set_send_limit(bounds);
     }
-    let prepared = match Publication::prepare(origin, &path) {
+    let prepared = match Publication::prepare(&target.origin, &path) {
         Ok(prepared) => prepared,
         Err(error) => {
             session.finish(true);
@@ -1834,7 +1834,10 @@ async fn start_publication(
             return;
         }
     };
-    let ready = match prepared.configure(&selected, policy).await {
+    let ready = match prepared
+        .configure(&selected, policy, target.video_bandwidth(video.format))
+        .await
+    {
         Ok(ready) => ready,
         Err(error) => {
             session.finish(true);

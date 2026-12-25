@@ -360,6 +360,7 @@ fn anchor_epoch(
 pub(crate) async fn publish(
     broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
+    bandwidth: Option<moq_net::bandwidth::Allocator>,
     generation: u64,
     updates: tokio::sync::watch::Sender<Option<StatusUpdate>>,
     stop: tokio::sync::oneshot::Receiver<()>,
@@ -383,6 +384,9 @@ pub(crate) async fn publish(
         }
     };
 
+    // The raw Opus producer leaves reservation ownership to its caller.
+    let _audio_budget =
+        bandwidth.map(|uplink| uplink.reserve(&producer.demand(), producer.bitrate()));
     finish_on_stop(producer, stop, async |producer| {
         capture_packets(producer, clock, generation, updates).await
     })
