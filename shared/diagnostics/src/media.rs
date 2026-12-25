@@ -10,10 +10,15 @@ pub struct PublicationTracks {
     pub video: PayloadTrack,
     /// Observer owned by the optional audio driver.
     pub audio: PayloadTrack,
+    /// Local health tracker handle owned by the publishing task.
+    pub health: PublicationHealth,
 }
 
+use crate::health::{
+    HealthView, PublisherWindowInput, Reset, Role, SessionTracker, ViewerWindowInput,
+};
 use serde_json::{Value, json};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use tracing::field::{Field, Visit};
 
 static HISTORY: LazyLock<Mutex<History>> = LazyLock::new(Default::default);
@@ -65,6 +70,7 @@ fn now() -> i64 {
 #[derive(Clone, Debug)]
 pub struct Record {
     payload: Option<payload::Payload>,
+    health: Arc<Mutex<SessionTracker>>,
     id: u64,
     generation: u64,
     source: SessionSource,
@@ -99,6 +105,11 @@ impl Record {
             .as_ref()
             .map(|p| p.sample())
             .unwrap_or_default()
+    }
+
+    /// Return the current local media health snapshot for this session.
+    pub fn health(&self) -> HealthView {
+        self.health.lock().unwrap().view()
     }
 
     fn observe_backend(&mut self, backend: Option<&'static str>) {
@@ -140,7 +151,8 @@ impl Record {
         "backend_availability":if self.backend.is_some() {"observed"} else if self.awaiting_backend() {"pending"} else {"unavailable"},
         "failure_reason":Value::Null,
         "failure_stage": if self.status == "failed" { Some(if self.opens == 0 { "before_first_backend" } else { "after_backend_open" }) } else { None },
-        "fallback_reason":self.fallback_reason})
+        "fallback_reason":self.fallback_reason,
+        "health":self.health.lock().unwrap().export_json()})
     }
 }
 
@@ -185,6 +197,14 @@ impl History {
         let time = now();
         self.current = Some(Record {
             payload: (!source.is_watch()).then(payload::Payload::default),
+            health: Arc::new(Mutex::new(SessionTracker::new(
+                if source.is_watch() {
+                    Role::Viewer
+                } else {
+                    Role::Publisher
+                },
+                generation,
+            ))),
             id: self.serial,
             generation,
             source,
@@ -210,9 +230,110 @@ impl History {
             let mut record = self.current.take().unwrap();
             record.status = status;
             record.observed = now();
+            let reason = if status == "replaced" {
+                Reset::Replaced
+            } else {
+                Reset::NoDemand
+            };
+            record.health.lock().unwrap().reset(reason);
             self.ended = Some(record);
             self.publication_wake = None;
         }
+    }
+}
+
+/// Configured send limit and actual encoded dimensions for an active publication.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublicationLimits {
+    /// Configured landscape resolution limit, if any.
+    pub send_limit: Option<(u32, u32)>,
+    /// Actual encoded output dimensions, if observed.
+    pub published_size: Option<(u32, u32)>,
+}
+
+/// Handle for feeding local publisher health windows without retaining catalog resources.
+#[derive(Clone, Debug)]
+pub struct PublicationHealth {
+    id: u64,
+    tracker: Arc<Mutex<SessionTracker>>,
+}
+
+impl PublicationHealth {
+    /// Return the active send limit and encoded dimensions for this publication, if still current.
+    pub fn limits(&self) -> PublicationLimits {
+        let history = HISTORY.lock().unwrap();
+        history
+            .current
+            .as_ref()
+            .filter(|r| r.id == self.id && !r.source.is_watch())
+            .map(|r| PublicationLimits {
+                send_limit: r.send_limit,
+                published_size: r.published_size,
+            })
+            .unwrap_or_default()
+    }
+
+    /// Observe one non-overlapping publisher window and wake the sharing UI on visible state changes.
+    pub fn observe(&self, input: &PublisherWindowInput) {
+        let changed = {
+            let mut tracker = self.tracker.lock().unwrap();
+            let before = tracker.view();
+            let _ = tracker.observe_publisher(input);
+            let after = tracker.view();
+            before.debounced != after.debounced
+                || before.suggest_720p_next_share != after.suggest_720p_next_share
+        };
+        if changed {
+            wake_publication(self.id);
+        }
+    }
+
+    /// Immediately clear publisher health baselines, streaks, and overload advice.
+    pub fn reset(&self, reason: Reset) {
+        let changed = {
+            let mut tracker = self.tracker.lock().unwrap();
+            let before = tracker.view();
+            tracker.reset(reason);
+            let after = tracker.view();
+            before.debounced != after.debounced
+                || before.suggest_720p_next_share != after.suggest_720p_next_share
+        };
+        if changed {
+            wake_publication(self.id);
+        }
+    }
+}
+
+/// Handle for feeding local viewer health windows scoped to one watch session.
+#[derive(Clone, Debug)]
+pub struct WatchHealth {
+    tracker: Arc<Mutex<SessionTracker>>,
+}
+
+impl WatchHealth {
+    /// Observe one non-overlapping viewer window.
+    pub fn observe(&self, input: &ViewerWindowInput) {
+        let _ = self.tracker.lock().unwrap().observe_viewer(input);
+    }
+
+    /// Immediately clear viewer health baselines, streaks, and active alerts.
+    pub fn reset(&self, reason: Reset) {
+        self.tracker.lock().unwrap().reset(reason);
+    }
+}
+
+fn wake_publication(id: u64) {
+    let wake = {
+        let mut history = HISTORY.lock().unwrap();
+        history
+            .current
+            .as_ref()
+            .is_some_and(|r| r.id == id && !r.source.is_watch())
+            .then(|| history.publication_wake.take())
+            .flatten()
+    };
+    if let Some(wake) = wake {
+        wake();
     }
 }
 
@@ -243,18 +364,42 @@ impl Session {
     /// Give the video and audio producers separate slots for this publication only.
     pub fn publication_tracks(&self) -> PublicationTracks {
         let h = HISTORY.lock().unwrap();
-        let (video, audio) = h
-            .current
-            .as_ref()
-            .filter(|r| r.id == self.id)
+        let current = h.current.as_ref().filter(|r| r.id == self.id);
+        let (video, audio) = current
             .and_then(|r| r.payload.clone())
             .unwrap_or_default()
             .tracks();
+        let tracker = current.map(|r| r.health.clone()).unwrap_or_else(|| {
+            Arc::new(Mutex::new(SessionTracker::new(
+                Role::Publisher,
+                self.generation,
+            )))
+        });
         PublicationTracks {
             generation: self.generation,
             video,
             audio,
+            health: PublicationHealth {
+                id: self.id,
+                tracker,
+            },
         }
+    }
+    /// Return a handle for feeding viewer health windows into this watch session.
+    pub fn watch_health(&self) -> WatchHealth {
+        let h = HISTORY.lock().unwrap();
+        let tracker = h
+            .current
+            .as_ref()
+            .filter(|r| r.id == self.id && r.source.is_watch())
+            .map(|r| r.health.clone())
+            .unwrap_or_else(|| {
+                Arc::new(Mutex::new(SessionTracker::new(
+                    Role::Viewer,
+                    self.generation,
+                )))
+            });
+        WatchHealth { tracker }
     }
     /// Record the selected limit before opening the publisher.
     pub fn set_send_limit(&self, bounds: (u32, u32)) {

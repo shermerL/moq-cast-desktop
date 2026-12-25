@@ -15,8 +15,61 @@ const WINDOW: Duration = Duration::from_secs(60);
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
 const AUDIO_POLL_LEAD: Duration = Duration::from_millis(25);
 const AUDIO_POLL_QUIET_NS: u64 = 250_000_000;
+const FOREGROUND_HEARTBEAT_TTL: Duration = Duration::from_secs(2);
 const POINTS: usize = 61;
 const EVENTS: usize = 64;
+
+/// Foreground rendering visibility reported by the player UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RenderState {
+    #[default]
+    Unavailable,
+    Background,
+    Available,
+}
+
+/// Reason a session observer must immediately reset its debounced state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowReset {
+    SamplingStopped,
+    SessionEnded,
+    Interrupted,
+}
+
+/// One completed non-overlapping 1-second watch window emitted to an observer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowObservation {
+    pub start: Duration,
+    pub end: Duration,
+    pub interrupted: bool,
+    pub codec_generation: Option<u64>,
+    pub audio_generation: Option<u64>,
+    pub video_mbps: Option<f64>,
+    pub audio_mbps: Option<f64>,
+    pub decoded_fps: Option<f64>,
+    pub ui_fps: Option<f64>,
+    pub video_decoded_delta: Option<u64>,
+    pub video_ui_delta: Option<u64>,
+    pub video_gaps_delta: u64,
+    pub video_gaps_total: u64,
+    pub video_late_delta: Option<u64>,
+    pub video_errors_delta: u64,
+    pub audio_gaps_delta: u64,
+    pub audio_gaps_total: u64,
+    pub audio_frames_delta: Option<u64>,
+    pub audio_errors_delta: u64,
+    pub audio_underruns_delta: u64,
+    pub audio_underruns_total: u64,
+    pub render_state: RenderState,
+}
+
+/// Events emitted synchronously by the playback stats sampler to a session observer.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowEvent {
+    Window(WindowObservation),
+    Reset(WindowReset),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
@@ -141,6 +194,9 @@ fn sleep_aware_time() -> Option<Duration> {
 struct Counts {
     enabled: AtomicBool,
     decoded: AtomicU64,
+    gaps: AtomicU64,
+    decode_errors: AtomicU64,
+    late: AtomicU64,
 }
 
 type PayloadRead = Box<dyn Fn() -> u64 + Send + Sync + 'static>;
@@ -215,6 +271,27 @@ impl DecoderCounter {
     pub fn decoded(&self) {
         if self.counts.enabled.load(Relaxed) {
             self.counts.decoded.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Count one video stream `Read::Gap` discontinuity observed by the active decoder.
+    pub fn gap(&self) {
+        if self.counts.enabled.load(Relaxed) {
+            self.counts.gaps.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Count one video decoder error observed by the active decoder.
+    pub fn decode_error(&self) {
+        if self.counts.enabled.load(Relaxed) {
+            self.counts.decode_errors.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Count decoded video frames discarded as late before presentation.
+    pub fn late(&self, count: u64) {
+        if count > 0 && self.counts.enabled.load(Relaxed) {
+            self.counts.late.fetch_add(count, Relaxed);
         }
     }
 
@@ -339,6 +416,9 @@ struct ObservationSnapshot {
     obs_seq: u64,
     value: Option<u64>,
     at_ns: u64,
+    frames: Option<u64>,
+    errors: Option<u64>,
+    underruns: Option<u64>,
 }
 
 impl Observation {
@@ -351,6 +431,23 @@ impl Observation {
         snap.value = value;
         snap.at_ns = at_ns;
         true
+    }
+
+    fn store_audio_stats(&self, epoch: u64, frames: u64, errors: u64) {
+        let mut snap = self.snapshot.lock().unwrap();
+        if epoch == 0 || self.enable_epoch.load(Acquire) != epoch {
+            return;
+        }
+        snap.frames = Some(frames);
+        snap.errors = Some(errors);
+    }
+
+    fn store_underruns(&self, epoch: u64, underruns: u64) {
+        let mut snap = self.snapshot.lock().unwrap();
+        if epoch == 0 || self.enable_epoch.load(Acquire) != epoch {
+            return;
+        }
+        snap.underruns = Some(underruns);
     }
 
     fn load(&self) -> ObservationSnapshot {
@@ -391,6 +488,22 @@ impl PayloadCounter {
         }
     }
 
+    /// Record cumulative audio consumer packet and decode-error counts alongside payload bytes.
+    pub fn observe_audio_stats(&self, frames: u64, errors: u64) {
+        let epoch = self.obs.enable_epoch.load(Acquire);
+        if epoch != 0 {
+            self.obs.store_audio_stats(epoch, frames, errors);
+        }
+    }
+
+    /// Record cumulative audio playback sink underruns.
+    pub fn observe_underruns(&self, underruns: u64) {
+        let epoch = self.obs.enable_epoch.load(Acquire);
+        if epoch != 0 {
+            self.obs.store_underruns(epoch, underruns);
+        }
+    }
+
     /// Record an authoritative total at an explicit publisher `Read::End` boundary.
     pub fn observe_end(&self, bytes: impl FnOnce() -> Option<u64>) {
         self.observe(bytes);
@@ -410,6 +523,7 @@ impl PayloadCounter {
             // The reader may finish or be replaced before the next sampling tick.
             h.audio_gaps = h.audio_gaps.saturating_add(1);
             h.audio.gap_in_window = true;
+            h.audio.gaps_in_window = h.audio.gaps_in_window.saturating_add(1);
         }
     }
 
@@ -494,7 +608,11 @@ struct AudioRate {
     reader: Weak<Observation>,
     seen_seq: u64,
     gap_in_window: bool,
+    gaps_in_window: u64,
     previous: Option<u64>,
+    previous_frames: Option<u64>,
+    previous_errors: Option<u64>,
+    previous_underruns: Option<u64>,
 }
 
 impl AudioRate {
@@ -514,7 +632,11 @@ impl AudioRate {
         }
         self.reader = Arc::downgrade(&reader);
         self.seen_seq = 0;
+        self.gaps_in_window = 0;
         self.previous = None;
+        self.previous_frames = None;
+        self.previous_errors = None;
+        self.previous_underruns = None;
         PayloadCounter {
             obs: reader,
             clock,
@@ -538,12 +660,20 @@ impl AudioRate {
         }
         self.reader = Weak::new();
         self.gap_in_window = false;
+        self.gaps_in_window = 0;
         self.previous = None;
+        self.previous_frames = None;
+        self.previous_errors = None;
+        self.previous_underruns = None;
     }
 
     fn set_enabled(&mut self, enabled: bool) {
         self.previous = None;
+        self.previous_frames = None;
+        self.previous_errors = None;
+        self.previous_underruns = None;
         self.gap_in_window = false;
+        self.gaps_in_window = 0;
         if let Some(reader) = self.reader.upgrade() {
             if enabled {
                 self.enable_epoch = next_nonzero(self.enable_epoch);
@@ -560,7 +690,11 @@ impl AudioRate {
 
     fn reset_after_gap(&mut self) {
         self.previous = None;
+        self.previous_frames = None;
+        self.previous_errors = None;
+        self.previous_underruns = None;
         self.gap_in_window = false;
+        self.gaps_in_window = 0;
         if let Some(reader) = self.reader.upgrade() {
             self.seen_seq = reader.load().obs_seq;
         }
@@ -576,6 +710,41 @@ impl AudioRate {
         } else {
             None
         }
+    }
+
+    fn sample_window_health(&mut self) -> (u64, Option<u64>, u64, u64) {
+        let gaps = std::mem::take(&mut self.gaps_in_window);
+        let Some(reader) = self.reader.upgrade() else {
+            self.previous_frames = None;
+            self.previous_errors = None;
+            self.previous_underruns = None;
+            return (gaps, None, 0, 0);
+        };
+        let snap = reader.load();
+        let frames_delta = match (
+            std::mem::replace(&mut self.previous_frames, snap.frames),
+            snap.frames,
+        ) {
+            (Some(prev), Some(curr)) => curr.checked_sub(prev),
+            _ => None,
+        };
+        let errors_delta = match (
+            std::mem::replace(&mut self.previous_errors, snap.errors),
+            snap.errors,
+        ) {
+            (Some(prev), Some(curr)) => curr.saturating_sub(prev),
+            (None, Some(curr)) => curr,
+            _ => 0,
+        };
+        let underruns_delta = match (
+            std::mem::replace(&mut self.previous_underruns, snap.underruns),
+            snap.underruns,
+        ) {
+            (Some(prev), Some(curr)) => curr.saturating_sub(prev),
+            (None, Some(curr)) => curr,
+            _ => 0,
+        };
+        (gaps, frames_delta, errors_delta, underruns_delta)
     }
 
     fn sample(&mut self, seconds: Option<f64>) -> Option<f64> {
@@ -615,7 +784,9 @@ struct Decoder {
     last_sequence: Option<u64>,
 }
 
-#[derive(Debug, Default)]
+type WindowObserver = Box<dyn FnMut(WindowEvent) + Send>;
+
+#[derive(Default)]
 struct History {
     enabled: bool,
     frozen_at: Option<Duration>,
@@ -624,6 +795,11 @@ struct History {
     decoder: Option<Decoder>,
     had_decoder: bool,
     baseline: Option<(u64, u64)>,
+    video_health_baseline: Option<(u64, u64, u64)>,
+    video_gaps_total: u64,
+    audio_underruns_total: u64,
+    render_state: RenderState,
+    render_reported_at: Option<Duration>,
     video: VideoRate,
     audio: AudioRate,
     last_tick: Duration,
@@ -635,6 +811,17 @@ struct History {
     audio_gaps: u64,
     final_video: Option<FinalPayload>,
     final_audio: Option<FinalPayload>,
+    observer: Option<WindowObserver>,
+}
+
+impl fmt::Debug for History {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("History")
+            .field("enabled", &self.enabled)
+            .field("closed", &self.closed)
+            .field("samples", &self.samples.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl History {
@@ -642,6 +829,38 @@ impl History {
         self.decoder
             .as_ref()
             .map(|d| (d.counts.decoded.load(Relaxed), d.accepted))
+    }
+
+    fn video_health_counts(&self) -> Option<(u64, u64, u64)> {
+        self.decoder.as_ref().map(|d| {
+            (
+                d.counts.gaps.load(Relaxed),
+                d.counts.decode_errors.load(Relaxed),
+                d.counts.late.load(Relaxed),
+            )
+        })
+    }
+
+    fn effective_render_state(&self, now: Duration) -> RenderState {
+        match self.render_state {
+            RenderState::Available => {
+                if self
+                    .render_reported_at
+                    .is_some_and(|at| now.saturating_sub(at) <= FOREGROUND_HEARTBEAT_TTL)
+                {
+                    RenderState::Available
+                } else {
+                    RenderState::Background
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn emit(&mut self, event: WindowEvent) {
+        if let Some(observer) = self.observer.as_mut() {
+            observer(event);
+        }
     }
 
     fn gap(&mut self, start: Duration, end: Duration) {
@@ -703,10 +922,13 @@ impl History {
             }
             self.last_tick = now;
             self.baseline = self.frame_counts();
+            self.video_health_baseline = self.video_health_counts();
             self.deadline = now + PERIOD;
         } else {
             self.frozen_at = Some(now);
             self.baseline = None;
+            self.video_health_baseline = None;
+            self.emit(WindowEvent::Reset(WindowReset::SamplingStopped));
         }
     }
 
@@ -718,6 +940,7 @@ impl History {
         // The same observation must end this interval and begin the next. The reader
         // can increment the atomic counter while the sampler holds the history lock.
         let current = self.frame_counts();
+        let current_video_health = self.video_health_counts();
         let start = self.last_tick;
         let span = now.checked_sub(start);
         let too_short = span.is_none_or(|d| d < MIN_INTERVAL);
@@ -736,7 +959,13 @@ impl History {
             self.missed = self.missed.saturating_add(skipped);
             // Only the portion inside the visible window can be retained after a long suspend.
             self.gap(start.max(now.saturating_sub(WINDOW)), now);
+            self.emit(WindowEvent::Reset(WindowReset::Interrupted));
         } else {
+            let (audio_gaps_delta, audio_frames_delta, audio_errors_delta, audio_underruns_delta) =
+                self.audio.sample_window_health();
+            self.audio_underruns_total = self
+                .audio_underruns_total
+                .saturating_add(audio_underruns_delta);
             let video_mbps = self.video.sample(elapsed);
             let audio_mbps = self.audio.sample(elapsed);
             let rate = |new: u64, old| {
@@ -744,7 +973,19 @@ impl History {
                 new.checked_sub(old).map(|n| n as f64 / seconds)
             };
             let frames = self.baseline.zip(current);
-            self.point(Sample {
+            let video_decoded_delta = frames.and_then(|((old, _), (new, _))| new.checked_sub(old));
+            let video_ui_delta = frames.and_then(|((_, old), (_, new))| new.checked_sub(old));
+            let (video_gaps_delta, video_errors_delta, video_late_delta) =
+                match self.video_health_baseline.zip(current_video_health) {
+                    Some(((old_g, old_e, old_l), (new_g, new_e, new_l))) => (
+                        new_g.saturating_sub(old_g),
+                        new_e.saturating_sub(old_e),
+                        new_l.checked_sub(old_l),
+                    ),
+                    None => (0, 0, None),
+                };
+            self.video_gaps_total = self.video_gaps_total.saturating_add(video_gaps_delta);
+            let point = Sample {
                 start: start.as_secs_f64(),
                 at: now.as_secs_f64(),
                 decoded_fps: frames.and_then(|((old, _), (new, _))| rate(new, old)),
@@ -753,10 +994,37 @@ impl History {
                 audio_mbps,
                 codec_generation: self.decoder.as_ref().map(|d| d.generation),
                 audio_generation: self.audio.active_generation(),
-            });
+            };
+            self.point(point);
+            let render_state = self.effective_render_state(now);
+            self.emit(WindowEvent::Window(WindowObservation {
+                start,
+                end: now,
+                interrupted: false,
+                codec_generation: point.codec_generation,
+                audio_generation: point.audio_generation,
+                video_mbps: point.video_mbps,
+                audio_mbps: point.audio_mbps,
+                decoded_fps: point.decoded_fps,
+                ui_fps: point.ui_fps,
+                video_decoded_delta,
+                video_ui_delta,
+                video_gaps_delta,
+                video_gaps_total: self.video_gaps_total,
+                video_late_delta,
+                video_errors_delta,
+                audio_gaps_delta,
+                audio_gaps_total: self.audio_gaps,
+                audio_frames_delta,
+                audio_errors_delta,
+                audio_underruns_delta,
+                audio_underruns_total: self.audio_underruns_total,
+                render_state,
+            }));
         }
         self.last_tick = now;
         self.baseline = current;
+        self.video_health_baseline = current_video_health;
         self.prune(now);
     }
 }
@@ -778,6 +1046,8 @@ impl Session {
         let mut h = self.state.lock().unwrap();
         h.closed = true;
         h.set_enabled(self.now(), false);
+        h.emit(WindowEvent::Reset(WindowReset::SessionEnded));
+        h.observer = None;
         h.video.retire();
         h.audio.retire();
         self.changed.notify_one();
@@ -893,6 +1163,24 @@ impl PlaybackStats {
         }
     }
 
+    /// Report whether the watch surface is actively visible in the foreground.
+    pub fn report_render_state(&self, generation: u64, foreground: bool) {
+        let Some(s) = self.session(generation) else {
+            return;
+        };
+        let mut h = s.state.lock().unwrap();
+        if h.closed {
+            return;
+        }
+        if foreground {
+            h.render_state = RenderState::Available;
+            h.render_reported_at = Some(s.now());
+        } else {
+            h.render_state = RenderState::Background;
+            h.render_reported_at = None;
+        }
+    }
+
     pub fn mark(&self, generation: u64) {
         let Some(s) = self.session(generation) else {
             return;
@@ -934,6 +1222,27 @@ impl PlaybackStats {
 impl WatchSession {
     pub fn generation(&self) -> u64 {
         self.session.generation
+    }
+
+    /// Attach a synchronous observer invoked on every completed 1-second window or reset.
+    pub fn set_window_observer(&self, observer: impl FnMut(WindowEvent) + Send + 'static) {
+        let mut h = self.session.state.lock().unwrap();
+        if !h.closed {
+            h.observer = Some(Box::new(observer));
+        }
+    }
+
+    /// Record late video frames discarded by the playback scheduler in the active decoder.
+    pub fn late(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let h = self.session.state.lock().unwrap();
+        if h.enabled
+            && let Some(d) = h.decoder.as_ref()
+        {
+            d.counts.late.fetch_add(count, Relaxed);
+        }
     }
 
     pub fn audio(&self) -> PayloadCounter {
@@ -998,6 +1307,7 @@ impl WatchSession {
         h.video.retire();
         // A new video decoder must not restart the audio measurement window.
         h.baseline = None;
+        h.video_health_baseline = None;
         if h.enabled && rebuilt {
             h.mark(self.session.now(), MarkKind::DecoderChanged);
         }

@@ -514,6 +514,7 @@ async fn run(
                         return;
                     }
                 };
+                payload.observe_underruns(playback.sink().stats().underruns);
                 let output_trusted = output_trust.observe(
                     buffered_before,
                     write.accepted_sample_frames,

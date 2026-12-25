@@ -244,6 +244,7 @@ fn player_info_snapshot<'a>(
         audio_codec: mode.audio().codec.as_deref(),
         audio_sample_rate: mode.audio().sample_rate,
         audio_channels: mode.audio().channels,
+        health: crate::app::media_diagnostics::watch_health(playback.generation),
     }
 }
 

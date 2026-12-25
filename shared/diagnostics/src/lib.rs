@@ -5,6 +5,7 @@
 mod config;
 mod export;
 mod filter;
+pub mod health;
 mod kuic;
 pub mod media;
 mod output;

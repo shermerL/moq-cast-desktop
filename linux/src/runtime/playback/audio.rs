@@ -541,6 +541,7 @@ async fn run(
                 }
             };
             let accepted = write.accepted_sample_frames.min(part.len() / stride);
+            payload.observe_underruns(playback.sink.stats().underruns);
             let _ = continuity.observe_write(
                 part.len(),
                 sample_rate,

@@ -58,6 +58,10 @@ impl Link {
         }
     }
 
+    pub(crate) fn monitor(&self) -> Option<moq_tokio::connection::Monitor> {
+        self.owner.as_ref().and_then(Owner::monitor)
+    }
+
     pub(crate) fn publish_target(
         &self,
         state: &mut Snapshot,

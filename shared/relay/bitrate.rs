@@ -10,6 +10,7 @@ impl PublishTarget {
         Self {
             origin,
             uplink: None,
+            monitor: None,
         }
     }
 

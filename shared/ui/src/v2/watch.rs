@@ -484,6 +484,7 @@ mod tests {
             audio_codec: Some("opus"),
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
+            health: None,
         };
         let available = Rect::from_min_size(egui::Pos2::ZERO, vec2(1040.0, 700.0));
         let mut out = ctx.run_ui(

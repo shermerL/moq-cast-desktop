@@ -62,6 +62,7 @@ impl Player {
             audio_codec: Some("Opus"),
             audio_sample_rate: Some(48000),
             audio_channels: Some(2),
+            health: None,
         };
         let stage = Rect::from_min_max(
             pos2(0.0, if self.fullscreen { 0.0 } else { 62.0 }),

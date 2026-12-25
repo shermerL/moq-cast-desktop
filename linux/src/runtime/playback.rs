@@ -266,10 +266,14 @@ impl VideoTask {
                         decoded_any = false;
                         VideoEvent::Discontinuity
                     }
-                    Ok(Some(moq_video::decode::Read::Gap { .. })) => VideoEvent::Discontinuity,
+                    Ok(Some(moq_video::decode::Read::Gap { .. })) => {
+                        counter.gap();
+                        VideoEvent::Discontinuity
+                    }
                     Ok(Some(_)) => VideoEvent::Failed("Unknown video decoder event".into()),
                     Ok(None) => VideoEvent::Ended,
                     Err(error) => {
+                        counter.decode_error();
                         let rejected = !decoded_any && video_tracks::decoder_rejected(&error);
                         let recoverable = matches!(error, moq_video::Error::Codec(_));
                         let message = error.to_string();
@@ -451,6 +455,9 @@ pub(super) async fn run(
     let result = async {
         loop {
             let advance = video_scheduler.advance(media_clock.audio_anchor(), Instant::now());
+            if advance.skipped_due > 0 {
+                watch.stats.late(advance.skipped_due as u64);
+            }
             if let Some(decoded) = advance.due {
                 let (identity, _) = frames_sequence.next();
                 if identity.sequence == 1 {

@@ -1040,3 +1040,90 @@ fn enabling_sampling_wakes_a_pending_reader_after_a_toggle() {
         assert!(pending.as_mut().poll(&mut cx).is_ready());
     }
 }
+
+#[test]
+fn window_observer_reports_gaps_errors_late_audio_and_render_evidence() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(7);
+    let events = Arc::new(std::sync::Mutex::new(Vec::<WindowEvent>::new()));
+    let sink = events.clone();
+    watch.set_window_observer(move |event| sink.lock().unwrap().push(event));
+
+    let video = watch.decoder(1);
+    let (v_bytes, v_read) = live_source(0);
+    video.set_payload_source(v_read);
+    let audio = watch.audio();
+
+    // Prime sampling enabled at t=0.
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(Duration::ZERO, true);
+        v_bytes.store(100_000, Relaxed);
+        audio.observe_at(secs(1_000), || Some(10_000));
+        audio.observe_audio_stats(50, 0);
+        audio.observe_underruns(0);
+        h.tick(secs(1_000), false);
+    }
+
+    // Window 2: foreground active, decoded frames, gap, decode error, late frames, audio error & underrun.
+    owner.report_render_state(7, true);
+    video.decoded();
+    video.decoded();
+    video.gap();
+    video.decode_error();
+    video.late(3);
+    owner.accepted(7, 1, 1);
+    v_bytes.store(220_000, Relaxed);
+    audio.observe_at(secs(2_000), || Some(22_000));
+    audio.observe_audio_stats(100, 2);
+    audio.observe_underruns(1);
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.tick(secs(2_000), false);
+    }
+
+    // Window 3: explicit background report.
+    owner.report_render_state(7, false);
+    v_bytes.store(320_000, Relaxed);
+    audio.observe_at(secs(3_000), || Some(32_000));
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.tick(secs(3_000), false);
+    }
+
+    // Stopping sampling emits a SamplingStopped reset.
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(secs(4_000), false);
+    }
+
+    let recorded = events.lock().unwrap();
+    let windows: Vec<&WindowObservation> = recorded
+        .iter()
+        .filter_map(|e| match e {
+            WindowEvent::Window(obs) => Some(obs),
+            WindowEvent::Reset(_) => None,
+        })
+        .collect();
+    assert!(windows.len() >= 3);
+    let w2 = windows[1];
+    assert_eq!(w2.video_decoded_delta, Some(2));
+    assert_eq!(w2.video_gaps_delta, 1);
+    assert_eq!(w2.video_errors_delta, 1);
+    assert_eq!(w2.video_late_delta, Some(3));
+    assert_eq!(w2.video_ui_delta, Some(1));
+    assert!(w2.video_mbps.is_some());
+    assert_eq!(w2.audio_frames_delta, Some(50));
+    assert_eq!(w2.audio_errors_delta, 2);
+    assert_eq!(w2.audio_underruns_delta, 1);
+    assert_eq!(w2.render_state, RenderState::Available);
+
+    let w3 = windows[2];
+    assert_eq!(w3.render_state, RenderState::Background);
+
+    assert!(
+        recorded
+            .iter()
+            .any(|e| matches!(e, WindowEvent::Reset(WindowReset::SamplingStopped)))
+    );
+}

@@ -192,6 +192,7 @@ async fn verify_video(
             source: moqcast_diagnostics::media::WatchSource::Relay,
             path: name,
             consumer: received,
+            monitor: None,
         },
         events,
         frames,

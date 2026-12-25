@@ -118,6 +118,7 @@ pub(crate) struct WatchBroadcast {
     pub source: WatchSource,
     pub path: String,
     pub consumer: moq_net::broadcast::Consumer,
+    pub monitor: Option<moq_tokio::connection::Monitor>,
 }
 
 struct PlaybackRun {
@@ -176,7 +177,12 @@ impl Owner {
                 wake,
                 volume: volume_rx,
             },
-            crate::watch_session::WatchSession::new(generation, broadcast.source, &self.stats),
+            crate::watch_session::WatchSession::with_monitor(
+                generation,
+                broadcast.source,
+                &self.stats,
+                broadcast.monitor,
+            ),
         )));
     }
 
@@ -501,10 +507,14 @@ impl VideoTask {
                         decoded_any = false;
                         VideoEvent::Discontinuity
                     }
-                    Ok(Some(moq_video::decode::Read::Gap { .. })) => VideoEvent::Discontinuity,
+                    Ok(Some(moq_video::decode::Read::Gap { .. })) => {
+                        counter.gap();
+                        VideoEvent::Discontinuity
+                    }
                     Ok(Some(_)) => VideoEvent::Failed("Unknown video decoder event".into()),
                     Ok(None) => VideoEvent::Ended,
                     Err(error) => {
+                        counter.decode_error();
                         let rejected = !decoded_any && video_tracks::decoder_rejected(&error);
                         let recoverable = matches!(error, moq_video::Error::Codec(_));
                         let error = error.to_string();
@@ -751,6 +761,7 @@ async fn run_inner(
             }
             if advance.skipped_due > 0 {
                 due_skips = due_skips.saturating_add(advance.skipped_due as u64);
+                stats.late(advance.skipped_due as u64);
                 tracing::debug!(
                     broadcast = path,
                     view_generation = generation,
@@ -1921,6 +1932,7 @@ async fn watch_external_hevc_reference() -> anyhow::Result<()> {
             path: "reference".into(),
             source: WatchSource::Nearby,
             consumer,
+            monitor: None,
         },
         events,
         frames,

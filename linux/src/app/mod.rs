@@ -157,6 +157,12 @@ impl MoqCastApp {
             snapshot.media,
             MediaState::Viewing { .. } | MediaState::PreparingView { .. }
         );
+        if accepts_frames {
+            let minimized = context.input(|i| i.viewport().minimized.unwrap_or(false));
+            self.runtime
+                .stats
+                .report_render_state(snapshot.view_generation, !minimized);
+        }
         if accepts_frames
             && let Some(frame) = frame
             && frame

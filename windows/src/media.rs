@@ -538,6 +538,8 @@ pub(crate) struct ReadyPublication {
     #[cfg(target_os = "windows")]
     bandwidth: Option<moq_net::bandwidth::Allocator>,
     #[cfg(target_os = "windows")]
+    monitor: Option<moq_tokio::connection::Monitor>,
+    #[cfg(target_os = "windows")]
     source: moq_video::capture::Source,
     #[cfg(target_os = "windows")]
     source_kind: CaptureSourceKind,
@@ -644,12 +646,21 @@ impl ReadyPublication {
                 generation,
                 video: video_track,
                 audio: mut audio_track,
+                health: video_health,
             } = tracks;
+            let monitor = self.monitor;
             let video = async {
                 let capture = driver.run_until(async {
                     let _ = stopped.await;
                 });
-                let capture = payload::video(video_track, &ready_catalog, publication, capture);
+                let capture = payload::video(
+                    video_track,
+                    video_health,
+                    &ready_catalog,
+                    publication,
+                    monitor,
+                    capture,
+                );
                 local_video::run(capture, &ready_catalog, ready)
                     .await
                     .map_err(video_error)
@@ -809,6 +820,7 @@ impl Publication {
         selected: &CaptureSourceChoice,
         policy: VideoEncodingPolicy,
         bandwidth: Option<moq_net::bandwidth::Allocator>,
+        monitor: Option<moq_tokio::connection::Monitor>,
     ) -> Result<ReadyPublication, PublicationFailure> {
         #[cfg(target_os = "windows")]
         {
@@ -863,6 +875,7 @@ impl Publication {
             Ok(ReadyPublication {
                 publication: self,
                 bandwidth,
+                monitor,
                 source,
                 source_kind: selected.kind,
                 plan,
@@ -873,7 +886,7 @@ impl Publication {
         {
             let _ = self;
             let _ = selected;
-            let _ = (policy, bandwidth);
+            let _ = (policy, bandwidth, monitor);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }

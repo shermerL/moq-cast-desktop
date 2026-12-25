@@ -794,7 +794,13 @@ impl Supervisor {
                 {
                     match result {
                         Ok(broadcast) => {
-                            self.launch_view(WatchSource::Relay, s.path.clone(), Some(broadcast));
+                            let monitor = self.relay.monitor();
+                            self.launch_view(
+                                WatchSource::Relay,
+                                s.path.clone(),
+                                Some(broadcast),
+                                monitor,
+                            );
                         }
                         Err(error) => {
                             self.state.fail_view(error).expect("requested relay view");
@@ -1329,7 +1335,7 @@ impl Supervisor {
         }
         self.state.view_generation = self.view.advance();
         let broadcast = self.remote_screens.get(&path).cloned();
-        self.launch_view(WatchSource::Nearby, path, broadcast)
+        self.launch_view(WatchSource::Nearby, path, broadcast, None)
     }
 
     fn launch_view(
@@ -1337,9 +1343,10 @@ impl Supervisor {
         source: WatchSource,
         path: String,
         broadcast: Option<moq_net::broadcast::Consumer>,
+        monitor: Option<moq_tokio::connection::Monitor>,
     ) -> LoopAction {
         let generation = self.state.view_generation;
-        let session = WatchSession::new(generation, source, &self.stats);
+        let session = WatchSession::with_monitor(generation, source, &self.stats, monitor);
         let Some(broadcast) = broadcast else {
             session.media.finish(true);
             self.state
