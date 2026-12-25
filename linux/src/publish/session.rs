@@ -211,17 +211,19 @@ impl Publication {
                     self.catalog.clone(),
                     options,
                 )?;
-                let video = driver.run_until(async {
-                    let _ = cancelled.changed().await;
-                });
-                // Keep the capture future out of the nested monitoring and readiness futures.
-                tokio::pin!(video);
-                let video = payload::video(tracks.video, &self.catalog, publication, video);
-                let video = local_video::run(video, &self.catalog, ready);
-                let tracks_run =
-                    self.run_tracks(video, tracks.audio, audio_bandwidth, audio_failed);
-                tokio::pin!(tracks_run);
-                crate::relay::drive_bridge(bridge, tracks_run).await?;
+                {
+                    let video = driver.run_until(async {
+                        let _ = cancelled.changed().await;
+                    });
+                    // Keep the capture future out of the nested monitoring and readiness futures.
+                    tokio::pin!(video);
+                    let video = payload::video(tracks.video, &self.catalog, publication, video);
+                    let video = local_video::run(video, &self.catalog, ready);
+                    let tracks_run =
+                        self.run_tracks(video, tracks.audio, audio_bandwidth, audio_failed);
+                    tokio::pin!(tracks_run);
+                    crate::relay::drive_bridge(bridge, tracks_run).await?;
+                }
                 self.catalog.finish()?;
                 Ok::<(), anyhow::Error>(())
             }
