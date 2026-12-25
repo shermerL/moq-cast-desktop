@@ -129,6 +129,7 @@ async fn exercise() {
             publication.run_tracks(
                 video,
                 session.publication_tracks().audio,
+                None,
                 async move |error| {
                     failed.send(error).unwrap();
                 }

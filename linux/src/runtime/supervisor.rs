@@ -215,6 +215,13 @@ enum PeerSession {
 }
 
 impl PeerSession {
+    fn allocator(&self) -> moq_net::bandwidth::Allocator {
+        match self {
+            Self::Outbound(connection) => connection.allocator(),
+            Self::Inbound(session) => session.allocator(),
+        }
+    }
+
     fn close(&self) {
         match self {
             Self::Outbound(connection) => connection.abort(moq_net::SessionError::Cancel.into()),
@@ -280,6 +287,7 @@ struct PendingDial {
 struct PeerResources {
     retired: Vec<JoinHandle<()>>,
     session: Option<PeerSession>,
+    allocator: Option<crate::relay::AllocatorGuard>,
     connecting: Option<PendingDial>,
     // A connection can outlive its discovery record. A subsequent Found
     // must still match the listener used by this generation.
@@ -315,6 +323,7 @@ impl PeerResources {
         if let Some(dial) = self.connecting.take() {
             self.retired.push(retire_connecting(dial.connection));
         }
+        self.allocator = None;
         if let Some(session) = self.session.take() {
             session.close();
             self.retired.push(tokio::spawn(async move {
@@ -334,6 +343,7 @@ struct MeshResources {
     retired: Vec<JoinHandle<()>>,
     outbound: HashMap<String, PeerResources>,
     inbound: HashMap<u64, PeerResources>,
+    allocators: crate::relay::NearbyAllocators,
     next_inbound_id: u64,
 }
 
@@ -385,6 +395,7 @@ impl MeshResources {
         }
         self.outbound.clear();
         self.inbound.clear();
+        self.allocators.clear();
     }
 }
 
@@ -1205,7 +1216,10 @@ impl Supervisor {
             .zip(self.origins.as_ref())
             .map(|(peer, origins)| {
                 (
-                    relay::PublishTarget::nearby(origins.publish.clone()),
+                    relay::PublishTarget::nearby(
+                        origins.publish.clone(),
+                        self.mesh.allocators.subscribe(),
+                    ),
                     crate::screen_path::for_peer(peer),
                 )
             });
@@ -1822,6 +1836,7 @@ impl Supervisor {
         generation: u64,
         result: Result<PeerSession, String>,
     ) -> LoopAction {
+        let allocators = self.mesh.allocators.clone();
         let Some(resources) = self
             .mesh
             .get_mut(&key)
@@ -1852,6 +1867,12 @@ impl Supervisor {
                 {
                     peer.bandwidth = observation.view();
                 }
+                let allocator = match &key {
+                    SessionKey::Outbound(peer_id) => {
+                        allocators.insert_outbound(peer_id.clone(), generation, session.allocator())
+                    }
+                    SessionKey::Inbound(id) => allocators.insert_inbound(*id, session.allocator()),
+                };
                 self.session_watchers.spawn(watch_session(
                     key.clone(),
                     generation,
@@ -1859,6 +1880,7 @@ impl Supervisor {
                     self.operation_tx.clone(),
                     observation,
                 ));
+                resources.allocator = Some(allocator);
                 resources.session = Some(session);
                 match key {
                     SessionKey::Outbound(peer_id) => {
@@ -1916,6 +1938,7 @@ impl Supervisor {
         match key {
             SessionKey::Outbound(peer_id) => {
                 if let Some(resources) = self.mesh.outbound.get_mut(&peer_id) {
+                    resources.allocator = None;
                     resources.session = None;
                 }
                 self.state.set_transport(&peer_id, TransportState::Failed);

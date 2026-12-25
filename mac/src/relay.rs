@@ -8,9 +8,19 @@ include!("../../shared/relay/lifecycle.rs");
 
 include!("../../shared/relay/transport.rs");
 
+#[path = "../../shared/relay/nearby_allocators.rs"]
+mod nearby_allocators;
+
+#[cfg(test)]
+pub(crate) use nearby_allocators::AllocatorGuard;
+pub(crate) use nearby_allocators::{NearbyAllocators, NearbyPeers};
+
 #[cfg(feature = "publish")]
 #[path = "../../shared/relay/bitrate.rs"]
 mod bitrate;
+
+#[cfg(feature = "publish")]
+pub(crate) use bitrate::{PublishBandwidth, drive_bridge};
 
 #[cfg(feature = "app")]
 #[path = "../../shared/relay/remember.rs"]

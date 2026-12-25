@@ -536,7 +536,7 @@ pub(crate) struct ReadyPublication {
     #[cfg(target_os = "windows")]
     publication: Publication,
     #[cfg(target_os = "windows")]
-    bandwidth: Option<moq_net::bandwidth::Allocator>,
+    bandwidth: Option<crate::relay::PublishBandwidth>,
     #[cfg(target_os = "windows")]
     source: moq_video::capture::Source,
     #[cfg(target_os = "windows")]
@@ -586,9 +586,18 @@ impl ReadyPublication {
             options.capture = capture;
             // Probe the source for the catalog, then release WGC between viewers.
             options.on_demand = true;
-            let bandwidth = self.bandwidth;
-            if let Some(uplink) = &bandwidth {
-                options.bandwidth = uplink.clone();
+            let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth {
+                Some(bandwidth) => {
+                    let (video, audio, bridge) = bandwidth.into_parts();
+                    (Some(video), Some(audio), bridge)
+                }
+                None => (None, None, None),
+            };
+            if let Some(video_bandwidth) = video_bandwidth {
+                options.bandwidth = video_bandwidth.allocator;
+                options.track_observer = video_bandwidth
+                    .track_observer
+                    .map(moq_video::encode::TrackObserver::new);
             }
             options.max_size = self
                 .plan
@@ -659,7 +668,7 @@ impl ReadyPublication {
                 crate::audio::publish(
                     broadcast,
                     catalog,
-                    bandwidth,
+                    audio_bandwidth,
                     generation,
                     audio_updates,
                     stop,
@@ -670,17 +679,17 @@ impl ReadyPublication {
                     PublicationFailure::Unexpected
                 })
             };
-            self.publication
-                .run_tracks(
-                    stop,
-                    move || {
-                        let _ = stop_video.send(());
-                    },
-                    video,
-                    system_audio,
-                    audio,
-                )
-                .await
+            let tracks_run = self.publication.run_tracks(
+                stop,
+                move || {
+                    let _ = stop_video.send(());
+                },
+                video,
+                system_audio,
+                audio,
+            );
+            tokio::pin!(tracks_run);
+            crate::relay::drive_bridge(bridge, tracks_run).await
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -808,7 +817,7 @@ impl Publication {
         self,
         selected: &CaptureSourceChoice,
         policy: VideoEncodingPolicy,
-        bandwidth: Option<moq_net::bandwidth::Allocator>,
+        bandwidth: Option<crate::relay::PublishBandwidth>,
     ) -> Result<ReadyPublication, PublicationFailure> {
         #[cfg(target_os = "windows")]
         {

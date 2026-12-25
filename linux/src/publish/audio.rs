@@ -29,7 +29,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) async fn publish(
     broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
-    bandwidth: Option<&moq_net::bandwidth::Allocator>,
+    bandwidth: Option<&crate::relay::AudioBandwidth>,
 ) -> anyhow::Result<()> {
     let capture = Capture::open(catalog.clock()).await?;
     tracing::info!(backend = capture.backend, "system-audio capture started");
@@ -40,7 +40,7 @@ async fn encode_capture(
     broadcast: moq_net::broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
     queue: &PcmQueue,
-    bandwidth: Option<&moq_net::bandwidth::Allocator>,
+    bandwidth: Option<&crate::relay::AudioBandwidth>,
 ) -> anyhow::Result<()> {
     let input = moq_audio::encode::Input::new(SAMPLE_RATE, moq_audio::Layout::Stereo);
     let options = moq_audio::encode::Options::default();
@@ -48,7 +48,7 @@ async fn encode_capture(
         .context("open Opus system-audio producer")?;
     // The raw Opus producer leaves reservation ownership to its caller.
     let _audio_budget =
-        bandwidth.map(|uplink| uplink.reserve(&producer.demand(), producer.bitrate()));
+        bandwidth.map(|budget| budget.reserve(producer.demand(), producer.bitrate()));
     let mut timeline = Timeline::default();
 
     loop {

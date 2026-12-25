@@ -83,6 +83,8 @@ New installations share H.264 by default. In Settings you can save a different d
 
 Each receiver controls its own playback volume and mute state. Stop the current share before switching capture sources.
 
+**Experimental H.264 rate control.** Start the publishing app with `MOQCAST_NEARBY_ADAPTIVE_BITRATE=1` to let the H.264 encoder follow the lowest bandwidth estimate among active Nearby viewers while leaving room for subscribed audio. Connected peers that are not watching do not lower the video budget. This is off by default and does not change the latency, resolution, frame rate, or on-demand capture settings, nor affect Relay. Restart without the variable to restore the default behavior.
+
 ### Share through a relay
 
 1. Open Relay on both computers. Enter the server’s `moqt://` or `https://` address and connect. If the server uses a self-signed certificate, enter the SHA-256 certificate fingerprint you verified with its administrator.
