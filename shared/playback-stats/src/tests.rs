@@ -1310,3 +1310,48 @@ fn render_heartbeat_ttl_cannot_span_two_consecutive_windows_and_preserves_unavai
         ]
     );
 }
+
+#[test]
+fn delayed_tick_shortened_followup_cannot_reuse_single_foreground_heartbeat() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(11);
+    let events = Arc::new(std::sync::Mutex::new(Vec::<WindowEvent>::new()));
+    let sink = events.clone();
+    watch.set_window_observer(move |event| sink.lock().unwrap().push(event));
+
+    let video = watch.decoder(1);
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(Duration::ZERO, true);
+        // Single foreground heartbeat right before a late first tick at 1100 ms.
+        video.decoded();
+        video.decoded();
+        h.report_render_state_at(secs(1_090), RenderState::Available);
+        h.tick(secs(1_100), false);
+
+        // Next tick fires on schedule at 2000 ms (shortened 900 ms interval; heartbeat age is
+        // only 910 ms < 950 ms, but no new foreground heartbeat arrived since the first tick).
+        video.decoded();
+        video.decoded();
+        h.tick(secs(2_000), false);
+
+        // Once a fresh foreground heartbeat arrives inside (2000 ms, 3000 ms], rendering is
+        // graded Available again.
+        video.decoded();
+        h.report_render_state_at(secs(2_900), RenderState::Available);
+        h.tick(secs(3_000), false);
+    }
+
+    let recorded = events.lock().unwrap();
+    let windows: Vec<&WindowObservation> = recorded
+        .iter()
+        .filter_map(|e| match e {
+            WindowEvent::Window(obs) => Some(obs),
+            WindowEvent::Reset(_) => None,
+        })
+        .collect();
+    assert_eq!(windows.len(), 3);
+    assert_eq!(windows[0].render_state, RenderState::Available);
+    assert_eq!(windows[1].render_state, RenderState::Background);
+    assert_eq!(windows[2].render_state, RenderState::Available);
+}

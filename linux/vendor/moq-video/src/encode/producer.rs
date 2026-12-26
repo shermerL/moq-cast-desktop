@@ -1,7 +1,8 @@
 //! Encode raw frames and publish them as a moq video track, following the uplink's grant.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
+use std::time::Instant;
 
 use moq_mux::catalog::hang::CatalogExt;
 use moq_mux::rate;
@@ -11,6 +12,90 @@ use super::Sink;
 use super::encoder::{Codec, Config};
 use super::publisher::{Finished, Publisher};
 use crate::{Error, Frame};
+
+/// Cumulative local video encoder load counters for overload diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeStats {
+	/// Frames submitted to and completed by the local video encoder.
+	pub encoded_frames: u64,
+	/// Source frames read from capture but missed while the local encoder was busy.
+	/// Excludes frames replaced inside the capture source before the capture loop read them.
+	pub encoder_missed_frames: u64,
+	/// Cumulative local wall time spent inside [`Sink::encode`] (including any in-flight encode),
+	/// in microseconds.
+	pub encode_busy_us: u64,
+}
+
+#[derive(Debug, Default)]
+struct EncodeLoadState {
+	encoded_frames: u64,
+	encoder_missed_frames: u64,
+	completed_busy_us: u64,
+	in_flight_started_at: Option<Instant>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct EncodeLoad {
+	state: Mutex<EncodeLoadState>,
+}
+
+impl EncodeLoad {
+	fn begin_encode(&self) -> EncodeBusyGuard<'_> {
+		self.state.lock().unwrap().in_flight_started_at = Some(Instant::now());
+		EncodeBusyGuard {
+			load: self,
+			completed: false,
+		}
+	}
+
+	#[cfg_attr(not(feature = "capture"), allow(dead_code))]
+	pub(crate) fn report_encoder_missed(&self, frames: u64) {
+		let mut state = self.state.lock().unwrap();
+		state.encoder_missed_frames = state.encoder_missed_frames.saturating_add(frames);
+	}
+
+	#[cfg_attr(not(feature = "capture"), allow(dead_code))]
+	pub(crate) fn snapshot(&self) -> EncodeStats {
+		self.snapshot_at(Instant::now())
+	}
+
+	#[cfg_attr(not(feature = "capture"), allow(dead_code))]
+	fn snapshot_at(&self, now: Instant) -> EncodeStats {
+		let state = self.state.lock().unwrap();
+		let in_flight_us = state.in_flight_started_at.map_or(0, |started| {
+			u64::try_from(now.saturating_duration_since(started).as_micros()).unwrap_or(u64::MAX)
+		});
+		EncodeStats {
+			encoded_frames: state.encoded_frames,
+			encoder_missed_frames: state.encoder_missed_frames,
+			encode_busy_us: state.completed_busy_us.saturating_add(in_flight_us),
+		}
+	}
+}
+
+struct EncodeBusyGuard<'a> {
+	load: &'a EncodeLoad,
+	completed: bool,
+}
+
+impl EncodeBusyGuard<'_> {
+	fn finish_frame(&mut self) {
+		self.completed = true;
+	}
+}
+
+impl Drop for EncodeBusyGuard<'_> {
+	fn drop(&mut self) {
+		let mut state = self.load.state.lock().unwrap();
+		if let Some(started) = state.in_flight_started_at.take() {
+			let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+			state.completed_busy_us = state.completed_busy_us.saturating_add(elapsed_us);
+		}
+		if self.completed {
+			state.encoded_frames = state.encoded_frames.saturating_add(1);
+		}
+	}
+}
 
 /// Encode and publication policy for [`Producer`].
 ///
@@ -148,6 +233,8 @@ pub struct Producer {
 	/// Whether the grant is being followed with nothing written, so a resume re-enables the rung
 	/// without opening an encoder nobody would feed.
 	unwritten: bool,
+	/// Cumulative local encoder load counters shared with capture publication observers.
+	encode_load: Arc<EncodeLoad>,
 }
 
 /// An encoder opened for a track not yet published: the slow, fallible half of
@@ -350,6 +437,7 @@ impl Producer {
 			ceiling_only: false,
 			resume_retry: None,
 			unwritten: false,
+			encode_load: Arc::new(EncodeLoad::default()),
 		})
 	}
 
@@ -424,7 +512,10 @@ impl Producer {
 		let Encoding::Open(sink) = &mut self.encoding else {
 			return Ok(());
 		};
+		let mut busy = self.encode_load.begin_encode();
 		sink.encode(frame).await?;
+		busy.finish_frame();
+		drop(busy);
 		self.publish_ready()
 	}
 
@@ -626,6 +717,16 @@ impl Producer {
 	/// Report source frames the encoder never saw, in the catalog's stats.
 	pub(crate) fn report_skipped(&self, frames: u64) {
 		self.publisher.report_skipped(frames);
+	}
+
+	/// Report source frames read by the capture loop that this rendition missed while busy.
+	pub(crate) fn report_encoder_missed(&self, frames: u64) {
+		self.encode_load.report_encoder_missed(frames);
+	}
+
+	/// Shared local encoder load counters for capture publication observers.
+	pub(crate) fn encode_load(&self) -> Arc<EncodeLoad> {
+		self.encode_load.clone()
 	}
 }
 
@@ -960,3 +1061,44 @@ fn policy(ceiling: Rate, lower: Option<&Rung>) -> rate::Policy {
 
 #[cfg(test)]
 mod test;
+
+#[cfg(test)]
+mod encode_load_tests {
+	use std::time::{Duration, Instant};
+
+	use super::EncodeLoad;
+
+	#[test]
+	fn encode_load_tracks_in_flight_time_monotonically_and_cleans_up_on_drop() {
+		let load = EncodeLoad::default();
+		assert_eq!(load.snapshot().encoded_frames, 0);
+		assert_eq!(load.snapshot().encoder_missed_frames, 0);
+		assert_eq!(load.snapshot().encode_busy_us, 0);
+
+		// Simulate an in-flight encode whose busy time advances monotonically before completion.
+		let mut guard = load.begin_encode();
+		let started = load.state.lock().unwrap().in_flight_started_at.unwrap();
+		let mid = load.snapshot_at(started + Duration::from_millis(25));
+		assert_eq!(mid.encoded_frames, 0);
+		assert_eq!(mid.encode_busy_us, 25_000);
+		guard.finish_frame();
+		drop(guard);
+
+		let after_done = load.snapshot();
+		assert_eq!(after_done.encoded_frames, 1);
+		assert!(load.state.lock().unwrap().in_flight_started_at.is_none());
+
+		// Dropped without finish_frame (cancelled/errored): clears in-flight state without
+		// falsely incrementing encoded_frames.
+		let cancelled = load.begin_encode();
+		drop(cancelled);
+		assert_eq!(load.snapshot().encoded_frames, 1);
+		assert!(load.state.lock().unwrap().in_flight_started_at.is_none());
+
+		// Encoder-missed counter accumulates saturatingly without altering encoded_frames.
+		load.report_encoder_missed(3);
+		let final_snap = load.snapshot_at(Instant::now());
+		assert_eq!(final_snap.encoded_frames, 1);
+		assert_eq!(final_snap.encoder_missed_frames, 3);
+	}
+}

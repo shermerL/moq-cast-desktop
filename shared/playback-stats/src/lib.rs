@@ -809,6 +809,8 @@ struct History {
     audio_underruns_total: u64,
     render_state: RenderState,
     render_reported_at: Option<Duration>,
+    render_heartbeat_seq: u64,
+    last_graded_render_seq: u64,
     video: VideoRate,
     audio: AudioRate,
     last_tick: Duration,
@@ -852,23 +854,34 @@ impl History {
 
     fn report_render_state_at(&mut self, at: Duration, state: RenderState) {
         self.render_state = state;
-        self.render_reported_at = (state == RenderState::Available).then_some(at);
+        if state == RenderState::Available {
+            self.render_reported_at = Some(at);
+            self.render_heartbeat_seq = self.render_heartbeat_seq.wrapping_add(1);
+        } else {
+            self.render_reported_at = None;
+        }
     }
 
-    fn effective_render_state(&self, now: Duration) -> RenderState {
-        match self.render_state {
+    /// Consume foreground visibility evidence for the graded interval `(start, now]`.
+    /// Each `Available` heartbeat can authorize at most one graded window and must have
+    /// arrived inside the current interval within `FOREGROUND_HEARTBEAT_TTL`.
+    fn consume_render_state(&mut self, start: Duration, now: Duration) -> RenderState {
+        let state = match self.render_state {
             RenderState::Available => {
-                if self
-                    .render_reported_at
-                    .is_some_and(|at| now.saturating_sub(at) < FOREGROUND_HEARTBEAT_TTL)
-                {
+                let fresh_for_window = self.render_heartbeat_seq != self.last_graded_render_seq
+                    && self.render_reported_at.is_some_and(|at| {
+                        at > start && now.saturating_sub(at) < FOREGROUND_HEARTBEAT_TTL
+                    });
+                if fresh_for_window {
                     RenderState::Available
                 } else {
                     RenderState::Background
                 }
             }
             other => other,
-        }
+        };
+        self.last_graded_render_seq = self.render_heartbeat_seq;
+        state
     }
 
     fn emit(&mut self, event: WindowEvent) {
@@ -970,6 +983,7 @@ impl History {
         if skipped != 0 || interrupted || too_short {
             self.video.rebaseline();
             self.audio.reset_after_gap();
+            self.last_graded_render_seq = self.render_heartbeat_seq;
             self.missed = self.missed.saturating_add(skipped);
             // Only the portion inside the visible window can be retained after a long suspend.
             self.gap(start.max(now.saturating_sub(WINDOW)), now);
@@ -1010,7 +1024,7 @@ impl History {
                 audio_generation: self.audio.active_generation(),
             };
             self.point(point);
-            let render_state = self.effective_render_state(now);
+            let render_state = self.consume_render_state(start, now);
             self.emit(WindowEvent::Window(WindowObservation {
                 start,
                 end: now,

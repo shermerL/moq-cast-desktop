@@ -366,7 +366,9 @@ pub struct PublisherWindowInput {
     pub target_bitrate_bps: Option<u64>,
     /// Allocator grant bitrate in bits per second, if attached.
     pub grant_bps: Option<u64>,
-    /// Explicit local encoder timing overload signal, when measured.
+    /// Cumulative local video encoder load counters sampled from the active publisher.
+    pub encode_stats: Option<EncodeLoadSample>,
+    /// Explicit local encoder timing overload signal, when measured directly.
     pub encode_time_overloaded: bool,
     /// Configured landscape resolution limit, if any.
     pub send_limit: Option<(u32, u32)>,
@@ -374,6 +376,18 @@ pub struct PublisherWindowInput {
     pub published_size: Option<(u32, u32)>,
     /// Local connection transport snapshot (attributable on Relay, unattributed on Nearby).
     pub transport: TransportSnapshot,
+}
+
+/// Cumulative local video encoder load measurements sampled from the active publisher.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncodeLoadSample {
+    /// Cumulative frames completed by the local video encoder.
+    pub encoded_frames: u64,
+    /// Cumulative capture-loop frames missed while the local encoder was busy.
+    /// Excludes frames replaced inside the capture source before the capture loop read them.
+    pub encoder_missed_frames: u64,
+    /// Cumulative wall time spent inside local encoding, in microseconds.
+    pub encode_busy_us: u64,
 }
 
 /// One non-overlapping viewer observation emitted by a 1-second playback stats window.
@@ -754,6 +768,7 @@ struct PublisherBaseline {
     bytes: u64,
     keyframes: u64,
     skipped: u64,
+    encode_stats: Option<EncodeLoadSample>,
 }
 
 /// Stateful per-session health adapter and debounce state machine.
@@ -900,6 +915,7 @@ impl SessionTracker {
             bytes: input.bytes,
             keyframes: input.keyframes,
             skipped: input.skipped,
+            encode_stats: input.encode_stats,
         };
         let (media, media_reset, overload_verdict) = grade_publisher_media(
             self.prev_publisher.as_ref(),
@@ -1331,12 +1347,41 @@ fn grade_publisher_media(
         Some(prev) => (Some(prev), None),
     };
 
+    const ENCODE_BUSY_OVERLOAD_RATIO: f64 = 0.85;
+    const ENCODE_MISSED_MIN_BUSY_RATIO: f64 = 0.50;
+
+    let mut measured_encode_overload = false;
     if let Some(prev) = previous {
         let frames = current.frames.saturating_sub(prev.frames);
         let bytes = current.bytes.saturating_sub(prev.bytes);
         let skipped = current.skipped.saturating_sub(prev.skipped);
         let skipped_ratio = ratio(skipped, frames.saturating_add(skipped));
         let skipped_ev = above(Input::Skipped, skipped_ratio, &thresholds.publisher.skipped);
+
+        measured_encode_overload =
+            prev.encode_stats
+                .zip(current.encode_stats)
+                .is_some_and(|(prev_enc, cur_enc)| {
+                    let interval_us = interval.as_secs_f64() * 1_000_000.0;
+                    if !(interval_us > 0.0 && interval_us.is_finite()) {
+                        return false;
+                    }
+                    let busy_us = cur_enc
+                        .encode_busy_us
+                        .saturating_sub(prev_enc.encode_busy_us);
+                    let busy_ratio = busy_us as f64 / interval_us;
+                    let encoded = cur_enc
+                        .encoded_frames
+                        .saturating_sub(prev_enc.encoded_frames);
+                    let missed = cur_enc
+                        .encoder_missed_frames
+                        .saturating_sub(prev_enc.encoder_missed_frames);
+                    let missed_ratio = ratio(missed, encoded.saturating_add(missed));
+                    busy_ratio >= ENCODE_BUSY_OVERLOAD_RATIO
+                        || (busy_ratio >= ENCODE_MISSED_MIN_BUSY_RATIO
+                            && missed_ratio
+                                .is_some_and(|r| r >= thresholds.publisher.skipped.unhealthy))
+                });
 
         summary.frames = Some(frames);
         summary.bytes = Some(bytes);
@@ -1349,7 +1394,8 @@ fn grade_publisher_media(
         if skipped_ev.verdict >= Verdict::Degraded {
             signals.push(AnomalySignal::EncoderSkipped);
         }
-        if frames == 0 && skipped == 0 && !input.encode_time_overloaded {
+        let encode_overloaded = input.encode_time_overloaded || measured_encode_overload;
+        if frames == 0 && skipped == 0 && !encode_overloaded {
             summary.static_content = true;
             summary.codec_verdict = Verdict::Healthy;
         } else {
@@ -1357,7 +1403,8 @@ fn grade_publisher_media(
         }
     }
 
-    if input.encode_time_overloaded {
+    let encode_overloaded = input.encode_time_overloaded || measured_encode_overload;
+    if encode_overloaded {
         signals.push(AnomalySignal::EncoderOverloaded);
         summary.codec_verdict = Verdict::Unhealthy;
     }
@@ -1365,11 +1412,12 @@ fn grade_publisher_media(
     // Never misattribute transport flow-control credit stalls or capture-side frame
     // replacements (`sent.skipped` in `Lane::take`) to local encoder overload.
     // Keep `skipped_verdict` for developer diagnostics and require independent local
-    // encoder overload evidence (`encode_time_overloaded`) before surfacing ordinary-mode advice.
+    // encoder overload evidence (`encode_stats` or `encode_time_overloaded`) before
+    // surfacing ordinary-mode advice.
     let backpressure_ambiguous = transport.credit_stalls.is_some_and(|count| count > 0);
     let overload_verdict = if backpressure_ambiguous {
         Verdict::Unknown
-    } else if input.encode_time_overloaded {
+    } else if encode_overloaded {
         Verdict::Unhealthy
     } else if previous.is_some() {
         Verdict::Healthy
@@ -1550,6 +1598,14 @@ fn publisher_decreased(previous: &PublisherBaseline, current: &PublisherBaseline
         || current.bytes < previous.bytes
         || current.keyframes < previous.keyframes
         || current.skipped < previous.skipped
+        || previous
+            .encode_stats
+            .zip(current.encode_stats)
+            .is_some_and(|(prev, cur)| {
+                cur.encoded_frames < prev.encoded_frames
+                    || cur.encoder_missed_frames < prev.encoder_missed_frames
+                    || cur.encode_busy_us < prev.encode_busy_us
+            })
 }
 
 fn ratio(count: u64, of: u64) -> Option<f64> {

@@ -827,6 +827,7 @@ mod format_recovery_tests {
                 skipped,
                 target_bitrate_bps: Some(4_000_000),
                 grant_bps: None,
+                encode_stats: None,
                 encode_time_overloaded,
                 send_limit: Some(limit),
                 published_size: Some(limit),
