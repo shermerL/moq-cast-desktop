@@ -14,6 +14,10 @@ mod nearby_details;
 #[path = "../../shared/nearby-media.rs"]
 mod nearby_media;
 
+#[cfg(any(target_os = "linux", test))]
+#[path = "../../shared/nearby-quality.rs"]
+mod nearby_quality;
+
 #[path = "../../shared/task-cleanup.rs"]
 mod cleanup;
 
