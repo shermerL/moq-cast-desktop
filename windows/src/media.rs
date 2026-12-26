@@ -4,6 +4,16 @@
 #[path = "../../shared/relay/publication.rs"]
 mod local_video;
 
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "requires a mapped WGC frame tap and a same-share read grant"
+    )
+)]
+mod nearby_lower;
+
 #[cfg(target_os = "windows")]
 #[path = "../../shared/diagnostics/publication_payload.rs"]
 mod payload;
@@ -86,7 +96,6 @@ impl EncoderRequirement {
         }
     }
 
-    #[cfg(target_os = "windows")]
     fn backend(self) -> moq_video::encode::Backend {
         match self {
             Self::Auto => moq_video::encode::Backend::Auto,
@@ -101,6 +110,42 @@ struct VideoEncodingPlan {
     policy: VideoEncodingPolicy,
     encoder: EncoderRequirement,
     info: PublicationInfo,
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn screen_frame_rate() -> moq_video::FrameRate {
+    moq_video::FrameRate::new(30, 1).expect("valid frame rate")
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl VideoEncodingPlan {
+    fn capture_options(
+        self,
+        source: moq_video::capture::Source,
+        video: crate::video_format::ShareVideo,
+    ) -> moq_video::encode::Capture {
+        use crate::video_format::VideoFormat;
+        use moq_video::encode::{Capture, Codec};
+
+        let mut options = Capture::default();
+        options.capture.source = source;
+        options.capture.framerate = Some(screen_frame_rate());
+        // Probe the source for the catalog, then release WGC between viewers.
+        options.on_demand = true;
+        options.max_size = self.policy.send_limit(video.limit).map(Into::into);
+        options.codec = match video.format {
+            VideoFormat::H264 => Codec::H264,
+            VideoFormat::H265 => Codec::H265,
+            #[cfg(feature = "software-codecs")]
+            VideoFormat::Av1 => Codec::Av1,
+            #[cfg(feature = "software-codecs")]
+            VideoFormat::Vp8 => Codec::Vp8,
+            #[cfg(feature = "software-codecs")]
+            VideoFormat::Vp9 => Codec::Vp9,
+        };
+        options.backend = self.encoder.backend();
+        options
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -580,14 +625,7 @@ impl ReadyPublication {
                 Err(tokio::sync::oneshot::error::TryRecvError::Closed) => return Ok(()),
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
-            let mut capture = moq_video::capture::Config::default();
-            capture.source = self.source;
-            capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
-
-            let mut options = moq_video::encode::Capture::default();
-            options.capture = capture;
-            // Probe the source for the catalog, then release WGC between viewers.
-            options.on_demand = true;
+            let mut options = self.plan.capture_options(self.source, video);
             let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth {
                 Some(bandwidth) => {
                     let (video, audio, bridge) = bandwidth.into_parts();
@@ -601,22 +639,6 @@ impl ReadyPublication {
                     .track_observer
                     .map(moq_video::encode::TrackObserver::new);
             }
-            options.max_size = self
-                .plan
-                .policy
-                .send_limit(video.limit)
-                .map(|(w, h)| moq_video::Size::new(w, h));
-            options.codec = match video.format {
-                crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
-                crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
-                #[cfg(feature = "software-codecs")]
-                crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
-                #[cfg(feature = "software-codecs")]
-                crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
-                #[cfg(feature = "software-codecs")]
-                crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
-            };
-            options.backend = self.plan.encoder.backend();
 
             tracing::info!(
                 video_policy = self.plan.policy.name(),

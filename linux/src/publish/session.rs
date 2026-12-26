@@ -13,7 +13,7 @@ use super::source::CaptureSource;
 use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
-use super::audio;
+use super::{audio, nearby};
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -66,6 +66,8 @@ pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
     route: moq_net::origin::Route,
     #[cfg(target_os = "linux")]
+    nearby_quality: Option<nearby::Control>,
+    #[cfg(target_os = "linux")]
     bandwidth: Option<crate::relay::PublishBandwidth>,
     #[cfg(target_os = "linux")]
     monitor: Option<moq_tokio::connection::Monitor>,
@@ -100,6 +102,7 @@ impl Publication {
             route.announce()?;
             Ok(Self {
                 route,
+                nearby_quality: None,
                 catalog,
                 bandwidth: target.video_bandwidth(options.video.format),
                 monitor: target.monitor(),
@@ -120,6 +123,28 @@ impl Publication {
             );
             anyhow::bail!("screen sharing is available only on Linux")
         }
+    }
+
+    /// Internal integration point for the owner of a verified Nearby share.
+    /// The regular publisher never installs it. The adaptive bridge can only
+    /// account for one video track, so it stays on the regular driver too.
+    #[cfg(target_os = "linux")]
+    #[allow(dead_code, reason = "awaiting a Nearby read-permission owner")]
+    pub(crate) fn nearby_quality(&mut self) -> anyhow::Result<nearby::Access> {
+        anyhow::ensure!(
+            self.monitor.is_none()
+                && self.bandwidth.is_none()
+                && self.video.format == crate::video_format::VideoFormat::H264
+                && self.video.limit == crate::video_format::ResolutionLimit::P1080,
+            "optional video requires fixed-rate Nearby H.264 with a 1080p limit"
+        );
+        anyhow::ensure!(
+            self.nearby_quality.is_none(),
+            "Nearby quality already attached"
+        );
+        let (control, access) = nearby::Control::new();
+        self.nearby_quality = Some(control);
+        Ok(access)
     }
 
     #[cfg(target_os = "linux")]
@@ -170,6 +195,24 @@ impl Publication {
             let mut capture = moq_video::capture::Config::default();
             capture.source = source;
             capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
+            if let Some(control) = self.nearby_quality.take() {
+                let mut primary = tracks.video;
+                payload::bind_video(&mut primary, &self.catalog);
+                let video = nearby::run(
+                    &self.route,
+                    &self.catalog,
+                    self.video.limit.bounds(),
+                    capture,
+                    control,
+                    cancelled,
+                );
+                let video = local_video::run(video, &self.catalog, ready);
+                self.run_tracks(video, tracks.audio, None, audio_failed)
+                    .await?;
+                drop(primary);
+                self.catalog.finish()?;
+                return Ok(());
+            }
             let cleanup = moq_video::capture::cleanup::Owner::default();
             capture.cleanup = Some(cleanup.handle());
 
@@ -269,6 +312,41 @@ impl Drop for Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn optional_video_is_explicit_and_limited_to_fixed_rate_nearby_h264() {
+        use crate::relay::{NearbyPeers, PublishBandwidth, PublishTarget};
+        use crate::video_format::{ResolutionLimit, VideoFormat};
+
+        let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
+        let target = PublishTarget::nearby(origin, NearbyPeers::empty());
+        let mut share = Publication::prepare(
+            &target,
+            "screen",
+            Options {
+                source: CaptureSource::PortalWindow,
+                system_audio: true,
+                video: Default::default(),
+            },
+        )
+        .unwrap();
+        assert!(share.nearby_quality.is_none());
+        share.bandwidth = Some(PublishBandwidth::nearby_for_test(NearbyPeers::empty()));
+        assert!(share.nearby_quality().is_err());
+        share.bandwidth = None;
+        share.video.format = VideoFormat::H265;
+        assert!(share.nearby_quality().is_err());
+        share.video.format = VideoFormat::H264;
+        share.video.limit = ResolutionLimit::P720;
+        assert!(share.nearby_quality().is_err());
+        share.video.limit = ResolutionLimit::P1080;
+        let access = share.nearby_quality().unwrap();
+        assert!(access.current.borrow().is_none());
+        assert!(share.nearby_quality().is_err());
+        assert!(share.system_audio);
+        assert_eq!(share.source, CaptureSource::PortalWindow);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

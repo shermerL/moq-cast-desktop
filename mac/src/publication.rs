@@ -1,5 +1,13 @@
 //! ScreenCaptureKit source selection and screen publication ownership.
 
+// The SDK driver owns the mapped frames and capture lifetime. Leave the
+// optional Nearby sender disconnected until both can be shared with it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no mapped-frame hook in the capture driver")
+)]
+mod lower;
+
 #[path = "../../shared/diagnostics/publication_payload.rs"]
 mod payload;
 use moqcast_diagnostics::media::PublicationTracks;
@@ -360,11 +368,6 @@ impl Publication {
         stopped: tokio::sync::oneshot::Receiver<()>,
         tracks: PublicationTracks,
     ) -> Result<(), Failure> {
-        let mut capture = moq_video::capture::Config::default();
-        capture.source = self.source.clone();
-        capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
-        capture.cursor = moq_video::capture::Cursor::Drawn;
-
         let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth.take() {
             Some(bandwidth) => {
                 let (video, audio, bridge) = bandwidth.into_parts();
@@ -372,9 +375,7 @@ impl Publication {
             }
             None => (None, None, None),
         };
-        let mut options = moq_video::encode::Capture::default();
-        options.capture = capture;
-        options.on_demand = true;
+        let mut options = screen_options(&self.source, self.video);
         if let Some(video_bandwidth) = video_bandwidth {
             options.bandwidth = video_bandwidth.allocator;
             options.track_observer = video_bandwidth
@@ -382,18 +383,6 @@ impl Publication {
                 .map(moq_video::encode::TrackObserver::new);
         }
         let (width, height) = self.video.limit.bounds();
-        options.max_size = Some(moq_video::Size::new(width, height));
-        options.codec = match self.video.format {
-            crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
-            crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
-            #[cfg(feature = "software-codecs")]
-            crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
-            #[cfg(feature = "software-codecs")]
-            crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
-            #[cfg(feature = "software-codecs")]
-            crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
-        };
-        options.backend = moq_video::encode::Backend::Auto;
 
         let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
@@ -525,6 +514,34 @@ impl Publication {
             .finish()
             .map_err(|error| Failure::pipeline(error.to_string()))
     }
+}
+
+fn screen_options(
+    source: &moq_video::capture::Source,
+    video: crate::video_format::ShareVideo,
+) -> moq_video::encode::Capture {
+    let mut capture = moq_video::capture::Config::default();
+    capture.source = source.clone();
+    capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
+    capture.cursor = moq_video::capture::Cursor::Drawn;
+
+    let mut options = moq_video::encode::Capture::default();
+    options.capture = capture;
+    options.on_demand = true;
+    let (width, height) = video.limit.bounds();
+    options.max_size = Some(moq_video::Size::new(width, height));
+    options.codec = match video.format {
+        crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
+        crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+        #[cfg(feature = "software-codecs")]
+        crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
+        #[cfg(feature = "software-codecs")]
+        crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
+        #[cfg(feature = "software-codecs")]
+        crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
+    };
+    options.backend = moq_video::encode::Backend::Auto;
+    options
 }
 
 enum AudioDriverPlan {
