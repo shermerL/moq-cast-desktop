@@ -55,7 +55,7 @@ pub use capture::{Capture, Driver, Publication, Rendition, State, Status, publis
 pub use encoded::Encoded;
 pub use encoder::{Applied, Backend, Codec, Config, Encoder, FrameDrops, Preset, Qp};
 pub use packet::config as packet_config;
-pub use producer::{EncodeStats, Opened, Options, Producer, Rung};
+pub use producer::{EncodeStats, Opened, Options, Producer, Rung, TrackObserver};
 pub use publisher::{Finished, Publisher};
 pub use sink::Sink;
 

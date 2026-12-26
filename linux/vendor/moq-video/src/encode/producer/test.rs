@@ -957,6 +957,78 @@ async fn unwatched_encoder_reopens_on_a_funded_keyframe() {
 	}
 }
 
+#[tokio::test(start_paused = true)]
+async fn track_observer_reports_create_ceiling_change_track_move_and_release() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let (tx, mut rx) = tokio::sync::watch::channel(None);
+	let track = broadcast
+		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let mut producer = Producer::with_track_observed(
+		track,
+		&catalog,
+		config(encoder::Backend::Auto, Rate::from_mbps(4)),
+		rendition(),
+		moq_net::bandwidth::Allocator::unlimited(),
+		None,
+		Some(TrackObserver::new(tx)),
+	)
+	.unwrap();
+
+	let (initial_demand, initial_ceiling) = rx.borrow_and_update().clone().expect("track registered");
+	assert_eq!(initial_demand.name(), "video");
+	assert_eq!(initial_ceiling, Rate::from_mbps(4));
+
+	producer.set_bitrate(Rate::from_mbps(2)).await.unwrap();
+	rx.changed().await.unwrap();
+	let (resized_demand, resized_ceiling) = rx.borrow_and_update().clone().expect("ceiling updated");
+	assert_eq!(resized_demand.name(), "video");
+	assert_eq!(resized_ceiling, Rate::from_mbps(2));
+
+	// Simulate a decoder identity change moving the publisher to a fresh track.
+	let mut moved_rendition = rendition();
+	moved_rendition.coded_width = Some(320);
+	let next = broadcast
+		.create_track("video-next", catalog.track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	producer.publisher = Publisher::new(next, catalog.reserve(), moved_rendition).unwrap();
+	producer.follow_track();
+	rx.changed().await.unwrap();
+	let (moved_demand, moved_ceiling) = rx.borrow_and_update().clone().expect("track switched");
+	assert_eq!(moved_demand.name(), "video-next");
+	assert_eq!(moved_ceiling, Rate::from_mbps(2));
+
+	let _finished = producer.finish().await.unwrap();
+	rx.changed().await.unwrap();
+	assert!(rx.borrow_and_update().is_none(), "finish must release track observer");
+}
+
+#[tokio::test(start_paused = true)]
+async fn track_observer_clears_when_producer_drops() {
+	let mut broadcast = moq_net::broadcast::Info::new().produce();
+	let catalog = moq_mux::catalog::Producer::new(&mut broadcast, moq_mux::catalog::Config::default()).unwrap();
+	let (tx, mut rx) = tokio::sync::watch::channel(None);
+	let track = broadcast
+		.create_track("video", catalog.track_info(hang::catalog::PRIORITY.video))
+		.unwrap();
+	let producer = Producer::with_track_observed(
+		track,
+		&catalog,
+		config(encoder::Backend::Auto, Rate::from_mbps(3)),
+		rendition(),
+		moq_net::bandwidth::Allocator::unlimited(),
+		None,
+		Some(TrackObserver::new(tx)),
+	)
+	.unwrap();
+	assert!(rx.borrow_and_update().is_some());
+	drop(producer);
+	// Dropping the only observer clears to None before closing the channel.
+	let _ = rx.changed().await;
+	assert!(rx.borrow_and_update().is_none());
+}
+
 #[test]
 fn encode_load_tracks_in_flight_time_monotonically_and_cleans_up_on_drop() {
 	let load = EncodeLoad::default();

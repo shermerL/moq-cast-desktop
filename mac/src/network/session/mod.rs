@@ -79,6 +79,7 @@ struct OriginDrivers {
 pub(crate) struct SessionFoundation {
     origins: SessionOrigins,
     origin_drivers: OriginDrivers,
+    allocators: crate::relay::NearbyAllocators,
     events: mpsc::Sender<RuntimeEvent>,
     recv: mpsc::Receiver<RuntimeEvent>,
     listener_shutdown: Option<oneshot::Sender<()>>,
@@ -100,6 +101,10 @@ impl SessionFoundation {
 
     pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
         self.origins.publish.clone()
+    }
+
+    pub(crate) fn publish_allocators(&self) -> crate::relay::NearbyPeers {
+        self.allocators.subscribe()
     }
 
     pub(super) fn replaces_listener(&self, peer: &PeerRecord) -> bool {
@@ -221,9 +226,15 @@ impl SessionFoundation {
         );
         let observation = moqcast_lan_state::bandwidth::Observation::default();
         let bandwidth = observation.view();
+        let allocators = self.allocators.clone();
         let task = tokio::spawn(async move {
             match tokio::time::timeout_at(deadline, observed.clone()).await {
                 Ok(Ok(connection)) => {
+                    let _allocator = allocators.insert_outbound(
+                        observed_peer.clone(),
+                        generation,
+                        connection.allocator(),
+                    );
                     tracing::debug!(
                         stage = "transport",
                         generation,
@@ -244,6 +255,7 @@ impl SessionFoundation {
                         generation,
                     )
                     .await;
+                    drop(_allocator);
                     tracing::debug!(stage = "transport", generation, peer_id = %observed_peer, ?reason, "outbound connection closed");
                     let _ = events
                         .send(RuntimeEvent::Outbound {
@@ -363,6 +375,7 @@ impl SessionFoundation {
                 Err(error) => self.cleanup.join("listener", Err(error), false),
             }
         }
+        self.allocators.clear();
         drop(self.origins);
         self.cleanup
             .join("publish origin", self.origin_drivers.publish.await, false);
@@ -393,10 +406,12 @@ impl BoundServer {
         let origins = SessionOrigins { publish, receive };
         let (events, recv) = mpsc::channel(EVENT_CAPACITY);
         let (listener_shutdown, shutdown) = oneshot::channel();
+        let allocators = crate::relay::NearbyAllocators::default();
         let listener_task = tokio::spawn(server::run_listener(
             listener,
             credential,
             origins.clone(),
+            allocators.clone(),
             events.clone(),
             shutdown,
         ));
@@ -406,6 +421,7 @@ impl BoundServer {
                 publish: publish_driver,
                 receive: receive_driver,
             },
+            allocators,
             events,
             recv,
             listener_shutdown: Some(listener_shutdown),
@@ -898,6 +914,8 @@ mod tests {
         let bound = SessionFoundation::bind("127.0.0.1:0".parse().expect("bind")).expect("bound");
         let advertised = bound.advertisement().clone();
         let mut foundation = bound.start("proof".to_owned()).await.expect("started");
+        let allocators = foundation.publish_allocators();
+        assert_eq!(allocators.len(), 0);
         let peer = PeerRecord {
             id: "remote".to_owned(),
             urls: vec![
@@ -911,8 +929,10 @@ mod tests {
             credential: "proof".to_owned(),
         };
         let connecting = foundation.connect(&peer).await.expect("dial");
+        let mut outbound_connected = false;
+        let mut inbound_connected = false;
         tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
+            while !(outbound_connected && inbound_connected) {
                 let event = foundation.recv().await.expect("runtime");
                 let SessionEvent::Transport(update) = event else {
                     panic!("listener stopped");
@@ -920,18 +940,25 @@ mod tests {
                 if matches!(&update.subject, SessionSubject::Peer(id) if id == "remote")
                     && update.state.phase() == TransportPhase::Connected
                 {
-                    break;
+                    outbound_connected = true;
+                }
+                if matches!(&update.subject, SessionSubject::Inbound(_))
+                    && update.state.phase() == TransportPhase::Connected
+                {
+                    inbound_connected = true;
                 }
             }
         })
         .await
         .expect("connected");
+        assert_eq!(allocators.len(), 2);
 
         let disconnected = foundation.disconnect("remote").await.expect("known peer");
         assert_eq!(disconnected.state.phase(), TransportPhase::Disconnected);
         assert!(disconnected.state.generation() > connecting.state.generation());
         assert_eq!(foundation.state("remote"), None);
         foundation.shutdown().await.unwrap();
+        assert_eq!(allocators.len(), 0);
     }
 
     #[tokio::test]

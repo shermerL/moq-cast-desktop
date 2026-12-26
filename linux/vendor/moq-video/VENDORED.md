@@ -91,5 +91,3 @@ AI 修订：gpt-6.3-astra（SDK 0.22 集成、平台生命周期、测试样本�
 AI 修订：gpt-6.3-astra（PipeWire 协商格式夹具与 AV1 分平台验证范围）
 
 AI 修订：gpt-6.3-astra（实际发布首包的编码参数与诊断事件）
-
-AI 修订：gemini-4-neon（本地视频编码负载只读计数 `EncodeStats` 与 `Publication::encode_stats`）

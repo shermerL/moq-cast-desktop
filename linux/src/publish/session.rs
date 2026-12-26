@@ -66,7 +66,7 @@ pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
     route: moq_net::origin::Route,
     #[cfg(target_os = "linux")]
-    bandwidth: Option<moq_net::bandwidth::Allocator>,
+    bandwidth: Option<crate::relay::PublishBandwidth>,
     #[cfg(target_os = "linux")]
     monitor: Option<moq_tokio::connection::Monitor>,
     #[cfg(target_os = "linux")]
@@ -127,6 +127,7 @@ impl Publication {
         &self,
         video: V,
         mut audio_track: moqcast_diagnostics::media::PayloadTrack,
+        audio_bandwidth: Option<crate::relay::AudioBandwidth>,
         audio_failed: impl AsyncFnOnce(String),
     ) -> V::Output {
         local_video::with_audio(video, self.system_audio, || async {
@@ -134,7 +135,7 @@ impl Publication {
             let result = audio::publish(
                 self.route.broadcast().clone(),
                 self.catalog.clone(),
-                self.bandwidth.as_ref(),
+                audio_bandwidth.as_ref(),
             )
             .await;
             drop(audio_track);
@@ -186,8 +187,18 @@ impl Publication {
             };
             options.backend = moq_video::encode::Backend::Auto;
             options.on_demand = true;
-            if let Some(bandwidth) = &self.bandwidth {
-                options.bandwidth = bandwidth.clone();
+            let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth.take() {
+                Some(bandwidth) => {
+                    let (video, audio, bridge) = bandwidth.into_parts();
+                    (Some(video), Some(audio), bridge)
+                }
+                None => (None, None, None),
+            };
+            if let Some(video_bandwidth) = video_bandwidth {
+                options.bandwidth = video_bandwidth.allocator;
+                options.track_observer = video_bandwidth
+                    .track_observer
+                    .map(moq_video::encode::TrackObserver::new);
             }
             let (width, height) = self.video.limit.bounds();
             options.max_size = Some(moq_video::Size::new(width, height));
@@ -203,21 +214,26 @@ impl Publication {
                     self.catalog.clone(),
                     options,
                 )?;
-                let video = driver.run_until(async {
-                    let _ = cancelled.changed().await;
-                });
-                // Keep the capture future out of the nested monitoring and readiness futures.
-                tokio::pin!(video);
-                let video = payload::video(
-                    tracks.video,
-                    tracks.health,
-                    &self.catalog,
-                    publication,
-                    self.monitor.take(),
-                    video,
-                );
-                let video = local_video::run(video, &self.catalog, ready);
-                self.run_tracks(video, tracks.audio, audio_failed).await?;
+                {
+                    let video = driver.run_until(async {
+                        let _ = cancelled.changed().await;
+                    });
+                    // Keep the capture future out of the nested monitoring and readiness futures.
+                    tokio::pin!(video);
+                    let video = payload::video(
+                        tracks.video,
+                        tracks.health,
+                        &self.catalog,
+                        publication,
+                        self.monitor.take(),
+                        video,
+                    );
+                    let video = local_video::run(video, &self.catalog, ready);
+                    let tracks_run =
+                        self.run_tracks(video, tracks.audio, audio_bandwidth, audio_failed);
+                    tokio::pin!(tracks_run);
+                    crate::relay::drive_bridge(bridge, tracks_run).await?;
+                }
                 self.catalog.finish()?;
                 Ok::<(), anyhow::Error>(())
             }

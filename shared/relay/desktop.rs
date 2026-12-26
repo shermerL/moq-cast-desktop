@@ -2,6 +2,12 @@
 include!("lifecycle.rs");
 include!("transport.rs");
 mod bitrate;
+mod nearby_allocators;
+
+#[allow(unused_imports)]
+pub(crate) use bitrate::{AudioBandwidth, PublishBandwidth, drive_bridge};
+#[allow(unused_imports)]
+pub(crate) use nearby_allocators::{AllocatorGuard, NearbyAllocators, NearbyPeers};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum MediaRoute {
