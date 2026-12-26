@@ -14,7 +14,7 @@ use moq_video::{Color, Frame, Size, capture::Source, encode};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::Publication;
-use crate::nearby_quality::{LowerAction, LowerGate, Offer, fit_size};
+use crate::nearby_quality::{LowerAction, LowerGate, Offer, PayloadReaders, fit_size};
 
 mod avc;
 
@@ -111,12 +111,12 @@ impl Candidate<'_> {
     }
 
     /// Reserve a fresh track without changing the original catalog. The owner
-    /// independently confirms actual payload readers of this offer. Drop that
-    /// sender when the last one leaves, even if another viewer is about to join.
+    /// independently confirms actual payload readers of this offer. Clear the
+    /// snapshot on the last departure, even if another viewer is about to join.
     pub(super) fn bind(
         self,
         mut grant: ReadGrant,
-        viewers: watch::Receiver<Option<Offer>>,
+        viewers: watch::Receiver<PayloadReaders>,
     ) -> Result<(Input, Driver)> {
         ensure!(
             grant.share == self.lane.share
@@ -264,7 +264,7 @@ pub(super) struct Driver {
     track: track::Producer,
     authorized: Offer,
     revoked: oneshot::Receiver<()>,
-    viewers: watch::Receiver<Option<Offer>>,
+    viewers: watch::Receiver<PayloadReaders>,
     replaced: oneshot::Receiver<()>,
     hardware: Arc<Mutex<()>>,
     active: watch::Sender<Option<mpsc::Sender<Arc<Frame>>>>,
@@ -299,7 +299,7 @@ impl Driver {
         });
         let viewers = self.viewers.borrow_and_update();
         self.gate
-            .update(Some(&self.authorized), viewers.as_ref().filter(|_| live))
+            .update(Some(&self.authorized), live.then_some(&*viewers))
     }
 
     fn current(&mut self) -> bool {

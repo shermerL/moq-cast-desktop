@@ -59,7 +59,7 @@ impl Screen {
 
     fn grant(&self, candidate: &Candidate<'_>) -> (Owner, ReadGrant, ContentReaders) {
         let (permit, revoked) = oneshot::channel();
-        let (readers, evidence) = watch::channel(None);
+        let (readers, evidence) = watch::channel(PayloadReaders::default());
         let owner = Owner {
             permit,
             readers,
@@ -77,12 +77,16 @@ impl Screen {
 
 struct Owner {
     permit: oneshot::Sender<()>,
-    readers: watch::Sender<Option<Offer>>,
+    readers: watch::Sender<PayloadReaders>,
     reader: broadcast::Consumer,
     offer: Offer,
 }
 
 impl Owner {
+    fn set_readers(&self, offer: Option<Offer>) {
+        self.readers.send_if_modified(|readers| readers.set(offer));
+    }
+
     async fn subscribe(&self, low: &LowerVideo) -> track::Subscriber {
         let video = self
             .reader
@@ -91,7 +95,7 @@ impl Owner {
             .subscribe(None)
             .await
             .unwrap();
-        self.readers.send_replace(Some(self.offer.clone()));
+        self.set_readers(Some(self.offer.clone()));
         video
     }
 }
@@ -180,7 +184,7 @@ async fn access_is_explicit_and_scoped_to_one_offer() {
     assert!(candidate.bind(current, evidence).is_err());
     let candidate = screen.candidate();
     let (owner, grant, evidence) = screen.grant(&candidate);
-    owner.readers.send_replace(Some(owner.offer.clone()));
+    owner.set_readers(Some(owner.offer.clone()));
     drop(owner.readers);
     assert!(candidate.bind(grant, evidence).is_err());
     assert_eq!(screen.catalog.snapshot().video.renditions.len(), 1);
@@ -249,7 +253,7 @@ async fn explicit_open_ended_live_subscriptions_own_capture_even_without_main_or
         .await
         .unwrap();
     // There is a content reader, but it has not requested an open live range.
-    owner.readers.send_replace(Some(owner.offer.clone()));
+    owner.set_readers(Some(owner.offer.clone()));
     tokio::task::yield_now().await;
     assert!(!low.needs_capture(false));
     viewer
@@ -319,12 +323,38 @@ async fn headers_cannot_keep_the_encoder_alive_after_the_last_content_reader_lea
     low.submit_mapped(&mapped(Size::new(1920, 1080), 901_233));
     assert_eq!(writing.recv().await, Some(()));
     drop(viewer);
-    owner.readers.send_replace(None);
+    owner.set_readers(None);
     assert_eq!(low.changed().await, Some(false));
     assert!(!low.needs_capture(false));
     low.finish().await.unwrap();
     assert_eq!(writing.recv().await, None);
     drop(headers);
+}
+
+#[tokio::test]
+async fn rapid_rejoin_cannot_keep_the_old_capture_alive() {
+    let screen = Screen::new(1920, 1080);
+    let candidate = screen.candidate();
+    let (owner, grant, evidence) = screen.grant(&candidate);
+    let mut low = candidate.bind(grant, evidence).unwrap();
+    let _headers = owner
+        .reader
+        .meta(low.name())
+        .unwrap()
+        .subscribe(None)
+        .await
+        .unwrap();
+    let viewer = owner.subscribe(&low).await;
+    assert_eq!(low.changed().await, Some(true));
+
+    // The owner sees both changes before the driver wakes. No new frame arrives.
+    drop(viewer);
+    owner.set_readers(None);
+    owner.set_readers(Some(owner.offer.clone()));
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(2), low.changed()).await;
+    assert_eq!(ended.unwrap(), Some(false));
+    assert!(low.needs_capture(true));
+    low.finish().await.unwrap();
 }
 
 #[tokio::test]
@@ -342,15 +372,15 @@ async fn content_evidence_must_stay_current_and_connected() {
             .subscribe(None)
             .await
             .unwrap();
-        owner.readers.send_replace(Some(old.clone()));
+        owner.set_readers(Some(old.clone()));
         tokio::task::yield_now().await;
         assert!(!low.needs_capture(false));
-        owner.readers.send_replace(Some(owner.offer.clone()));
+        owner.set_readers(Some(owner.offer.clone()));
         assert_eq!(low.changed().await, Some(true));
         if disconnect {
             drop(owner.readers);
         } else {
-            owner.readers.send_replace(Some(old.clone()));
+            owner.set_readers(Some(old.clone()));
         }
         assert_eq!(low.changed().await, Some(false));
         low.finish().await.unwrap();

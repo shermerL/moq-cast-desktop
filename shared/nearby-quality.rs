@@ -43,6 +43,27 @@ impl PartialEq for Offer {
 
 impl Eq for Offer {}
 
+/// One uninterrupted period of confirmed payload demand. A watch channel can
+/// coalesce a last departure and a new arrival into a single live snapshot.
+/// Retain the period identity across overlapping readers, never across a gap.
+#[derive(Default)]
+pub(crate) struct PayloadReaders(Option<Arc<Offer>>);
+
+impl PayloadReaders {
+    /// Use with send_if_modified on first arrival, last departure or replacement.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "no production subscription owner yet")
+    )]
+    pub(crate) fn set(&mut self, offer: Option<Offer>) -> bool {
+        if self.0.as_deref() == offer.as_ref() {
+            return false;
+        }
+        self.0 = offer.map(Arc::new);
+        true
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LowerAction {
     Wait,
@@ -59,10 +80,9 @@ pub(crate) struct LowerGate {
     state: State,
 }
 
-#[derive(PartialEq)]
 enum State {
     Idle,
-    Active,
+    Active(Arc<Offer>),
     Retired,
 }
 
@@ -89,17 +109,21 @@ impl LowerGate {
     pub(crate) fn update(
         &mut self,
         authorized: Option<&Offer>,
-        live: Option<&Offer>,
+        live: Option<&PayloadReaders>,
     ) -> LowerAction {
-        let wanted = authorized == Some(&self.offer) && live == Some(&self.offer);
-        match (&self.state, wanted) {
-            (State::Idle, false) => LowerAction::Wait,
-            (State::Idle, true) => {
-                self.state = State::Active;
+        let period = live
+            .and_then(|readers| readers.0.as_ref())
+            .filter(|offer| offer.as_ref() == &self.offer && authorized == Some(&self.offer));
+        match (&self.state, period) {
+            (State::Idle, None) => LowerAction::Wait,
+            (State::Idle, Some(current)) => {
+                self.state = State::Active(current.clone());
                 LowerAction::Start
             }
-            (State::Active, true) => LowerAction::Keep,
-            (State::Active, false) | (State::Retired, _) => {
+            (State::Active(previous), Some(current)) if Arc::ptr_eq(previous, current) => {
+                LowerAction::Keep
+            }
+            (State::Active(_), _) | (State::Retired, _) => {
                 self.state = State::Retired;
                 LowerAction::Retire
             }
@@ -107,13 +131,13 @@ impl LowerGate {
     }
 
     pub(crate) fn accepts(&self, offer: &Offer) -> bool {
-        self.state == State::Active && self.offer == *offer
+        matches!(self.state, State::Active(_)) && self.offer == *offer
     }
 
     /// A late failure must never tear down a successor. A failed or overloaded
     /// encoder is discarded with its pending input, never retried in place.
     pub(crate) fn retire(&mut self, offer: &Offer) -> bool {
-        if self.offer != *offer || self.state == State::Retired {
+        if self.offer != *offer || matches!(self.state, State::Retired) {
             return false;
         }
         self.state = State::Retired;
@@ -146,40 +170,63 @@ mod tests {
         assert_eq!(lower_size((u32::MAX, 2)), None);
     }
 
+    fn watching(offer: &Offer) -> PayloadReaders {
+        let mut readers = PayloadReaders::default();
+        assert!(readers.set(Some(offer.clone())));
+        readers
+    }
+
+    #[test]
+    fn continuous_readers_share_one_attempt_but_a_gap_always_ends_it() {
+        let mut gate = LowerGate::new((1920, 1080)).unwrap();
+        let offer = gate.offer();
+        let mut readers = watching(&offer);
+        assert_eq!(gate.update(Some(&offer), Some(&readers)), Start);
+        assert!(!readers.set(Some(offer.clone())));
+        assert_eq!(gate.update(Some(&offer), Some(&readers)), Keep);
+        assert!(readers.set(None));
+        assert!(readers.set(Some(offer.clone())));
+        assert_eq!(gate.update(Some(&offer), Some(&readers)), Retire);
+        assert!(!gate.accepts(&offer));
+    }
+
     #[test]
     fn only_matching_permission_and_live_demand_can_start_once() {
         let mut gate = LowerGate::new((1920, 1080)).unwrap();
         let offer = gate.offer();
         let other = LowerGate::new((1920, 1080)).unwrap().offer();
+        let readers = watching(&offer);
         assert_eq!(gate.size(), (1280, 720));
-        assert_eq!(gate.update(None, Some(&offer)), Wait);
+        assert_eq!(gate.update(None, Some(&readers)), Wait);
         assert_eq!(gate.update(Some(&offer), None), Wait);
-        assert_eq!(gate.update(Some(&other), Some(&offer)), Wait);
-        assert_eq!(gate.update(Some(&offer), Some(&other)), Wait);
+        assert_eq!(gate.update(Some(&other), Some(&readers)), Wait);
+        assert_eq!(gate.update(Some(&offer), Some(&watching(&other))), Wait);
         assert!(!gate.accepts(&offer));
-        assert_eq!(gate.update(Some(&offer), Some(&offer)), Start);
-        assert_eq!(gate.update(Some(&offer), Some(&offer)), Keep);
+        assert_eq!(gate.update(Some(&offer), Some(&readers)), Start);
+        assert_eq!(gate.update(Some(&offer), Some(&readers)), Keep);
         assert!(gate.accepts(&offer));
         assert_eq!(gate.update(Some(&offer), None), Retire);
         assert!(!gate.accepts(&offer));
-        assert_eq!(gate.update(Some(&offer), Some(&offer)), Retire);
+        assert_eq!(gate.update(Some(&offer), Some(&readers)), Retire);
     }
 
     #[test]
     fn revocation_and_late_errors_cannot_cross_reentry() {
         let mut old = LowerGate::new((1920, 1080)).unwrap();
         let previous = old.offer();
-        assert_eq!(old.update(Some(&previous), Some(&previous)), Start);
-        assert_eq!(old.update(None, Some(&previous)), Retire);
+        let old_readers = watching(&previous);
+        assert_eq!(old.update(Some(&previous), Some(&old_readers)), Start);
+        assert_eq!(old.update(None, Some(&old_readers)), Retire);
         let mut next = LowerGate::new((1920, 1080)).unwrap();
         let offer = next.offer();
-        assert_eq!(next.update(Some(&previous), Some(&previous)), Wait);
-        assert_eq!(next.update(Some(&offer), Some(&offer)), Start);
+        let readers = watching(&offer);
+        assert_eq!(next.update(Some(&previous), Some(&old_readers)), Wait);
+        assert_eq!(next.update(Some(&offer), Some(&readers)), Start);
         assert!(!next.accepts(&previous));
         assert!(!next.retire(&previous));
         assert!(next.accepts(&offer));
         assert!(next.retire(&offer));
         assert!(!next.accepts(&offer));
-        assert_eq!(next.update(Some(&offer), Some(&offer)), Retire);
+        assert_eq!(next.update(Some(&offer), Some(&readers)), Retire);
     }
 }
