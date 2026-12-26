@@ -23,7 +23,8 @@ async fn check_frame(
     luma: u8,
     first: bool,
 ) {
-    let container::Read::Frame { frame, .. } = reader.read().await.unwrap().unwrap() else {
+    let container::Read::Frame { frame, .. } = complete(reader.read()).await.unwrap().unwrap()
+    else {
         panic!("unexpected discontinuity");
     };
     let timestamp = Timestamp::from_micros(pts).unwrap();
@@ -53,6 +54,7 @@ fn software_worker(size: Size, worker: &mut Worker) -> Result<()> {
         assert_eq!(hardware.backend, encode::Backend::Hardware);
         let mut software = hardware.clone();
         software.backend = encode::Backend::Software;
+        software.frame_drops = encode::FrameDrops::Never;
         let encoder = encode::Encoder::new(&software)?;
         eprintln!("lower {} opened {size}", encoder.name());
         Ok(encoder)
@@ -74,7 +76,8 @@ async fn check_audio(
             pcm.into(),
         ))
         .unwrap();
-    let container::Read::Frame { frame, .. } = reader.read().await.unwrap().unwrap() else {
+    let container::Read::Frame { frame, .. } = complete(reader.read()).await.unwrap().unwrap()
+    else {
         panic!("unexpected audio discontinuity");
     };
     decoder.decode(&frame.payload).unwrap();
@@ -89,13 +92,17 @@ async fn check_audio(
     ignore = "requires the Windows build's OpenH264 feature"
 )]
 async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_catalog() {
-    complete(async {
+    // Debug builds resize and code several QHD pictures on the CPU. Bound
+    // individual reads and lifecycle transitions separately from the whole run.
+    tokio::time::timeout(Duration::from_secs(60), async {
         let (origin, _driver) = origin::Producer::new(Default::default());
         let publication = Publication::prepare(&origin, "screen").unwrap();
         let broadcast = publication.route.broadcast();
         let reader = broadcast.consume();
         let mut main_config = encode::Config::new(FHD.0, FHD.1, screen_frame_rate());
         main_config.backend = encode::Backend::Software;
+        // Both software encoders must emit every picture the test waits for.
+        main_config.frame_drops = encode::FrameDrops::Never;
         main_config.resize = Some(Default::default());
         let mut main = encode::Producer::new(
             broadcast,
@@ -147,13 +154,13 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
 
         let mut low = subscribe(&reader, &input.name, Kind::Video).await;
         owner.confirm_reader();
-        assert!(input.changed().await);
+        assert!(complete(input.changed()).await);
         let first = (39_415, 48);
         input
             .write_mapped(&lane, &mut main, frame(source, first.0, first.1))
             .await
             .unwrap();
-        let config = (&mut input.config).await.unwrap();
+        let config = complete(&mut input.config).await.unwrap();
         assert_eq!(config.framerate, Some(30.0));
         let catalog = publication.catalog.snapshot();
         assert_eq!(catalog.video.renditions.len(), 1);
@@ -173,7 +180,7 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
         }
         check_audio(&mut audio, &mut sound, &mut opus, 20_000).await;
         drop(low);
-        assert_eq!(task.await.unwrap().unwrap(), End::Retired);
+        assert_eq!(complete(task).await.unwrap().unwrap(), End::Retired);
         assert!(lane.hardware.try_lock().is_ok());
 
         // A busy second session must leave the original decoders running.
@@ -187,11 +194,11 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
             assert_eq!(first.timestamp.as_micros().unwrap(), 155_271);
             Err(moq_video::Error::EncoderBusy("first write".into()).into())
         }));
-        assert!(busy.changed().await);
+        assert!(complete(busy.changed()).await);
         busy.write_mapped(&lane, &mut main, frame(source, 155_271, 196))
             .await
             .unwrap();
-        let error = failure.await.unwrap().unwrap_err();
+        let error = complete(failure).await.unwrap().unwrap_err();
         assert!(matches!(
             error.downcast_ref(),
             Some(moq_video::Error::EncoderBusy(_))
@@ -208,21 +215,22 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
         let mut low = subscribe(&reader, &again.name, Kind::Video).await;
         let task = tokio::spawn(driver.run_with(software_worker));
         next_owner.confirm_reader();
-        assert!(again.changed().await);
+        assert!(complete(again.changed()).await);
         again
             .write_mapped(&lane, &mut main, frame(source, 198_562, 224))
             .await
             .unwrap();
-        let mut fresh = software_decoder(&(&mut again.config).await.unwrap());
+        let mut fresh = software_decoder(&complete(&mut again.config).await.unwrap());
         check_frame(&mut low, &mut fresh, HD.into(), 198_562, 224, true).await;
         again.finish();
-        assert_eq!(task.await.unwrap().unwrap(), End::Finished);
-        assert!(low.read().await.unwrap().is_none());
+        assert_eq!(complete(task).await.unwrap().unwrap(), End::Finished);
+        assert!(complete(low.read()).await.unwrap().is_none());
         let _video = main.finish().await.unwrap();
         let _audio = audio.finish().unwrap();
         publication.finish().unwrap();
     })
-    .await;
+    .await
+    .expect("software codec round trip timed out");
 }
 
 // This uses generated I420 surfaces only. A real WGC texture and adapter
