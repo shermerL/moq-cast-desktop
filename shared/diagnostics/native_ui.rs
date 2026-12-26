@@ -413,9 +413,9 @@ fn health_signal_text(
 
 pub(crate) fn overload_advice_copy(chinese: bool) -> &'static str {
     if chinese {
-        "检测到本机编码负载持续偏高。下次共享时可在设置中尝试 720p 分辨率。"
+        "本机编码负载持续偏高。下次共享前，可尝试将「最大分辨率」设为 720p。"
     } else {
-        "Local encoding load is sustained high. For your next share, consider trying 720p."
+        "Encoding load remains high. Try setting Max resolution to 720p before your next share."
     }
 }
 
@@ -858,8 +858,8 @@ mod format_recovery_tests {
         assert!(health_1080.suggest_720p_next_share);
 
         for (chinese, expected) in [
-            (true, overload_advice_copy(true)),
-            (false, overload_advice_copy(false)),
+            (true, "「最大分辨率」设为 720p"),
+            (false, "Max resolution to 720p"),
         ] {
             let mut out = egui::Context::default().run_ui(Default::default(), |root| {
                 egui::CentralPanel::default().show(root, |ui| {
