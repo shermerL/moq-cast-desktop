@@ -65,3 +65,31 @@ pub(super) async fn video<F: Future>(
         }
     }
 }
+
+#[cfg(target_os = "macos")]
+pub(super) async fn audio<F: Future>(
+    mut track: PayloadTrack,
+    catalog: &Producer,
+    mut publication: moq_audio::encode::Publication,
+    driver: F,
+) -> F::Output {
+    let mut driver = std::pin::pin!(driver);
+    loop {
+        if matches!(
+            publication.state().status(),
+            moq_audio::encode::Status::Live
+        ) {
+            bind_audio(&mut track, catalog);
+        } else {
+            track.idle();
+        }
+        tokio::select! {
+            biased;
+            result = &mut driver => return result,
+            change = publication.changed() => if change.is_none() {
+                track.idle();
+                return driver.await;
+            }
+        }
+    }
+}

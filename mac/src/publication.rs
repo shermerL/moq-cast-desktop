@@ -459,54 +459,45 @@ impl Publication {
                     tracing::info!(codec = "Opus", "system audio publication requested");
                     let audio = async {
                         let input = moq_audio::capture::Producer::open(capture).await?;
-                        let mut reader = input.consume();
-                        let clock = audio_catalog.clock();
-                        let mut options = moq_audio::encode::Options::default();
-                        options.config.codec = moq_audio::encode::Codec::Opus;
-                        options.config.sample_rate = 48_000;
-                        options.config.layout = moq_audio::Layout::Stereo;
-                        options.clock = Some(moq_audio::encode::Clock::Host);
-                        let mut producer = moq_audio::encode::Producer::new(
-                            &audio_broadcast,
-                            audio_catalog.clone(),
-                            reader.input().clone(),
-                            &options,
-                        )?;
-                        let _audio_budget = audio_bandwidth
-                            .as_ref()
-                            .map(|budget| budget.reserve(producer.demand(), producer.bitrate()));
-                        let mut audio_track = tracks.audio;
-                        payload::bind_audio(&mut audio_track, &audio_catalog);
-                        let mut demand = producer.demand();
-                        let encode = async {
-                            loop {
-                                let samples = tokio::select! {
-                                    biased;
-                                    () = wait_audio_track_closed(&mut demand) => return Ok(()),
-                                    samples = reader.read() => samples?,
-                                };
-                                if samples.gap {
-                                    producer.reanchor();
+                        match select_audio_driver(audio_bandwidth) {
+                            AudioDriverPlan::SdkCapture { bandwidth } => {
+                                let mut options = moq_audio::encode::Capture::new(input.consume());
+                                // The SDK capture driver reserves the actual Opus rate once it opens.
+                                if let Some(bandwidth) = bandwidth {
+                                    options.encode.bandwidth = bandwidth;
                                 }
-                                if samples.data.is_empty() {
-                                    continue;
+                                options.encode.config.codec = moq_audio::encode::Codec::Opus;
+                                options.encode.config.sample_rate = 48_000;
+                                options.encode.config.layout = moq_audio::Layout::Stereo;
+                                let (publication, driver) = moq_audio::encode::publish_capture(
+                                    audio_broadcast,
+                                    audio_catalog.clone(),
+                                    options,
+                                )?;
+                                tokio::select! {
+                                    result = input.run() => result,
+                                    result = payload::audio(
+                                        tracks.audio,
+                                        &audio_catalog,
+                                        publication,
+                                        driver.run(),
+                                    ) => result,
                                 }
-                                let timestamp = audio_timestamp(&clock, samples.captured);
-                                let mut bytes = Vec::with_capacity(std::mem::size_of_val(
-                                    samples.data.as_ref(),
-                                ));
-                                for sample in samples.data.as_ref() {
-                                    bytes.extend_from_slice(&sample.to_le_bytes());
-                                }
-                                producer.write(&moq_audio::Frame::new(timestamp, bytes.into()))?;
                             }
-                        };
-                        let result = tokio::select! {
-                            result = input.run() => result,
-                            result = encode => result,
-                        };
-                        drop(audio_track);
-                        result
+                            AudioDriverPlan::NearbyAdaptive(registrar) => {
+                                let reader = input.consume();
+                                tokio::select! {
+                                    result = input.run() => result,
+                                    result = drive_nearby_audio(
+                                        reader,
+                                        &audio_broadcast,
+                                        &audio_catalog,
+                                        registrar,
+                                        tracks.audio,
+                                    ) => result,
+                                }
+                            }
+                        }
                     };
                     audio.await.map_err(|error| {
                         tracing::warn!(%error, "system audio publication ended");
@@ -526,8 +517,144 @@ impl Publication {
     }
 }
 
-async fn wait_audio_track_closed(demand: &mut moq_net::track::Demand) {
-    while demand.wanted_changed().await.is_ok() {}
+enum AudioDriverPlan {
+    SdkCapture {
+        bandwidth: Option<moq_net::bandwidth::Allocator>,
+    },
+    NearbyAdaptive(crate::relay::NearbyAudioRegistrar),
+}
+
+fn select_audio_driver(audio_bandwidth: Option<crate::relay::AudioBandwidth>) -> AudioDriverPlan {
+    match audio_bandwidth {
+        Some(crate::relay::AudioBandwidth::Nearby(registrar)) => {
+            AudioDriverPlan::NearbyAdaptive(registrar)
+        }
+        Some(crate::relay::AudioBandwidth::Relay(allocator)) => AudioDriverPlan::SdkCapture {
+            bandwidth: Some(allocator),
+        },
+        None => AudioDriverPlan::SdkCapture { bandwidth: None },
+    }
+}
+
+struct CapturedAudioChunk {
+    gap: bool,
+    captured: moq_net::clock::Instant,
+    data: Vec<f32>,
+}
+
+trait AudioSampleSource {
+    fn input(&self) -> moq_audio::encode::Input;
+    fn read(
+        &mut self,
+    ) -> impl std::future::Future<Output = Result<CapturedAudioChunk, moq_audio::Error>> + Send;
+}
+
+impl AudioSampleSource for moq_audio::capture::Consumer {
+    fn input(&self) -> moq_audio::encode::Input {
+        self.input().clone()
+    }
+
+    async fn read(&mut self) -> Result<CapturedAudioChunk, moq_audio::Error> {
+        let samples = moq_audio::capture::Consumer::read(self).await?;
+        Ok(CapturedAudioChunk {
+            gap: samples.gap,
+            captured: samples.captured,
+            data: samples.data.as_ref().to_vec(),
+        })
+    }
+}
+
+trait AudioPayloadSink: Send {
+    fn bind(&mut self, catalog: &moq_mux::catalog::Producer);
+    fn idle(&mut self);
+}
+
+impl AudioPayloadSink for moqcast_diagnostics::media::PayloadTrack {
+    fn bind(&mut self, catalog: &moq_mux::catalog::Producer) {
+        payload::bind_audio(self, catalog);
+    }
+
+    fn idle(&mut self) {
+        moqcast_diagnostics::media::PayloadTrack::idle(self);
+    }
+}
+
+/// Drive macOS system audio for opted-in Nearby adaptive H.264 shares while keeping
+/// encoding and payload diagnostics strictly on-demand (zero Opus encoding without listeners).
+async fn drive_nearby_audio<S: AudioSampleSource, P: AudioPayloadSink>(
+    mut reader: S,
+    audio_broadcast: &moq_net::broadcast::Producer,
+    audio_catalog: &moq_mux::catalog::Producer,
+    registrar: crate::relay::NearbyAudioRegistrar,
+    mut audio_track: P,
+) -> Result<(), moq_audio::Error> {
+    let clock = audio_catalog.clock();
+    let mut options = moq_audio::encode::Options::default();
+    options.config.codec = moq_audio::encode::Codec::Opus;
+    options.config.sample_rate = 48_000;
+    options.config.layout = moq_audio::Layout::Stereo;
+    options.clock = Some(moq_audio::encode::Clock::Host);
+    let mut producer = moq_audio::encode::Producer::new(
+        audio_broadcast,
+        audio_catalog.clone(),
+        reader.input(),
+        &options,
+    )?;
+    let _audio_budget = crate::relay::AudioBandwidth::Nearby(registrar)
+        .reserve(producer.demand(), producer.bitrate());
+    let mut demand = producer.demand();
+    let mut live = false;
+    audio_track.idle();
+
+    let result = loop {
+        tokio::select! {
+            biased;
+            changed = demand.wanted_changed() => match changed {
+                Ok(true) => {
+                    if !live {
+                        live = true;
+                        producer.reanchor();
+                        audio_track.bind(audio_catalog);
+                    }
+                }
+                Ok(false) => {
+                    if live {
+                        live = false;
+                        audio_track.idle();
+                        if let Err(error) = producer.discontinuity() {
+                            break Err(error);
+                        }
+                    }
+                }
+                Err(_) => break Ok(()),
+            },
+            samples = reader.read() => {
+                let samples = match samples {
+                    Ok(samples) => samples,
+                    Err(error) => break Err(error),
+                };
+                if !live {
+                    continue;
+                }
+                if samples.gap {
+                    producer.reanchor();
+                }
+                if samples.data.is_empty() {
+                    continue;
+                }
+                let timestamp = audio_timestamp(&clock, samples.captured);
+                let mut bytes = Vec::with_capacity(std::mem::size_of_val(samples.data.as_slice()));
+                for sample in &samples.data {
+                    bytes.extend_from_slice(&sample.to_le_bytes());
+                }
+                if let Err(error) = producer.write(&moq_audio::Frame::new(timestamp, bytes.into())) {
+                    break Err(error);
+                }
+            }
+        }
+    };
+    audio_track.idle();
+    result
 }
 
 fn audio_timestamp(
@@ -1074,6 +1201,176 @@ mod tests {
         let _new = media::Session::publish(10, media::Source::Window, false);
         assert!(media::publication().unwrap().awaiting_backend());
         assert_eq!(media::publication().unwrap().published_size, None);
+        Ok(())
+    }
+
+    struct ChannelAudioSource {
+        input: moq_audio::encode::Input,
+        rx: tokio::sync::mpsc::UnboundedReceiver<CapturedAudioChunk>,
+    }
+
+    impl AudioSampleSource for ChannelAudioSource {
+        fn input(&self) -> moq_audio::encode::Input {
+            self.input.clone()
+        }
+
+        async fn read(&mut self) -> Result<CapturedAudioChunk, moq_audio::Error> {
+            self.rx
+                .recv()
+                .await
+                .ok_or_else(|| moq_audio::Error::Device("test audio source ended".into()))
+        }
+    }
+
+    #[test]
+    fn audio_driver_selection_keeps_sdk_capture_for_default_and_relay() {
+        assert!(matches!(
+            select_audio_driver(None),
+            AudioDriverPlan::SdkCapture { bandwidth: None }
+        ));
+        let relay_alloc = moq_net::bandwidth::Allocator::unlimited();
+        assert!(matches!(
+            select_audio_driver(Some(crate::relay::AudioBandwidth::Relay(relay_alloc))),
+            AudioDriverPlan::SdkCapture { bandwidth: Some(_) }
+        ));
+        let (_, audio_bw, _) =
+            crate::relay::PublishBandwidth::nearby_for_test(crate::relay::NearbyPeers::empty())
+                .into_parts();
+        assert!(matches!(
+            select_audio_driver(Some(audio_bw)),
+            AudioDriverPlan::NearbyAdaptive(_)
+        ));
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingPayloadSink {
+        transitions: std::sync::Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl AudioPayloadSink for RecordingPayloadSink {
+        fn bind(&mut self, _catalog: &moq_mux::catalog::Producer) {
+            self.transitions.lock().unwrap().push(true);
+        }
+
+        fn idle(&mut self) {
+            self.transitions.lock().unwrap().push(false);
+        }
+    }
+
+    #[tokio::test]
+    async fn nearby_audio_encodes_and_binds_payload_only_while_subscribed() -> anyhow::Result<()> {
+        use std::time::Duration;
+
+        let payload_sink = RecordingPayloadSink::default();
+        let transitions = payload_sink.transitions.clone();
+        let mut broadcast = moq_net::broadcast::Info::new().produce();
+        let consumer = broadcast.consume();
+        let clock = moq_mux::Clock::new();
+        let catalog = moq_mux::catalog::Producer::new(
+            &mut broadcast,
+            moq_mux::catalog::Config::default().with_clock(clock),
+        )?;
+        let (_, audio_bw, _bridge) =
+            crate::relay::PublishBandwidth::nearby_for_test(crate::relay::NearbyPeers::empty())
+                .into_parts();
+        let crate::relay::AudioBandwidth::Nearby(registrar) = audio_bw else {
+            panic!("expected nearby audio bandwidth");
+        };
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut input = moq_audio::encode::Input::default();
+        input.sample_rate = 48_000;
+        input.layout = moq_audio::Layout::Stereo;
+        input.format = moq_audio::Format::F32;
+        let source = ChannelAudioSource { input, rx };
+        let audio_task = tokio::spawn({
+            let broadcast = broadcast.clone();
+            let catalog = catalog.clone();
+            async move {
+                drive_nearby_audio(source, &broadcast, &catalog, registrar, payload_sink).await
+            }
+        });
+
+        let send_chunks = |count: usize, base: moq_net::clock::Instant| {
+            for i in 0..count {
+                tx.send(CapturedAudioChunk {
+                    gap: false,
+                    captured: base.saturating_add(Duration::from_millis(20 * i as u64)),
+                    data: vec![0.05_f32; 960 * 2],
+                })
+                .unwrap();
+            }
+        };
+
+        let track_key = loop {
+            if let Some(key) = catalog.snapshot().audio.renditions.keys().next().cloned() {
+                break key;
+            }
+            tokio::task::yield_now().await;
+        };
+
+        // Phase 1: no listener, samples flowing -> zero Opus packets encoded, payload stays idle.
+        let t0 = moq_net::clock::Instant::now();
+        send_chunks(6, t0);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let idle_sent = catalog.sent(&track_key).unwrap();
+        assert_eq!(idle_sent.frames, 0, "unsubscribed audio must not encode");
+        assert_eq!(idle_sent.bytes, 0);
+        assert_eq!(*transitions.lock().unwrap(), vec![false]);
+
+        // Phase 2: first subscription -> encoding starts, packets flow, payload binds live.
+        let sub1 = consumer.track(&track_key).unwrap().subscribe(None).await?;
+        let t1 = t0.saturating_add(Duration::from_millis(200));
+        send_chunks(6, t1);
+        let after_sub1 = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = catalog.sent(&track_key).unwrap();
+                if sent.frames > 0 {
+                    break sent;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(after_sub1.bytes > 0);
+        assert_eq!(*transitions.lock().unwrap(), vec![false, true]);
+
+        // Phase 3: last listener unsubscribes while samples keep flowing -> encoding stops, payload idles.
+        drop(sub1);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let frozen_frames = catalog.sent(&track_key).unwrap().frames;
+        let t2 = t1.saturating_add(Duration::from_millis(200));
+        send_chunks(6, t2);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(
+            catalog.sent(&track_key).unwrap().frames,
+            frozen_frames,
+            "encoding must stop after last listener disconnects"
+        );
+        assert_eq!(*transitions.lock().unwrap(), vec![false, true, false]);
+
+        // Phase 4: rejoin -> encoding resumes cleanly on a fresh anchor, payload binds live again.
+        let sub2 = consumer.track(&track_key).unwrap().subscribe(None).await?;
+        let t3 = t2.saturating_add(Duration::from_millis(200));
+        send_chunks(6, t3);
+        let after_rejoin = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let sent = catalog.sent(&track_key).unwrap();
+                if sent.frames > frozen_frames {
+                    break sent;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert!(after_rejoin.frames > frozen_frames);
+        assert_eq!(*transitions.lock().unwrap(), vec![false, true, false, true]);
+
+        drop(sub2);
+        drop(tx);
+        drop(broadcast);
+        let _ = tokio::time::timeout(Duration::from_secs(2), audio_task).await?;
+        assert_eq!(transitions.lock().unwrap().last().copied(), Some(false));
         Ok(())
     }
 }

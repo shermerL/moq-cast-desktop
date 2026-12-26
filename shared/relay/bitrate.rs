@@ -132,6 +132,12 @@ impl NearbyBandwidth {
 }
 
 impl PublishBandwidth {
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn nearby_for_test(peers: NearbyPeers) -> Self {
+        Self::Nearby(NearbyBandwidth::new(peers))
+    }
+
     #[allow(dead_code)]
     pub(crate) fn into_parts(self) -> (VideoBandwidth, AudioBandwidth, Option<NearbyBridge>) {
         match self {
@@ -301,10 +307,13 @@ fn rebuild_reservations(
     }
     if let Some((demand, ceiling)) = video_track {
         let reservation = lowest.reserve(demand, *ceiling);
-        let rate = reservation.rate();
-        *video_grant = Some(reservation.consume());
+        let consumer = reservation.consume();
+        // Seed and follow the same fresh consumer from an explicit unknown (`None`) state.
+        // Its first `changed().await` immediately emits any known estimate, while an estimate
+        // cleared to `None` before that poll cannot leave a stale prior rate in `video_bridge`.
+        let _ = video_bridge.set(None);
+        *video_grant = Some(consumer);
         *video_reservation = Some(reservation);
-        let _ = video_bridge.set(rate);
     } else {
         let _ = video_bridge.set(None);
     }
@@ -854,6 +863,144 @@ mod tests {
             audio,
             route,
         ));
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rebuild_does_not_retain_stale_rate_when_estimate_clears_before_first_poll() {
+        let (origin, origin_driver) = moq_net::origin::Producer::new(Default::default());
+        let origin_task = tokio::spawn(async move {
+            let _ = moq_net::clock::run(origin_driver).await;
+        });
+        let route = origin.route("screen", Default::default()).unwrap();
+        let broadcast = route.broadcast().clone();
+        let video = broadcast
+            .create_track("0.avc3", moq_net::track::Info::default().with_priority(60))
+            .unwrap();
+        route.announce().unwrap();
+
+        let peer = MemoryPeer::connect(&origin, Some(2_000_000), true).await;
+        let remote = peer.open_broadcast("screen").await;
+        let _video_sub = MemoryPeer::subscribe_track(&remote, "0.avc3").await;
+
+        let video_bridge = Producer::new();
+        let bridge_claim =
+            Allocator::new(video_bridge.consume()).reserve(&video.demand(), bps(4_000_000));
+        let _ = video_bridge.set(Some(bps(2_000_000)));
+        assert_eq!(bridge_claim.rate(), Some(bps(2_000_000)));
+
+        let mut audio_res = None;
+        let mut video_res = None;
+        let mut video_grant = None;
+        let conns = vec![peer.allocator.clone()];
+        let video_track = Some((video.demand(), bps(4_000_000)));
+        rebuild_reservations(
+            &conns,
+            &video_track,
+            &None,
+            &mut audio_res,
+            &mut video_res,
+            &mut video_grant,
+            &video_bridge,
+        );
+
+        // Estimate clears right after rebuild and before the fresh consumer is first polled.
+        let _ = peer.estimate.set(None);
+        assert_eq!(
+            bridge_claim.rate(),
+            None,
+            "rebuild must not leave a stale prior rate when the estimate clears before first poll"
+        );
+        // Once a fresh estimate arrives later, the same consumer still observes and emits it.
+        let _ = peer.estimate.set(Some(bps(1_500_000)));
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            video_grant.as_mut().unwrap().changed(),
+        )
+        .await
+        .expect("fresh estimate must wake rebuilt consumer")
+        .unwrap();
+        assert_eq!(next, Some(bps(1_500_000)));
+
+        drop((
+            bridge_claim,
+            video_grant,
+            video_res,
+            audio_res,
+            _video_sub,
+            remote,
+            peer,
+            video,
+            route,
+        ));
+        origin_task.abort();
+    }
+
+    #[tokio::test]
+    async fn drive_bridge_releases_estimate_demand_on_cancel_and_normal_completion() {
+        let (origin, origin_driver) = moq_net::origin::Producer::new(Default::default());
+        let origin_task = tokio::spawn(async move {
+            let _ = moq_net::clock::run(origin_driver).await;
+        });
+        let route = origin.route("screen", Default::default()).unwrap();
+        let broadcast = route.broadcast().clone();
+        let video = broadcast
+            .create_track("0.avc3", moq_net::track::Info::default().with_priority(60))
+            .unwrap();
+        route.announce().unwrap();
+
+        let peer = MemoryPeer::connect(&origin, Some(2_000_000), true).await;
+        let remote = peer.open_broadcast("screen").await;
+        let _video_sub = MemoryPeer::subscribe_track(&remote, "0.avc3").await;
+
+        // Case 1: dropping `drive_bridge` while inner work is Pending releases estimate demand.
+        {
+            let allocators = NearbyAllocators::default();
+            let _guard = allocators.insert_outbound("peer".into(), 1, peer.allocator.clone());
+            let (video_bw, _audio_bw, bridge) =
+                PublishBandwidth::Nearby(NearbyBandwidth::new(allocators.subscribe())).into_parts();
+            let video_tx = video_bw.track_observer.unwrap();
+            let claim = video_bw.allocator.reserve(&video.demand(), bps(4_000_000));
+            let mut observed = claim.consume();
+            video_tx.send_replace(Some((video.demand(), bps(4_000_000))));
+
+            let mut driven = Box::pin(drive_bridge(bridge, std::future::pending::<()>()));
+            tokio::select! {
+                _ = &mut driven => unreachable!("pending work never completes"),
+                _ = wait_rate(&mut observed, Some(bps(2_000_000))) => {}
+            }
+            assert!(peer.estimate.demand().wanted());
+            drop(driven);
+            assert!(
+                !peer.estimate.demand().wanted(),
+                "cancelling drive_bridge must immediately release estimate demand"
+            );
+        }
+
+        // Case 2: normal completion of inner work inside `drive_bridge` releases estimate demand.
+        {
+            let allocators = NearbyAllocators::default();
+            let _guard = allocators.insert_outbound("peer".into(), 2, peer.allocator.clone());
+            let (video_bw, _audio_bw, bridge) =
+                PublishBandwidth::Nearby(NearbyBandwidth::new(allocators.subscribe())).into_parts();
+            let video_tx = video_bw.track_observer.unwrap();
+            let claim = video_bw.allocator.reserve(&video.demand(), bps(4_000_000));
+            let mut observed = claim.consume();
+            video_tx.send_replace(Some((video.demand(), bps(4_000_000))));
+
+            let output = drive_bridge(bridge, async move {
+                wait_rate(&mut observed, Some(bps(2_000_000))).await;
+                42u32
+            })
+            .await;
+            assert_eq!(output, 42);
+            assert!(
+                !peer.estimate.demand().wanted(),
+                "normal completion of drive_bridge must release estimate demand"
+            );
+        }
+
+        drop((_video_sub, remote, peer, video, route));
         origin_task.abort();
     }
 }

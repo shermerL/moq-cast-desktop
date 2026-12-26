@@ -20,7 +20,7 @@ pub(crate) use nearby_allocators::{NearbyAllocators, NearbyPeers};
 mod bitrate;
 
 #[cfg(feature = "publish")]
-pub(crate) use bitrate::{PublishBandwidth, drive_bridge};
+pub(crate) use bitrate::{AudioBandwidth, NearbyAudioRegistrar, PublishBandwidth, drive_bridge};
 
 #[cfg(feature = "app")]
 #[path = "../../shared/relay/remember.rs"]
