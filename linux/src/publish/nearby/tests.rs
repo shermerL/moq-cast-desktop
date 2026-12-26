@@ -145,7 +145,7 @@ async fn subscribe(
     assert_eq!(current.size, (1280, 720));
     access
         .confirmed
-        .send(Some((current.share, current.offer)))
+        .send(Some((current.share, current.offer.clone())))
         .unwrap();
     let name = access
         .current
@@ -158,6 +158,7 @@ async fn subscribe(
         .clone()
         .unwrap();
     let subscriber = screen.track(&name).unwrap().subscribe(None).await.unwrap();
+    access.payload_readers.send(Some(current.offer)).unwrap();
     (name, subscriber)
 }
 
@@ -168,6 +169,57 @@ async fn lower_decoder(access: &mut Access) -> decode::Decoder {
         .await
         .unwrap();
     decoder(candidate.as_ref().unwrap().config.as_ref().unwrap(), LOW)
+}
+
+#[tokio::test]
+async fn metadata_cannot_keep_the_lower_encoder_after_payload_readers_leave() {
+    let (origin, _driver) = origin::Producer::new(Default::default());
+    let (route, catalog) = publication(&origin);
+    let screen = route.broadcast().consume();
+    let (mut control, mut access) = Control::new();
+    let (feed, mut input) = watch::channel(None);
+    let mut workers = Workers::new();
+    let mut config = Format::new(MAIN, None).main((1920, 1080)).unwrap();
+    config.backend = encode::Backend::Software;
+    let mut lower = Lower {
+        broadcast: route.broadcast(),
+        share: route.identity(),
+        main: "original",
+        clock: catalog.clock(),
+        config,
+        feed: &feed,
+        workers: &mut workers,
+    };
+    let viewer = async {
+        let (name, payload) = subscribe(&mut access, &screen).await;
+        let headers = screen.meta(&name).unwrap().subscribe(None).await.unwrap();
+        input.wait_for(Option::is_some).await.unwrap();
+        let old = access.payload_readers.borrow().clone().unwrap();
+        drop(payload);
+        access.payload_readers.send(None).unwrap();
+        // Keep the metadata subscription alive, without sending any frames.
+        input.wait_for(Option::is_none).await.unwrap();
+        let (next, second) = subscribe(&mut access, &screen).await;
+        assert_ne!(name, next);
+        drop(headers);
+
+        // Even real SDK subscriptions cannot keep a stale or closed signal alive.
+        input.wait_for(Option::is_some).await.unwrap();
+        access.payload_readers.send(Some(old)).unwrap();
+        input.wait_for(Option::is_none).await.unwrap();
+        let (_, third) = subscribe(&mut access, &screen).await;
+        input.wait_for(Option::is_some).await.unwrap();
+        drop(access.payload_readers);
+        input.wait_for(Option::is_none).await.unwrap();
+        assert!(access.current.borrow().is_none());
+        drop((second, third));
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(lower.run(&mut control), viewer);
+    })
+    .await
+    .unwrap();
+    assert!(workers.is_empty());
 }
 
 #[tokio::test]
@@ -280,13 +332,15 @@ async fn exercise() {
         assert!(root.include.is_empty());
         assert!(opened.is_empty());
 
-        // Keep an unfinished group alive. It is demand, but not a live subscription.
+        // Keep an unfinished group and delay the owner's update. Losing the
+        // SDK live range alone must still retire the encoder.
         drop(low);
         access
             .current
             .wait_for(|c| c.as_ref().is_some_and(|c| c.offer != first.offer))
             .await
             .unwrap();
+        access.payload_readers.send(None).unwrap();
         drop(low_group);
         assert!(opened.is_empty());
         frames.send(picture(SOURCE, 91_025, 172)).await.unwrap();

@@ -22,6 +22,9 @@ use crate::nearby_quality::{LowerAction, LowerGate, Offer};
 pub(crate) struct Access {
     pub(crate) current: watch::Receiver<Option<Candidate>>,
     pub(crate) confirmed: watch::Sender<Option<(Identity, Offer)>>,
+    /// The subscription owner sends Some(offer) on the first live payload
+    /// reader and None on the last exit. Never count headers, intent or bandwidth.
+    pub(crate) payload_readers: watch::Sender<Option<Offer>>,
 }
 
 #[derive(Clone)]
@@ -43,17 +46,24 @@ pub(crate) struct Candidate {
 pub(in crate::publish) struct Control {
     current: watch::Sender<Option<Candidate>>,
     confirmed: watch::Receiver<Option<(Identity, Offer)>>,
+    payload_readers: watch::Receiver<Option<Offer>>,
 }
 
 impl Control {
     pub(in crate::publish) fn new() -> (Self, Access) {
         let (current, offered) = watch::channel(None);
         let (approve, confirmed) = watch::channel(None);
+        let (readers, payload_readers) = watch::channel(None);
         (
-            Self { current, confirmed },
+            Self {
+                current,
+                confirmed,
+                payload_readers,
+            },
             Access {
                 current: offered,
                 confirmed: approve,
+                payload_readers: readers,
             },
         )
     }
@@ -105,6 +115,7 @@ pub(super) async fn drain(workers: &mut Workers) {
     }
 }
 
+/// Demand::wanted also counts queries, fetches and outstanding group readers.
 fn live(track: &track::Producer) -> bool {
     track.subscription().is_some_and(|subscription| {
         subscription
@@ -114,10 +125,8 @@ fn live(track: &track::Producer) -> bool {
     })
 }
 
-/// Wait for an actual subscription. Demand::wanted also counts queries,
-/// fetches and outstanding group readers, even after the last viewer left.
-async fn until_live(track: &mut track::Producer, wanted: bool) -> moq_net::Result<()> {
-    while live(track) != wanted {
+async fn until_idle(track: &mut track::Producer) -> moq_net::Result<()> {
+    while live(track) {
         track.subscription_changed().await?;
     }
     Ok(())
@@ -138,7 +147,10 @@ impl Lower<'_> {
         let main_size = (self.config.width, self.config.height);
         while let Some(mut gate) = LowerGate::new(main_size) {
             drain(self.workers).await;
-            if control.current.is_closed() || control.confirmed.has_changed().is_err() {
+            if control.current.is_closed()
+                || control.confirmed.has_changed().is_err()
+                || control.payload_readers.has_changed().is_err()
+            {
                 return;
             }
             let offer = gate.offer();
@@ -167,6 +179,7 @@ impl Lower<'_> {
                 tokio::select! {
                     _ = control.current.closed() => return,
                     changed = control.confirmed.changed() => if changed.is_err() { return; },
+                    changed = control.payload_readers.changed() => if changed.is_err() { return; },
                 }
             }
 
@@ -177,7 +190,13 @@ impl Lower<'_> {
                 biased;
                 _ = control.current.closed() => return,
                 _ = control.confirmed.changed() => Ok(()),
-                result = self.serve(&mut gate, &mut candidate, &control.current, &approved) => result,
+                result = self.serve(
+                    &mut gate,
+                    &mut candidate,
+                    &control.current,
+                    &approved,
+                    &mut control.payload_readers,
+                ) => result,
             };
             gate.retire(&offer);
             if let Err(error) = result {
@@ -192,6 +211,7 @@ impl Lower<'_> {
         candidate: &mut Candidate,
         current: &watch::Sender<Option<Candidate>>,
         approved: &watch::Receiver<Option<(Identity, Offer)>>,
+        readers: &mut watch::Receiver<Option<Offer>>,
     ) -> Result<()> {
         let name = self.broadcast.unique_name(".avc3");
         let request = self
@@ -205,45 +225,55 @@ impl Lower<'_> {
             &mut local,
             catalog::Config::default().with_clock(self.clock.clone()),
         )?;
-        let mut track = request.accept(catalog.track_info(hang::catalog::PRIORITY.video));
+        let track = request.accept(catalog.track_info(hang::catalog::PRIORITY.video));
         candidate.track = Some(name);
         current.send_replace(Some(candidate.clone()));
-        until_live(&mut track, true).await?;
-        let admission = |gate: &mut LowerGate| {
+        // Metadata subscriptions can create exactly the same Live aggregate
+        // as payload subscriptions, and keep it alive after the last viewer.
+        let admission = |gate: &mut LowerGate, readers: &watch::Receiver<Option<Offer>>| {
             let confirmation = approved.borrow();
             let permission = confirmation
                 .as_ref()
                 .filter(|(share, _)| *share == candidate.share && !confirmation.has_changed())
                 .map(|(_, offer)| offer);
-            let demand = live(&track).then_some(&candidate.offer);
+            let evidence = readers.borrow();
+            let demand = evidence
+                .as_ref()
+                .filter(|_| matches!(readers.has_changed(), Ok(false)) && live(&track));
             gate.update(permission, demand)
         };
-        if admission(gate) != LowerAction::Start {
-            return Ok(());
+        let mut subscriber = track.clone();
+        while admission(gate, readers) != LowerAction::Start {
+            tokio::select! {
+                changed = readers.changed() => if changed.is_err() { return Ok(()); },
+                changed = subscriber.subscription_changed() => { changed?; },
+            }
         }
         let mut config = self.config.clone();
         (config.width, config.height) = gate.size();
         config.resize = Some(Default::default());
-        let mut subscriber = track.clone();
         let overflow = Arc::new(Notify::new());
         let (frames, input) = mpsc::channel(1);
         let (encoded, mut output) = mpsc::channel(1);
         let encoder = config.clone();
         let permission = approved.clone();
+        let active = readers.clone();
         self.workers
-            .spawn_blocking(move || encode_frames(&encoder, &permission, input, encoded));
+            .spawn_blocking(move || encode_frames(&encoder, &permission, &active, input, encoded));
         let mut publisher = None;
         loop {
             let packet = tokio::select! {
                 biased;
-                result = until_live(&mut subscriber, false) => return Ok(result?),
+                // A rapid exit and reentry must also retire this generation.
+                _ = readers.changed() => return Ok(()),
+                result = until_idle(&mut subscriber) => return Ok(result?),
                 _ = overflow.notified() => anyhow::bail!("lower video input is full"),
                 message = output.recv() => match message {
                     Some(message) => message,
                     None => return Ok(()),
                 },
             };
-            if admission(gate) != LowerAction::Keep || !gate.accepts(&candidate.offer) {
+            if admission(gate, readers) != LowerAction::Keep || !gate.accepts(&candidate.offer) {
                 return Ok(());
             }
             let Packet::Frame(packet) = packet else {
@@ -298,12 +328,17 @@ enum Packet {
 fn encode_frames(
     config: &encode::Config,
     permission: &watch::Receiver<Option<(Identity, Offer)>>,
+    readers: &watch::Receiver<Option<Offer>>,
     mut input: mpsc::Receiver<Arc<Frame>>,
     output: mpsc::Sender<Packet>,
 ) -> Result<()> {
     // The worker may have waited to start or be holding a queued frame when
-    // the owner revoked access. Never consume a later confirmation here.
-    let ended = || output.is_closed() || !matches!(permission.has_changed(), Ok(false));
+    // permission or the last payload reader disappeared.
+    let ended = || {
+        output.is_closed()
+            || !matches!(permission.has_changed(), Ok(false))
+            || !matches!(readers.has_changed(), Ok(false))
+    };
     if ended() {
         return Ok(());
     }
@@ -358,7 +393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unrelated_grant_and_a_track_lookup_do_not_start_an_encoder() {
+    async fn unrelated_grants_track_lookups_and_metadata_only_reads_do_not_start_an_encoder() {
         let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
         let screen = origin
             .route("screen", moq_net::origin::RouteOptions::hidden())
@@ -369,12 +404,14 @@ mod tests {
         let (mut control, access) = Control::new();
         let (feed, input) = watch::channel(None);
         let mut workers = Workers::new();
+        let mut config = Format::new(MAIN, None).main((1920, 1080)).unwrap();
+        config.backend = encode::Backend::Software;
         let mut lower = Lower {
             broadcast: screen.broadcast(),
             share: screen.identity(),
             main: "original",
             clock: moq_mux::Clock::new(),
-            config: Format::new(MAIN, None).main((1920, 1080)).unwrap(),
+            config,
             feed: &feed,
             workers: &mut workers,
         };
@@ -393,7 +430,7 @@ mod tests {
 
             access
                 .confirmed
-                .send(Some((screen.identity(), candidate.offer)))
+                .send(Some((screen.identity(), candidate.offer.clone())))
                 .unwrap();
             poll_pending(run.as_mut()).await;
             let name = access
@@ -404,13 +441,25 @@ mod tests {
                 .track
                 .clone()
                 .unwrap();
-            let lookup = screen.broadcast().consume().track(&name).unwrap();
+            let reader = screen.broadcast().consume();
+            let lookup = reader.track(&name).unwrap();
             poll_pending(run.as_mut()).await;
             assert!(input.borrow().is_none());
             assert!(access.current.borrow().as_ref().unwrap().config.is_none());
+            // A premature snapshot from the owner cannot replace SDK Live.
+            access.payload_readers.send(Some(candidate.offer)).unwrap();
+            poll_pending(run.as_mut()).await;
+            access.payload_readers.send(None).unwrap();
+            poll_pending(run.as_mut()).await;
             drop(lookup);
+            let headers = reader.meta(&name).unwrap().subscribe(None).await.unwrap();
+            poll_pending(run.as_mut()).await;
+            let stale = LowerGate::new((1920, 1080)).unwrap().offer();
+            access.payload_readers.send(Some(stale)).unwrap();
+            poll_pending(run.as_mut()).await;
+            drop(headers);
         }
-        assert!(workers.is_empty());
+        assert!(workers.is_empty(), "headers alone started an encoder");
         assert!(access.current.borrow().is_none());
     }
 }
