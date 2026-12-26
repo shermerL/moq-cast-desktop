@@ -298,6 +298,7 @@ struct Publication {
     video: crate::video_format::ShareVideo,
     audio: AudioPlan,
     bandwidth: Option<crate::relay::PublishBandwidth>,
+    monitor: Option<moq_tokio::connection::Monitor>,
 }
 
 impl Publication {
@@ -396,6 +397,7 @@ impl Publication {
 
         let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
+        let monitor = self.monitor.clone();
         let format = self.video.format;
         let video: Running = Box::pin(async move {
             tracing::info!(
@@ -413,7 +415,15 @@ impl Publication {
                 let capture = driver.run_until(async {
                     let _ = stopped.await;
                 });
-                payload::video(tracks.video, &video_catalog, publication, capture).await
+                payload::video(
+                    tracks.video,
+                    tracks.health,
+                    &video_catalog,
+                    publication,
+                    monitor,
+                    capture,
+                )
+                .await
             };
             encode.await.map_err(|error| {
                 tracing::warn!(%error, "screen publication ended");
@@ -754,6 +764,7 @@ async fn prepare(
         video,
         audio,
         bandwidth: target.video_bandwidth(video.format),
+        monitor: target.monitor(),
     })
 }
 

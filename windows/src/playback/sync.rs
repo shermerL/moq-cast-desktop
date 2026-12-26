@@ -216,6 +216,7 @@ pub(super) struct Advance<T> {
     pub(super) deadline: Option<Instant>,
     pub(super) audio_master: bool,
     pub(super) delta_us: Option<i128>,
+    pub(super) late_drops: u64,
 }
 
 impl<T> VideoScheduler<T> {
@@ -254,6 +255,7 @@ impl<T> VideoScheduler<T> {
     pub(super) fn advance(&mut self, anchor: Option<AudioAnchor>, now: Instant) -> Advance<T> {
         let audio = anchor.and_then(|clock| clock.position_at(now));
         let mut due = None;
+        let mut late_drops = 0u64;
         while let Some(front) = self.queue.front() {
             if now.saturating_duration_since(front.inserted) >= MAX_VIDEO_RESIDENCE {
                 self.queue.pop_front();
@@ -264,6 +266,7 @@ impl<T> VideoScheduler<T> {
                 if audio.saturating_sub(front.pts) > VIDEO_LATE_LIMIT {
                     self.queue.pop_front();
                     self.stats.late += 1;
+                    late_drops += 1;
                     continue;
                 }
                 if front.pts > audio.saturating_add(VIDEO_EARLY_TOLERANCE) {
@@ -297,6 +300,7 @@ impl<T> VideoScheduler<T> {
             deadline,
             audio_master: audio.is_some(),
             delta_us,
+            late_drops,
         }
     }
 }
@@ -573,6 +577,19 @@ mod tests {
             assert_eq!(scheduler.advance(anchor, at).frame, Some(index + 1));
         }
         assert_eq!(scheduler.take_stats().late, 0);
+    }
+
+    #[test]
+    fn late_drops_are_reported_immediately_on_advance() {
+        let now = Instant::now();
+        let mut scheduler = VideoScheduler::default();
+        // Audio is at 1_000 ms (1_100 - 100); a frame at 800 ms exceeds VIDEO_LATE_LIMIT.
+        scheduler.push(ms(800), "late", now);
+        scheduler.push(ms(1_000), "on-time", now);
+        let advance = scheduler.advance(clock(now), now);
+        assert_eq!(advance.late_drops, 1);
+        assert_eq!(advance.frame, Some("on-time"));
+        assert_eq!(scheduler.take_stats().late, 1);
     }
 
     #[tokio::test]

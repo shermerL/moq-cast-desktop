@@ -490,12 +490,14 @@ struct ViewOwner {
 }
 
 impl ViewOwner {
+    #[allow(clippy::too_many_arguments)]
     fn start(
         &mut self,
         generation: u64,
         source: WatchSource,
         path: String,
         broadcast: moq_net::broadcast::Consumer,
+        monitor: Option<moq_tokio::connection::Monitor>,
         events: mpsc::Sender<ViewEvent>,
         frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
     ) {
@@ -505,7 +507,12 @@ impl ViewOwner {
         self.cancel = Some(cancel);
         self.volume = Some(volume);
         self.task = Some(tokio::spawn(crate::playback::run(
-            crate::watch_session::WatchSession::new(generation, source, &self.stats),
+            crate::watch_session::WatchSession::with_monitor(
+                generation,
+                source,
+                &self.stats,
+                monitor,
+            ),
             path,
             broadcast,
             events,
@@ -1639,6 +1646,7 @@ async fn handle_relay_update(
                         WatchSource::Relay,
                         s.path.clone(),
                         broadcast,
+                        relay.monitor(),
                         view_events.clone(),
                         playback.clone(),
                     ),
@@ -1838,7 +1846,12 @@ async fn start_publication(
         }
     };
     let ready = match prepared
-        .configure(&selected, policy, target.video_bandwidth(video.format))
+        .configure(
+            &selected,
+            policy,
+            target.video_bandwidth(video.format),
+            target.monitor(),
+        )
         .await
     {
         Ok(ready) => ready,
@@ -1932,6 +1945,7 @@ fn start_view(
         WatchSource::Nearby,
         path,
         broadcast,
+        None,
         events.clone(),
         playback.clone(),
     );

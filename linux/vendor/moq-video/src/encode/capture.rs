@@ -310,6 +310,7 @@ struct Published {
 	revision: u64,
 	// Observers must not keep a retired track's share of the uplink reserved.
 	reservation: Weak<moq_net::bandwidth::Reservation>,
+	encode_load: Option<Arc<super::producer::EncodeLoad>>,
 }
 
 /// A new publication's state, before its driver runs.
@@ -320,6 +321,7 @@ fn starting() -> kio::Producer<Published> {
 		},
 		revision: 0,
 		reservation: Weak::new(),
+		encode_load: None,
 	})
 }
 
@@ -418,6 +420,14 @@ impl Publication {
 	pub fn grant(&self) -> Option<moq_net::bandwidth::Rate> {
 		let reservation = self.state.read().reservation.upgrade()?;
 		reservation.rate()
+	}
+
+	/// Cumulative local video encoder load counters for the original capture rendition.
+	///
+	/// Returns `None` before the capture loop initializes the encoder producer.
+	pub fn encode_stats(&self) -> Option<super::EncodeStats> {
+		let load = self.state.read().encode_load.clone()?;
+		Some(load.snapshot())
 	}
 
 	/// Return the latest state without waiting.
@@ -873,6 +883,8 @@ struct Lane {
 	cuts: Option<bool>,
 	/// The last source frame it took, as its place in the camera's sequence.
 	seen: Option<u64>,
+	/// The last capture-loop read index it took, excluding capture-source replacements.
+	seen_read: Option<u64>,
 	/// Its track as of its last step.
 	demand: moq_net::track::Demand,
 	/// Whether a write was cancelled mid-call, leaving its encoder refusing every later call.
@@ -886,14 +898,24 @@ impl Lane {
 			forced: Cuts::default(),
 			cuts: None,
 			seen: None,
+			seen_read: None,
 			demand: producer.demand(),
 			cancelled: false,
 		}
 	}
 
-	/// What `producer` does with source frame `seq`, as its `watched` rendition or not.
-	fn take(&mut self, producer: &Producer, seq: u64, frame: &std::sync::Arc<crate::Frame>, watched: bool) -> Work {
+	/// What `producer` does with source frame `seq` (capture-loop read `read_seq`), as its
+	/// `watched` rendition or not.
+	fn take(
+		&mut self,
+		producer: &Producer,
+		seq: u64,
+		read_seq: u64,
+		frame: &std::sync::Arc<crate::Frame>,
+		watched: bool,
+	) -> Work {
 		let seen = self.seen.replace(seq);
+		let seen_read = self.seen_read.replace(read_seq);
 		if !watched {
 			return Work::Unwatched {
 				stop: std::mem::take(&mut self.encoding),
@@ -901,8 +923,14 @@ impl Lane {
 		}
 		match (self.encoding, seen) {
 			// The frames between went to no encoder of its: the camera replaced them, or this
-			// rendition was still busy with an earlier one.
-			(true, Some(seen)) => producer.report_skipped(seq - seen - 1),
+			// rendition was still busy with an earlier one. Only `read_seq` gaps reflect frames
+			// missed while this local encoder was busy.
+			(true, Some(seen)) => {
+				producer.report_skipped(seq - seen - 1);
+				if let Some(prev_read) = seen_read {
+					producer.report_encoder_missed(read_seq.saturating_sub(prev_read).saturating_sub(1));
+				}
+			}
 			(true, None) => {}
 			(false, _) => {
 				self.encoding = true;
@@ -971,6 +999,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		// Draining the previous camera can move the capture to a new track too.
 		if let Ok(mut published) = state.write() {
 			published.reservation = Arc::downgrade(producers[original].reservation());
+			published.encode_load = Some(producers[original].encode_load());
 		}
 
 		#[cfg(all(target_os = "linux", feature = "pipewire"))]
@@ -1019,9 +1048,9 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		let mut lanes: Vec<Lane> = producers.iter().map(Lane::new).collect();
 		// The camera's skips before its first read are startup, not frames a rendition missed.
 		let mut startup = None;
-		// Frames read, and the newest of them with its place in the camera's sequence.
+		// Frames read, and the newest of them with its place in the camera's sequence and read count.
 		let mut reads: u64 = 0;
-		let mut latest: Option<(u64, std::sync::Arc<crate::Frame>)> = None;
+		let mut latest: Option<(u64, u64, std::sync::Arc<crate::Frame>)> = None;
 		let mut stopping = None;
 
 		{
@@ -1030,7 +1059,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 			let mut steps: Vec<Option<std::pin::Pin<Box<_>>>> = idle.iter().map(|_| None).collect();
 			loop {
 				// Hand the newest frame to every rendition that is free and hasn't taken it.
-				if let Some((seq, frame)) = &latest
+				if let Some((seq, read_seq, frame)) = &latest
 					&& !matches!(stopping, Some(Stopping::Released))
 				{
 					for (index, (slot, lane)) in idle.iter_mut().zip(&mut lanes).enumerate() {
@@ -1039,7 +1068,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 						}
 						let Some(producer) = slot.take() else { continue };
 						let watched = retained == Some(index) || producer.demand().wanted();
-						let work = lane.take(producer, *seq, frame, watched);
+						let work = lane.take(producer, *seq, *read_seq, frame, watched);
 						steps[index] = Some(Box::pin(step(producer, work)));
 					}
 				}
@@ -1104,7 +1133,8 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 						Some(mut frame) => {
 							let skipped = camera.skipped();
 							let startup = *startup.get_or_insert(skipped);
-							let seq = reads + (skipped - startup);
+							let read_seq = reads;
+							let seq = read_seq + (skipped - startup);
 							reads += 1;
 							// Capture timestamps use a private monotonic timeline. The offset to the
 							// broadcast clock is sampled per frame, so each queued frame maps by
@@ -1142,7 +1172,7 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 							let mapped = map_capture_timestamp(micros)?;
 							last = Some(mapped);
 							frame.timestamp = mapped;
-							latest = Some((seq, std::sync::Arc::new(frame)));
+							latest = Some((seq, read_seq, std::sync::Arc::new(frame)));
 							// A phone that turned shows its pictures upright once the catalog says
 							// so, written before the frame that first shows the turn is encoded.
 							if let Some(degrees) = camera.rotation() {
@@ -1159,10 +1189,13 @@ async fn capture_loop<S: CaptureSource, E: CatalogExt>(
 		if let Some(startup) = startup {
 			let next = reads + (camera.skipped() - startup);
 			for (producer, lane) in producers.iter().zip(&lanes) {
-				if lane.encoding
-					&& let Some(seen) = lane.seen
-				{
-					producer.report_skipped(next - seen - 1);
+				if lane.encoding {
+					if let Some(seen) = lane.seen {
+						producer.report_skipped(next - seen - 1);
+					}
+					if let Some(seen_read) = lane.seen_read {
+						producer.report_encoder_missed(reads.saturating_sub(seen_read).saturating_sub(1));
+					}
 				}
 			}
 		}

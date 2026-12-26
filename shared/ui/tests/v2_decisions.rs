@@ -2206,6 +2206,7 @@ fn item_32_dark_live_indicator_uses_f25548_on_dark_surface_only() {
                             audio_codec: Some("opus"),
                             audio_sample_rate: Some(48_000),
                             audio_channels: Some(2),
+                            health: None,
                         },
                     );
                 });

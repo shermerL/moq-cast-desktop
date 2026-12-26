@@ -1028,3 +1028,37 @@ async fn track_observer_clears_when_producer_drops() {
 	let _ = rx.changed().await;
 	assert!(rx.borrow_and_update().is_none());
 }
+
+#[test]
+fn encode_load_tracks_in_flight_time_monotonically_and_cleans_up_on_drop() {
+	let load = EncodeLoad::default();
+	assert_eq!(load.snapshot().encoded_frames, 0);
+	assert_eq!(load.snapshot().encoder_missed_frames, 0);
+	assert_eq!(load.snapshot().encode_busy_us, 0);
+
+	// Simulate an in-flight encode whose busy time advances monotonically before completion.
+	let mut guard = load.begin_encode();
+	let started = load.state.lock().unwrap().in_flight_started_at.unwrap();
+	let mid = load.snapshot_at(started + Duration::from_millis(25));
+	assert_eq!(mid.encoded_frames, 0);
+	assert_eq!(mid.encode_busy_us, 25_000);
+	guard.finish_frame();
+	drop(guard);
+
+	let after_done = load.snapshot();
+	assert_eq!(after_done.encoded_frames, 1);
+	assert!(load.state.lock().unwrap().in_flight_started_at.is_none());
+
+	// Dropped without finish_frame (cancelled/errored): clears in-flight state without
+	// falsely incrementing encoded_frames.
+	let cancelled = load.begin_encode();
+	drop(cancelled);
+	assert_eq!(load.snapshot().encoded_frames, 1);
+	assert!(load.state.lock().unwrap().in_flight_started_at.is_none());
+
+	// Encoder-missed counter accumulates saturatingly without altering encoded_frames.
+	load.report_encoder_missed(3);
+	let final_snap = load.snapshot_at(std::time::Instant::now());
+	assert_eq!(final_snap.encoded_frames, 1);
+	assert_eq!(final_snap.encoder_missed_frames, 3);
+}

@@ -1,6 +1,6 @@
 mod desktop;
 #[path = "../../shared/diagnostics/native_ui.rs"]
-mod media_diagnostics;
+pub(crate) mod media_diagnostics;
 #[path = "../../shared/diagnostics/media_intent.rs"]
 mod media_intent;
 use media_intent::{Destination, MediaIntent};
@@ -269,6 +269,26 @@ impl MoqCastApp {
     }
 
     fn update_playback_texture(&mut self, context: &egui::Context) {
+        if matches!(
+            self.snapshot.view.phase,
+            crate::playback::ViewPhase::Preparing | crate::playback::ViewPhase::Viewing
+        ) {
+            let render_state = context.input(|i| {
+                let vp = i.viewport();
+                if vp.minimized == Some(true) || vp.occluded == Some(true) {
+                    moqcast_playback_stats::RenderState::Background
+                } else if vp.minimized == Some(false)
+                    && (vp.occluded == Some(false) || vp.focused == Some(true))
+                {
+                    moqcast_playback_stats::RenderState::Available
+                } else {
+                    moqcast_playback_stats::RenderState::Unavailable
+                }
+            });
+            self.runtime
+                .playback_stats
+                .report_render_state(self.snapshot.view.generation, render_state);
+        }
         let current_frame = self.runtime.playback_frame();
         let empty = current_frame.is_none();
         if let Some(frame) = current_frame {

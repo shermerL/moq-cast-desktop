@@ -49,6 +49,17 @@ under `linux/vendor` is shared by macOS, Windows and Linux.
 - On Windows, Media Foundation also accepts VP9 and AV1. Both require
   D3D11-backed output. If native startup fails before the first picture,
   the player can retry the same track once with libvpx or libaom.
+- `encode::EncodeStats` and `encode::Publication::encode_stats()` expose
+  cumulative local video encoder load counters for the original capture
+  rendition across macOS, Windows and Linux: `encoded_frames` counts frames
+  completed by `Sink::encode`; `encoder_missed_frames` counts source frames
+  read by `capture_loop` while that rendition's local encoder was busy
+  (excluding frames replaced inside the capture source before the loop read
+  them); `encode_busy_us` accumulates elapsed wall time strictly around
+  `Sink::encode` (after lazy reopen and before synchronous publication),
+  including any in-flight encode monotonically and clearing on completion,
+  error or cancellation. Busy time measures elapsed request time including
+  worker scheduling rather than direct hardware utilization.
 
 ## Upstream code and test inputs
 

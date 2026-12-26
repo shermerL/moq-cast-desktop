@@ -196,6 +196,13 @@ enum PublishBandwidthSource {
 pub(crate) struct PublishTarget {
     pub(crate) origin: moq_net::origin::Producer,
     bandwidth: PublishBandwidthSource,
+    monitor: Option<moq_tokio::connection::Monitor>,
+}
+
+impl PublishTarget {
+    pub(crate) fn monitor(&self) -> Option<moq_tokio::connection::Monitor> {
+        self.monitor.clone()
+    }
 }
 
 pub(crate) struct Owner {
@@ -284,7 +291,15 @@ impl Owner {
         Ok(PublishTarget {
             origin: self.publish.clone(),
             bandwidth: PublishBandwidthSource::Relay(connection.allocator()),
+            monitor: Some(connection.monitor()),
         })
+    }
+
+    pub(crate) fn monitor(&self) -> Option<moq_tokio::connection::Monitor> {
+        match &self.connection {
+            RelayConnection::Connecting(_) => None,
+            RelayConnection::Connected(connection) => Some(connection.monitor()),
+        }
     }
 
     pub(crate) fn start_publish(&self, state: &mut Snapshot, path: &str) -> Option<PublishTarget> {

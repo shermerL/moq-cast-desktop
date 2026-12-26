@@ -210,6 +210,7 @@ mod clock {
 		epoch: Instant,
 		clock: moq_mux::Clock,
 		catalog: moq_mux::catalog::Producer,
+		publication: Publication,
 		consumer: moq_net::broadcast::Consumer,
 		_broadcast: moq_net::broadcast::Producer,
 		opens: tokio::sync::mpsc::UnboundedSender<capture::Stream>,
@@ -252,6 +253,11 @@ mod clock {
 			let (opens, rx) = tokio::sync::mpsc::unbounded_channel();
 			let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
 			let mut capturing = catalog.clone();
+			let state = starting();
+			let publication = Publication {
+				state: state.consume(),
+				observed: 0,
+			};
 			let task = tokio::task::spawn_local(async move {
 				let mut source = Opens(rx);
 				// Each subscription opens the camera, so a fixture can idle and restart it.
@@ -260,7 +266,6 @@ mod clock {
 					on_demand: true,
 					..Capture::default()
 				};
-				let state = starting();
 				tokio::select! {
 					res = capture_loop(std::slice::from_mut(&mut producer), &mut source, &options, &mut capturing, &state) => res?,
 					_ = stopped => {}
@@ -273,6 +278,7 @@ mod clock {
 				epoch,
 				clock,
 				catalog,
+				publication,
 				consumer,
 				_broadcast: broadcast,
 				opens,
@@ -455,6 +461,15 @@ mod clock {
 
 				let stats = fixture.catalog.stats().remove("video").expect("the video rendition");
 				assert_eq!(stats.skipped, 1);
+				let encode_stats = fixture
+					.publication
+					.encode_stats()
+					.expect("encode stats available while live");
+				assert_eq!(
+					encode_stats.encoder_missed_frames, 0,
+					"capture-only replacement must not count as encoder-missed"
+				);
+				assert!(encode_stats.encoded_frames >= 2);
 				let ceiling = Config::new(320, 240, crate::FrameRate::new(30, 1).unwrap()).resolved_bitrate();
 				assert_eq!(stats.bitrate, Some(ceiling.as_bps()));
 				fixture.finish().await;

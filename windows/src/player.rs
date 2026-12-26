@@ -248,6 +248,7 @@ pub(crate) fn player_info_snapshot<'a>(
         audio_codec: view.audio.codec.as_deref(),
         audio_sample_rate: view.audio.sample_rate,
         audio_channels: view.audio.channels,
+        health: crate::app::media_diagnostics::watch_health(view.generation),
     }
 }
 

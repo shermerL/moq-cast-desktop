@@ -273,16 +273,178 @@ impl FormatDraft {
     }
 }
 
-pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, developer: bool) {
-    if media::publication().is_none() {
-        return;
-    }
-    let text = |zh, en| if chinese { zh } else { en };
-    let render = |ui: &mut egui::Ui| {
-        let ctx = ui.ctx().clone();
-        let Some(record) = media::publication_on_change(move || ctx.request_repaint()) else {
-            return;
+pub(crate) fn watch_health(generation: u64) -> Option<moqcast_ui::WatchHealthView> {
+    let record = media::watch_record(generation)?;
+    let health = record.health();
+    let mut view = moqcast_ui::WatchHealthView {
+        debounced: map_verdict(health.debounced),
+        ..Default::default()
+    };
+    if let Some(latest) = health.latest {
+        view.connection_attributed = latest.transport.attributed;
+        view.rtt_ms = latest
+            .transport
+            .rtt_ms
+            .map(|ms| ms.round().clamp(0.0, u32::MAX as f64) as u32);
+        view.rtt_verdict = map_verdict(latest.transport.rtt_verdict);
+        view.video_gaps_delta = latest.media.video_gaps;
+        view.video_gaps_total = latest.media.video_gaps_total;
+        view.audio_gaps_delta = latest.media.audio_gaps;
+        view.audio_gaps_total = latest.media.audio_gaps_total;
+        view.audio_underruns_delta = latest.media.audio_underruns;
+        view.audio_underruns_total = latest.media.audio_underruns_total;
+        view.video_errors_delta = latest.media.decode_errors;
+        view.audio_errors_delta = 0;
+        view.video_late_delta = latest.media.late_frames;
+        view.decoded_fps = latest.media.decoded_fps;
+        view.ui_fps = latest.media.ui_fps;
+        view.render_evidence = match latest.media.render_evidence {
+            moqcast_diagnostics::health::RenderEvidence::Unavailable => {
+                moqcast_ui::RenderEvidenceState::Unavailable
+            }
+            moqcast_diagnostics::health::RenderEvidence::Background => {
+                moqcast_ui::RenderEvidenceState::Background
+            }
+            moqcast_diagnostics::health::RenderEvidence::Available => {
+                moqcast_ui::RenderEvidenceState::Available
+            }
         };
+        let mut len = 0usize;
+        for signal in latest.signals {
+            if len >= view.signals.len() {
+                break;
+            }
+            view.signals[len] = map_signal(signal);
+            len += 1;
+        }
+        view.signals_len = len;
+    }
+    Some(view)
+}
+
+fn map_verdict(verdict: moqcast_diagnostics::health::Verdict) -> moqcast_ui::HealthVerdict {
+    use moqcast_diagnostics::health::Verdict;
+    match verdict {
+        Verdict::Unknown => moqcast_ui::HealthVerdict::Unknown,
+        Verdict::Healthy => moqcast_ui::HealthVerdict::Healthy,
+        Verdict::Degraded => moqcast_ui::HealthVerdict::Degraded,
+        Verdict::Unhealthy => moqcast_ui::HealthVerdict::Unhealthy,
+    }
+}
+
+fn map_signal(signal: moqcast_diagnostics::health::AnomalySignal) -> moqcast_ui::HealthSignal {
+    use moqcast_diagnostics::health::AnomalySignal;
+    match signal {
+        AnomalySignal::HighRtt => moqcast_ui::HealthSignal::HighRtt,
+        AnomalySignal::UplinkLoss => moqcast_ui::HealthSignal::UplinkLoss,
+        AnomalySignal::LowHeadroom => moqcast_ui::HealthSignal::LowHeadroom,
+        AnomalySignal::CreditStall => moqcast_ui::HealthSignal::CreditStall,
+        AnomalySignal::StreamsEvicted => moqcast_ui::HealthSignal::StreamsEvicted,
+        AnomalySignal::EncoderSkipped => moqcast_ui::HealthSignal::EncoderSkipped,
+        AnomalySignal::EncoderOverloaded => moqcast_ui::HealthSignal::EncoderOverloaded,
+        AnomalySignal::VideoGap => moqcast_ui::HealthSignal::VideoGap,
+        AnomalySignal::AudioGap => moqcast_ui::HealthSignal::AudioGap,
+        AnomalySignal::AudioUnderrun => moqcast_ui::HealthSignal::AudioUnderrun,
+        AnomalySignal::DecodeError => moqcast_ui::HealthSignal::DecodeError,
+        AnomalySignal::LateFrames => moqcast_ui::HealthSignal::LateFrames,
+        AnomalySignal::PlayoutStall => moqcast_ui::HealthSignal::PlayoutStall,
+        AnomalySignal::VideoPayloadWithoutDecode => {
+            moqcast_ui::HealthSignal::VideoPayloadWithoutDecode
+        }
+        AnomalySignal::VideoDecodedWithoutUi => moqcast_ui::HealthSignal::VideoDecodedWithoutUi,
+    }
+}
+
+fn health_verdict_text(
+    verdict: moqcast_diagnostics::health::Verdict,
+    chinese: bool,
+) -> &'static str {
+    use moqcast_diagnostics::health::Verdict;
+    match (chinese, verdict) {
+        (true, Verdict::Unknown) => "未知",
+        (true, Verdict::Healthy) => "正常",
+        (true, Verdict::Degraded) => "降级",
+        (true, Verdict::Unhealthy) => "异常",
+        (false, Verdict::Unknown) => "Unknown",
+        (false, Verdict::Healthy) => "Healthy",
+        (false, Verdict::Degraded) => "Degraded",
+        (false, Verdict::Unhealthy) => "Unhealthy",
+    }
+}
+
+fn health_signal_text(
+    signal: moqcast_diagnostics::health::AnomalySignal,
+    chinese: bool,
+) -> &'static str {
+    use moqcast_diagnostics::health::AnomalySignal;
+    match (chinese, signal) {
+        (true, AnomalySignal::HighRtt) => "高往返延迟",
+        (true, AnomalySignal::UplinkLoss) => "上行丢包",
+        (true, AnomalySignal::LowHeadroom) => "连接余量偏低",
+        (true, AnomalySignal::CreditStall) => "发送流控阻塞",
+        (true, AnomalySignal::StreamsEvicted) => "接收流被驱逐",
+        (true, AnomalySignal::EncoderSkipped) => "编码跳帧",
+        (true, AnomalySignal::EncoderOverloaded) => "本机编码过载",
+        (true, AnomalySignal::VideoGap) => "视频流缺口",
+        (true, AnomalySignal::AudioGap) => "音频流缺口",
+        (true, AnomalySignal::AudioUnderrun) => "音频欠载",
+        (true, AnomalySignal::DecodeError) => "解码错误",
+        (true, AnomalySignal::LateFrames) => "帧迟到丢弃",
+        (true, AnomalySignal::PlayoutStall) => "播放停滞",
+        (true, AnomalySignal::VideoPayloadWithoutDecode) => "有入流无解码",
+        (true, AnomalySignal::VideoDecodedWithoutUi) => "已解码无界面接收",
+        (false, AnomalySignal::HighRtt) => "High RTT",
+        (false, AnomalySignal::UplinkLoss) => "Uplink loss",
+        (false, AnomalySignal::LowHeadroom) => "Low headroom",
+        (false, AnomalySignal::CreditStall) => "Credit stall",
+        (false, AnomalySignal::StreamsEvicted) => "Streams evicted",
+        (false, AnomalySignal::EncoderSkipped) => "Encoder skipped",
+        (false, AnomalySignal::EncoderOverloaded) => "Encoder overloaded",
+        (false, AnomalySignal::VideoGap) => "Video gap",
+        (false, AnomalySignal::AudioGap) => "Audio gap",
+        (false, AnomalySignal::AudioUnderrun) => "Audio underrun",
+        (false, AnomalySignal::DecodeError) => "Decode error",
+        (false, AnomalySignal::LateFrames) => "Late frames",
+        (false, AnomalySignal::PlayoutStall) => "Playout stall",
+        (false, AnomalySignal::VideoPayloadWithoutDecode) => "Payload without decode",
+        (false, AnomalySignal::VideoDecodedWithoutUi) => "Decoded without UI",
+    }
+}
+
+pub(crate) fn overload_advice_copy(chinese: bool) -> &'static str {
+    if chinese {
+        "本机编码负载持续偏高。下次共享前，可尝试将「最大分辨率」设为 720p。"
+    } else {
+        "Encoding load remains high. Try setting Max resolution to 720p before your next share."
+    }
+}
+
+fn render_overload_advice(
+    ui: &mut egui::Ui,
+    chinese: bool,
+    health: &moqcast_diagnostics::health::HealthView,
+) {
+    // Ordinary-mode advice is strictly passive: never offer an encoder-restarting
+    // downgrade button or auto-switch resolution.
+    if health.suggest_720p_next_share {
+        moqcast_ui::v2::notice(
+            ui,
+            moqcast_ui::v2::StatusTone::Warning,
+            overload_advice_copy(chinese),
+        );
+        ui.add_space(6.0);
+    }
+}
+
+pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, developer: bool) {
+    let ctx = ui.ctx().clone();
+    let Some(record) = media::publication_on_change(move || ctx.request_repaint()) else {
+        return;
+    };
+    let text = |zh, en| if chinese { zh } else { en };
+    let health = record.health();
+    render_overload_advice(ui, chinese, &health);
+    let render = |ui: &mut egui::Ui| {
         let p = moqcast_ui::v2::Palette::for_ui(ui);
         let unavailable = text("未提供", "Unavailable");
         let source = if record.source() == "window" {
@@ -364,6 +526,92 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, deve
                                 "本机生成的媒体负载，不含传输开销。多个观看者只计一次。",
                                 "Media produced here, excluding transport overhead. Counted once across all viewers.",
                             ));
+                        ui.end_row();
+                    }
+                    ui.label(
+                        egui::RichText::new(text("本地健康状态", "Local health"))
+                            .size(13.0)
+                            .color(p.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(health_verdict_text(health.debounced, chinese))
+                            .size(13.0)
+                            .color(p.text),
+                    );
+                    ui.end_row();
+
+                    let (conn_value, skipped_value, signals_value) =
+                        if let Some(latest) = health.latest.as_ref() {
+                            let conn = if !latest.transport.attributed {
+                                text("未归属", "Unattributed").to_owned()
+                            } else {
+                                let mut parts = Vec::new();
+                                if let Some(h) = latest.transport.headroom {
+                                    parts.push(format!(
+                                        "{} {:.2}x ({})",
+                                        text("余量", "Headroom"),
+                                        h,
+                                        health_verdict_text(
+                                            latest.transport.headroom_verdict,
+                                            chinese
+                                        )
+                                    ));
+                                }
+                                if let Some(ms) = latest.transport.rtt_ms {
+                                    parts.push(format!("RTT {ms} ms"));
+                                }
+                                if let Some(loss) = latest.transport.loss_ratio {
+                                    parts.push(format!(
+                                        "{} {:.1}%",
+                                        text("上行丢包", "Uplink loss"),
+                                        loss * 100.0
+                                    ));
+                                }
+                                if parts.is_empty() {
+                                    health_verdict_text(latest.transport.verdict, chinese)
+                                        .to_owned()
+                                } else {
+                                    parts.join(" · ")
+                                }
+                            };
+                            let skipped = match (latest.media.skipped_frames, latest.media.frames) {
+                                (Some(s), Some(f)) => format!(
+                                    "{s} / {} ({})",
+                                    f.saturating_add(s),
+                                    health_verdict_text(latest.media.skipped_verdict, chinese)
+                                ),
+                                _ => "—".to_owned(),
+                            };
+                            let signals = if latest.signals.is_empty() {
+                                text("无", "None").to_owned()
+                            } else {
+                                latest
+                                    .signals
+                                    .iter()
+                                    .map(|s| health_signal_text(*s, chinese))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            (conn, skipped, signals)
+                        } else {
+                            let unknown = health_verdict_text(
+                                moqcast_diagnostics::health::Verdict::Unknown,
+                                chinese,
+                            )
+                            .to_owned();
+                            (
+                                unknown,
+                                "—".to_owned(),
+                                text("无", "None").to_owned(),
+                            )
+                        };
+                    for (label, value) in [
+                        (text("连接余量", "Connection headroom"), conn_value),
+                        (text("编码跳帧", "Encoder skipped"), skipped_value),
+                        (text("异常信号", "Anomaly signals"), signals_value),
+                    ] {
+                        ui.label(egui::RichText::new(label).size(13.0).color(p.muted));
+                        ui.label(egui::RichText::new(value).size(13.0).color(p.text));
                         ui.end_row();
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -553,5 +801,111 @@ mod format_recovery_tests {
         draft.reconcile(true, false, None);
         assert_eq!(draft.selected(), VideoFormat::H264);
         assert_eq!(draft.failure(refusal), None);
+    }
+
+    #[test]
+    fn ordinary_mode_overload_advice_is_passive_localized_and_hidden_at_720p() {
+        use moqcast_diagnostics::health::{
+            PublisherWindowInput, Role, SessionTracker, TransportAttribution, TransportSnapshot,
+        };
+        use std::time::Duration;
+
+        let make_input =
+            |sec: u64,
+             frames: u64,
+             skipped: u64,
+             limit: (u32, u32),
+             encode_time_overloaded: bool| PublisherWindowInput {
+                start: Duration::from_secs(sec.saturating_sub(1)),
+                end: Duration::from_secs(sec),
+                age: Duration::ZERO,
+                demand_active: true,
+                track_key: Some("v0".into()),
+                frames,
+                bytes: frames * 20_000,
+                keyframes: 1,
+                skipped,
+                target_bitrate_bps: Some(4_000_000),
+                grant_bps: None,
+                encode_stats: None,
+                encode_time_overloaded,
+                send_limit: Some(limit),
+                published_size: Some(limit),
+                transport: TransportSnapshot {
+                    attribution: TransportAttribution::Unattributed,
+                    ..Default::default()
+                },
+            };
+
+        // Use a local SessionTracker rather than the process-global media::Session::publish
+        // so parallel UI layout tests in the same crate never see transient publication banners.
+        // Case 0: capture-only skipped replacements without confirmed encoder overload must NOT
+        // surface ordinary-mode 720p advice.
+        let mut tracker_capture_only = SessionTracker::new(Role::Publisher, 40);
+        tracker_capture_only.observe_publisher(&make_input(1, 28, 0, (1920, 1080), false));
+        tracker_capture_only.observe_publisher(&make_input(2, 56, 2, (1920, 1080), false));
+        tracker_capture_only.observe_publisher(&make_input(3, 84, 4, (1920, 1080), false));
+        let health_capture_only = tracker_capture_only.view();
+        assert!(!health_capture_only.suggest_720p_next_share);
+
+        // Case 1: 1080p publication with 2 consecutive confirmed encoder-overload windows triggers
+        // passive 720p advice.
+        let mut tracker_1080 = SessionTracker::new(Role::Publisher, 41);
+        tracker_1080.observe_publisher(&make_input(1, 30, 0, (1920, 1080), false));
+        tracker_1080.observe_publisher(&make_input(2, 50, 0, (1920, 1080), true));
+        tracker_1080.observe_publisher(&make_input(3, 70, 0, (1920, 1080), true));
+        let health_1080 = tracker_1080.view();
+        assert!(health_1080.suggest_720p_next_share);
+
+        for (chinese, expected) in [
+            (true, "「最大分辨率」设为 720p"),
+            (false, "Max resolution to 720p"),
+        ] {
+            let mut out = egui::Context::default().run_ui(Default::default(), |root| {
+                egui::CentralPanel::default().show(root, |ui| {
+                    render_overload_advice(ui, chinese, &health_1080);
+                });
+            });
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                texts.iter().any(|t| t.contains(expected)),
+                "missing passive 720p advice for chinese={chinese}: {texts:?}"
+            );
+            out.textures_delta.clear();
+        }
+
+        // Case 2: 720p publication must never repeat the 720p suggestion even under overload.
+        let mut tracker_720 = SessionTracker::new(Role::Publisher, 42);
+        tracker_720.observe_publisher(&make_input(1, 30, 0, (1280, 720), false));
+        tracker_720.observe_publisher(&make_input(2, 50, 0, (1280, 720), true));
+        tracker_720.observe_publisher(&make_input(3, 70, 0, (1280, 720), true));
+        let health_720 = tracker_720.view();
+        assert!(!health_720.suggest_720p_next_share);
+
+        let mut out = egui::Context::default().run_ui(Default::default(), |root| {
+            egui::CentralPanel::default().show(root, |ui| {
+                render_overload_advice(ui, false, &health_720);
+            });
+        });
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t.contains("720p")),
+            "720p share must not suggest 720p: {texts:?}"
+        );
+        out.textures_delta.clear();
     }
 }

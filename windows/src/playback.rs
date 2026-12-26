@@ -283,12 +283,14 @@ impl VideoTask {
                                 decoded_any = true;
                                 counter.decoded();
                             }
+                            VideoEvent::Gap { .. } => counter.gap(),
                             VideoEvent::EncoderEnd => decoded_any = false,
                             _ => {}
                         }
                         event
                     }
                     Err(error) => {
+                        counter.decode_error();
                         #[cfg(target_os = "windows")]
                         let rejection = if decoded_any {
                             None
@@ -727,6 +729,7 @@ pub(crate) async fn run(
                     None
                 };
                 let advance = scheduler.advance(anchor, std::time::Instant::now());
+                watch.stats.late(advance.late_drops);
                 if clock_source != Some(advance.audio_master) {
                     clock_source = Some(advance.audio_master);
                     tracing::info!(

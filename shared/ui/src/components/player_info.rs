@@ -39,6 +39,140 @@ pub enum PlayerAudioState {
     Failed,
 }
 
+/// Graded local media health state shown in developer details.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HealthVerdict {
+    /// Missing, stale, unattributed, or unsampled local evidence.
+    #[default]
+    Unknown,
+    /// Graded local evidence is within normal limits.
+    Healthy,
+    /// Graded local evidence crossed a degraded threshold.
+    Degraded,
+    /// Graded local evidence crossed an unhealthy threshold.
+    Unhealthy,
+}
+
+/// Foreground rendering visibility observed for a watch session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderEvidenceState {
+    /// No foreground rendering evidence is available.
+    #[default]
+    Unavailable,
+    /// The player window is explicitly occluded or in the background.
+    Background,
+    /// The player surface is visible in the foreground.
+    Available,
+}
+
+/// Concrete local anomaly signal surfaced in developer details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HealthSignal {
+    /// Transport round-trip time exceeded its limit.
+    HighRtt,
+    /// Publisher uplink byte loss exceeded its limit.
+    UplinkLoss,
+    /// Publisher connection headroom fell below its limit.
+    LowHeadroom,
+    /// Sender hit flow-control credit stalls.
+    CreditStall,
+    /// Receive streams were evicted under pressure.
+    StreamsEvicted,
+    /// Publisher skipped frames before sending.
+    EncoderSkipped,
+    /// Publisher reported explicit encoding time overload.
+    EncoderOverloaded,
+    /// Video stream observed a gap discontinuity.
+    VideoGap,
+    /// Audio stream observed a gap discontinuity.
+    AudioGap,
+    /// Audio output sink experienced an underrun.
+    AudioUnderrun,
+    /// Video or audio decode reported errors.
+    DecodeError,
+    /// Late video frames were discarded during foreground rendering.
+    LateFrames,
+    /// Video playout stalled during foreground rendering.
+    PlayoutStall,
+    /// Video payload arrived without producing decoded frames.
+    VideoPayloadWithoutDecode,
+    /// Video frames were decoded without foreground UI acceptance.
+    VideoDecodedWithoutUi,
+}
+
+/// Layered local health summary for one active watch session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WatchHealthView {
+    /// Debounced alert state after consecutive window gating.
+    pub debounced: HealthVerdict,
+    /// Whether transport counters were attributable to one dedicated link.
+    pub connection_attributed: bool,
+    /// Smoothed round-trip time in milliseconds, when attributable and fresh.
+    pub rtt_ms: Option<u32>,
+    /// Grade for connection round-trip time.
+    pub rtt_verdict: HealthVerdict,
+    /// Video stream gaps observed in the latest window.
+    pub video_gaps_delta: u64,
+    /// Cumulative video stream gaps observed in this watch session.
+    pub video_gaps_total: u64,
+    /// Audio stream gaps observed in the latest window.
+    pub audio_gaps_delta: u64,
+    /// Cumulative audio stream gaps observed in this watch session.
+    pub audio_gaps_total: u64,
+    /// Audio output sink underruns observed in the latest window.
+    pub audio_underruns_delta: u64,
+    /// Cumulative audio output sink underruns observed in this watch session.
+    pub audio_underruns_total: u64,
+    /// Video decode errors observed in the latest window.
+    pub video_errors_delta: u64,
+    /// Audio decode errors observed in the latest window.
+    pub audio_errors_delta: u64,
+    /// Late video frames dropped in the latest window, when observed.
+    pub video_late_delta: Option<u64>,
+    /// Latest measured decoded video frame rate.
+    pub decoded_fps: Option<f64>,
+    /// Latest measured foreground UI video frame rate.
+    pub ui_fps: Option<f64>,
+    /// Foreground rendering visibility used to gate render-dependent checks.
+    pub render_evidence: RenderEvidenceState,
+    /// Number of valid entries in `signals`.
+    pub signals_len: usize,
+    /// Active concrete anomaly signals for the latest window.
+    pub signals: [HealthSignal; 8],
+}
+
+impl Default for WatchHealthView {
+    fn default() -> Self {
+        Self {
+            debounced: HealthVerdict::Unknown,
+            connection_attributed: false,
+            rtt_ms: None,
+            rtt_verdict: HealthVerdict::Unknown,
+            video_gaps_delta: 0,
+            video_gaps_total: 0,
+            audio_gaps_delta: 0,
+            audio_gaps_total: 0,
+            audio_underruns_delta: 0,
+            audio_underruns_total: 0,
+            video_errors_delta: 0,
+            audio_errors_delta: 0,
+            video_late_delta: None,
+            decoded_fps: None,
+            ui_fps: None,
+            render_evidence: RenderEvidenceState::Unavailable,
+            signals_len: 0,
+            signals: [HealthSignal::HighRtt; 8],
+        }
+    }
+}
+
+impl WatchHealthView {
+    /// Returns the active anomaly signals in this window.
+    pub fn active_signals(&self) -> &[HealthSignal] {
+        &self.signals[..self.signals_len.min(self.signals.len())]
+    }
+}
+
 /// Identity of one unique video frame accepted by the player UI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlayerFrameSample {
@@ -93,6 +227,8 @@ pub struct PlayerInfoSnapshot<'a> {
     pub audio_sample_rate: Option<u32>,
     /// Channel count selected for the current audio track.
     pub audio_channels: Option<u32>,
+    /// Layered local media health snapshot for developer details.
+    pub health: Option<WatchHealthView>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -453,6 +589,152 @@ fn show_player_info(
         format_label(locale),
         audio_format(locale, snapshot.audio_sample_rate, snapshot.audio_channels),
     );
+    if snapshot.developer_mode
+        && let Some(health) = snapshot.health
+    {
+        let text = |zh, en| match locale {
+            PlayerInfoLocale::Chinese => zh,
+            PlayerInfoLocale::English => en,
+        };
+        ui.add(egui::Separator::default().spacing(6.0));
+        info_section(ui, text("本地健康诊断", "Local health"));
+        info_row(
+            ui,
+            text("诊断状态", "Diagnostic status"),
+            verdict_label(locale, health.debounced).to_owned(),
+        );
+        let rtt_text = if !health.connection_attributed {
+            text("未归属", "Unattributed").to_owned()
+        } else if let Some(ms) = health.rtt_ms {
+            format!("{ms} ms ({})", verdict_label(locale, health.rtt_verdict))
+        } else {
+            verdict_label(locale, HealthVerdict::Unknown).to_owned()
+        };
+        info_row(ui, text("连接往返", "Connection RTT"), rtt_text);
+        let gaps_text = match locale {
+            PlayerInfoLocale::Chinese => format!(
+                "视频 {}/{} · 音频 {}/{}",
+                health.video_gaps_delta,
+                health.video_gaps_total,
+                health.audio_gaps_delta,
+                health.audio_gaps_total
+            ),
+            PlayerInfoLocale::English => format!(
+                "V {}/{} · A {}/{}",
+                health.video_gaps_delta,
+                health.video_gaps_total,
+                health.audio_gaps_delta,
+                health.audio_gaps_total
+            ),
+        };
+        info_row(ui, text("流缺口", "Stream gaps"), gaps_text);
+        let render_text = match (health.decoded_fps, health.ui_fps, health.render_evidence) {
+            (Some(dec), Some(ui_fps), RenderEvidenceState::Available) => {
+                format!("{dec:.1} / {ui_fps:.1} fps")
+            }
+            (Some(dec), None, RenderEvidenceState::Available) => {
+                format!("{dec:.1} / — fps")
+            }
+            (Some(dec), _, RenderEvidenceState::Background) => match locale {
+                PlayerInfoLocale::Chinese => format!("{dec:.1} fps · 后台"),
+                PlayerInfoLocale::English => format!("{dec:.1} fps · Background"),
+            },
+            (Some(dec), _, RenderEvidenceState::Unavailable) => match locale {
+                PlayerInfoLocale::Chinese => format!("{dec:.1} fps · 无渲染证据"),
+                PlayerInfoLocale::English => format!("{dec:.1} fps · No render evidence"),
+            },
+            (_, _, RenderEvidenceState::Background) => text("后台", "Background").to_owned(),
+            (_, _, RenderEvidenceState::Unavailable) => {
+                text("无渲染证据", "No render evidence").to_owned()
+            }
+            (None, Some(ui_fps), RenderEvidenceState::Available) => {
+                format!("— / {ui_fps:.1} fps")
+            }
+            (None, None, RenderEvidenceState::Available) => {
+                verdict_label(locale, HealthVerdict::Unknown).to_owned()
+            }
+        };
+        info_row(ui, text("解码 / 渲染", "Decode / render"), render_text);
+        let late_text = match (health.render_evidence, health.video_late_delta) {
+            (RenderEvidenceState::Available, Some(late)) => format!("{late}"),
+            _ => verdict_label(locale, HealthVerdict::Unknown).to_owned(),
+        };
+        let err_total = health
+            .video_errors_delta
+            .saturating_add(health.audio_errors_delta);
+        let pace_detail = match locale {
+            PlayerInfoLocale::Chinese => format!(
+                "迟到 {late_text} · 解码错 {err_total} · 欠载 {}/{}",
+                health.audio_underruns_delta, health.audio_underruns_total
+            ),
+            PlayerInfoLocale::English => format!(
+                "Late {late_text} · Err {err_total} · Underrun {}/{}",
+                health.audio_underruns_delta, health.audio_underruns_total
+            ),
+        };
+        info_row(ui, text("异常计数", "Anomalies"), pace_detail);
+        let active = health.active_signals();
+        let signals_text = if active.is_empty() {
+            text("无", "None").to_owned()
+        } else {
+            active
+                .iter()
+                .map(|s| signal_label(locale, *s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        info_row(ui, text("异常信号", "Signals"), signals_text);
+    }
+}
+
+fn verdict_label(locale: PlayerInfoLocale, verdict: HealthVerdict) -> &'static str {
+    match (locale, verdict) {
+        (PlayerInfoLocale::Chinese, HealthVerdict::Unknown) => "未知",
+        (PlayerInfoLocale::Chinese, HealthVerdict::Healthy) => "正常",
+        (PlayerInfoLocale::Chinese, HealthVerdict::Degraded) => "降级",
+        (PlayerInfoLocale::Chinese, HealthVerdict::Unhealthy) => "异常",
+        (PlayerInfoLocale::English, HealthVerdict::Unknown) => "Unknown",
+        (PlayerInfoLocale::English, HealthVerdict::Healthy) => "Healthy",
+        (PlayerInfoLocale::English, HealthVerdict::Degraded) => "Degraded",
+        (PlayerInfoLocale::English, HealthVerdict::Unhealthy) => "Unhealthy",
+    }
+}
+
+fn signal_label(locale: PlayerInfoLocale, signal: HealthSignal) -> &'static str {
+    match (locale, signal) {
+        (PlayerInfoLocale::Chinese, HealthSignal::HighRtt) => "高往返延迟",
+        (PlayerInfoLocale::Chinese, HealthSignal::UplinkLoss) => "上行丢包",
+        (PlayerInfoLocale::Chinese, HealthSignal::LowHeadroom) => "连接余量偏低",
+        (PlayerInfoLocale::Chinese, HealthSignal::CreditStall) => "发送流控阻塞",
+        (PlayerInfoLocale::Chinese, HealthSignal::StreamsEvicted) => "接收流被驱逐",
+        (PlayerInfoLocale::Chinese, HealthSignal::EncoderSkipped) => "编码跳帧",
+        (PlayerInfoLocale::Chinese, HealthSignal::EncoderOverloaded) => "本机编码过载",
+        (PlayerInfoLocale::Chinese, HealthSignal::VideoGap) => "视频流缺口",
+        (PlayerInfoLocale::Chinese, HealthSignal::AudioGap) => "音频流缺口",
+        (PlayerInfoLocale::Chinese, HealthSignal::AudioUnderrun) => "音频欠载",
+        (PlayerInfoLocale::Chinese, HealthSignal::DecodeError) => "解码错误",
+        (PlayerInfoLocale::Chinese, HealthSignal::LateFrames) => "帧迟到丢弃",
+        (PlayerInfoLocale::Chinese, HealthSignal::PlayoutStall) => "播放停滞",
+        (PlayerInfoLocale::Chinese, HealthSignal::VideoPayloadWithoutDecode) => "有入流无解码",
+        (PlayerInfoLocale::Chinese, HealthSignal::VideoDecodedWithoutUi) => "已解码无界面接收",
+        (PlayerInfoLocale::English, HealthSignal::HighRtt) => "High RTT",
+        (PlayerInfoLocale::English, HealthSignal::UplinkLoss) => "Uplink loss",
+        (PlayerInfoLocale::English, HealthSignal::LowHeadroom) => "Low headroom",
+        (PlayerInfoLocale::English, HealthSignal::CreditStall) => "Credit stall",
+        (PlayerInfoLocale::English, HealthSignal::StreamsEvicted) => "Streams evicted",
+        (PlayerInfoLocale::English, HealthSignal::EncoderSkipped) => "Encoder skipped",
+        (PlayerInfoLocale::English, HealthSignal::EncoderOverloaded) => "Encoder overloaded",
+        (PlayerInfoLocale::English, HealthSignal::VideoGap) => "Video gap",
+        (PlayerInfoLocale::English, HealthSignal::AudioGap) => "Audio gap",
+        (PlayerInfoLocale::English, HealthSignal::AudioUnderrun) => "Audio underrun",
+        (PlayerInfoLocale::English, HealthSignal::DecodeError) => "Decode error",
+        (PlayerInfoLocale::English, HealthSignal::LateFrames) => "Late frames",
+        (PlayerInfoLocale::English, HealthSignal::PlayoutStall) => "Playout stall",
+        (PlayerInfoLocale::English, HealthSignal::VideoPayloadWithoutDecode) => {
+            "Payload without decode"
+        }
+        (PlayerInfoLocale::English, HealthSignal::VideoDecodedWithoutUi) => "Decoded without UI",
+    }
 }
 
 fn info_section(ui: &mut Ui, label: &str) {
@@ -709,6 +991,7 @@ mod tests {
             audio_codec: Some("opus"),
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
+            health: None,
         }
     }
 
@@ -951,6 +1234,102 @@ mod tests {
             "value should align to right edge, got right={}",
             value.right()
         );
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn developer_health_details_render_layered_fields_in_chinese_and_english() {
+        let mut health = WatchHealthView {
+            debounced: HealthVerdict::Degraded,
+            connection_attributed: true,
+            rtt_ms: Some(420),
+            rtt_verdict: HealthVerdict::Degraded,
+            video_gaps_delta: 2,
+            video_gaps_total: 5,
+            audio_gaps_delta: 1,
+            audio_gaps_total: 3,
+            audio_underruns_delta: 1,
+            audio_underruns_total: 4,
+            video_errors_delta: 1,
+            audio_errors_delta: 0,
+            video_late_delta: Some(3),
+            decoded_fps: Some(29.5),
+            ui_fps: Some(29.0),
+            render_evidence: RenderEvidenceState::Available,
+            signals_len: 2,
+            ..Default::default()
+        };
+        health.signals[0] = HealthSignal::HighRtt;
+        health.signals[1] = HealthSignal::VideoGap;
+
+        for (locale, expected) in [
+            (
+                PlayerInfoLocale::Chinese,
+                &[
+                    "本地健康诊断",
+                    "诊断状态",
+                    "降级",
+                    "连接往返",
+                    "420 ms (降级)",
+                    "流缺口",
+                    "视频 2/5 · 音频 1/3",
+                    "解码 / 渲染",
+                    "29.5 / 29.0 fps",
+                    "高往返延迟, 视频流缺口",
+                ][..],
+            ),
+            (
+                PlayerInfoLocale::English,
+                &[
+                    "Local health",
+                    "Diagnostic status",
+                    "Degraded",
+                    "Connection RTT",
+                    "420 ms (Degraded)",
+                    "Stream gaps",
+                    "V 2/5 · A 1/3",
+                    "Decode / render",
+                    "29.5 / 29.0 fps",
+                    "High RTT, Video gap",
+                ][..],
+            ),
+        ] {
+            let mut info = snapshot(None, Some("videotoolbox"));
+            info.developer_mode = true;
+            info.health = Some(health);
+            let mut out = egui::Context::default().run_ui(Default::default(), |root| {
+                show_player_info(root, locale, info, None);
+            });
+            let texts: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            for item in expected {
+                assert!(texts.contains(item), "missing {item:?} in {texts:?}");
+            }
+            out.textures_delta.clear();
+        }
+
+        // Ordinary mode must hide developer health rows.
+        let mut ordinary = snapshot(None, Some("videotoolbox"));
+        ordinary.developer_mode = false;
+        ordinary.health = Some(health);
+        let mut out = egui::Context::default().run_ui(Default::default(), |root| {
+            show_player_info(root, PlayerInfoLocale::English, ordinary, None);
+        });
+        let texts: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(!texts.contains(&"Local health"));
         out.textures_delta.clear();
     }
 }

@@ -651,6 +651,7 @@ async fn run(
             if write.dropped_sample_frames > 0 {
                 anchored = false;
             }
+            payload.observe_underruns(playback.sink.stats().underruns);
             output_trusted &= clock.observe_write(
                 buffered_before,
                 write.accepted_sample_frames,

@@ -339,6 +339,7 @@ impl PublishTarget {
         Self {
             origin,
             bandwidth: PublishBandwidthSource::Nearby(peers),
+            monitor: None,
         }
     }
 

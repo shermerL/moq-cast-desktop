@@ -164,6 +164,7 @@ pub(super) struct VideoScheduler<T> {
 pub(super) struct VideoAdvance<T> {
     pub(super) due: Option<T>,
     pub(super) deadline: Option<Instant>,
+    pub(super) skipped_due: usize,
 }
 
 impl<T> Default for VideoScheduler<T> {
@@ -229,9 +230,13 @@ impl<T> VideoScheduler<T> {
         let clock = audio.or(self.fallback);
         let now = clock.map(|clock| clock.now_at(wall));
         let mut due = None;
+        let mut skipped_due = 0_usize;
         while self.queue.front().is_some_and(|frame| {
             now.is_none_or(|now| frame.timestamp <= now.saturating_add(VIDEO_EARLY_TOLERANCE))
         }) {
+            if due.is_some() {
+                skipped_due += 1;
+            }
             due = self.queue.pop_front().map(|frame| frame.value);
         }
         let deadline = match (clock, self.queue.front()) {
@@ -240,7 +245,11 @@ impl<T> VideoScheduler<T> {
             }
             _ => None,
         };
-        VideoAdvance { due, deadline }
+        VideoAdvance {
+            due,
+            deadline,
+            skipped_due,
+        }
     }
 }
 

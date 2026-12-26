@@ -28,8 +28,9 @@ pub use player::{
     player_surface, player_toolbar, player_toolbar_at, player_volume_control,
 };
 pub use player_info::{
-    PlayerAudioState, PlayerFrameSample, PlayerInfoLocale, PlayerInfoResponse, PlayerInfoSnapshot,
-    PlayerInfoState, player_info_control,
+    HealthSignal, HealthVerdict, PlayerAudioState, PlayerFrameSample, PlayerInfoLocale,
+    PlayerInfoResponse, PlayerInfoSnapshot, PlayerInfoState, RenderEvidenceState, WatchHealthView,
+    player_info_control,
 };
 pub use row::{
     DetailRowSpec, DeviceBadgeSpec, DeviceListItemSpec, DeviceListSpec, DeviceRowSpec,

@@ -68,6 +68,8 @@ pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
     bandwidth: Option<crate::relay::PublishBandwidth>,
     #[cfg(target_os = "linux")]
+    monitor: Option<moq_tokio::connection::Monitor>,
+    #[cfg(target_os = "linux")]
     catalog: moq_mux::catalog::Producer,
     #[cfg(target_os = "linux")]
     video: crate::video_format::ShareVideo,
@@ -100,6 +102,7 @@ impl Publication {
                 route,
                 catalog,
                 bandwidth: target.video_bandwidth(options.video.format),
+                monitor: target.monitor(),
                 system_audio: options.system_audio,
                 video: options.video,
                 source: options.source,
@@ -217,7 +220,14 @@ impl Publication {
                     });
                     // Keep the capture future out of the nested monitoring and readiness futures.
                     tokio::pin!(video);
-                    let video = payload::video(tracks.video, &self.catalog, publication, video);
+                    let video = payload::video(
+                        tracks.video,
+                        tracks.health,
+                        &self.catalog,
+                        publication,
+                        self.monitor.take(),
+                        video,
+                    );
                     let video = local_video::run(video, &self.catalog, ready);
                     let tracks_run =
                         self.run_tracks(video, tracks.audio, audio_bandwidth, audio_failed);
