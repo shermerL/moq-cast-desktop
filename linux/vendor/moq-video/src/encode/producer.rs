@@ -12,6 +12,61 @@ use super::encoder::{Codec, Config};
 use super::publisher::{Finished, Publisher};
 use crate::{Error, Frame};
 
+/// Receives the active video track's demand and bitrate ceiling as a [`Producer`] opens,
+/// moves to a new track, updates its ceiling, or ends.
+#[derive(Clone)]
+pub struct TrackObserver {
+	tx: tokio::sync::watch::Sender<Option<(moq_net::track::Demand, Rate)>>,
+}
+
+impl TrackObserver {
+	/// Wrap a watch sender that receives `Some((demand, ceiling))` while the track is active
+	/// and `None` when the producer finishes or drops.
+	pub fn new(tx: tokio::sync::watch::Sender<Option<(moq_net::track::Demand, Rate)>>) -> Self {
+		Self { tx }
+	}
+
+	fn set(&self, demand: moq_net::track::Demand, ceiling: Rate) {
+		self.tx.send_replace(Some((demand, ceiling)));
+	}
+
+	fn clear(&self) {
+		self.tx.send_replace(None);
+	}
+}
+
+impl std::fmt::Debug for TrackObserver {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("TrackObserver").finish_non_exhaustive()
+	}
+}
+
+/// Clears a [`TrackObserver`] when the [`Producer`] finishes or drops.
+struct TrackRegistration(Option<TrackObserver>);
+
+impl TrackRegistration {
+	fn new(observer: Option<TrackObserver>, demand: &moq_net::track::Demand, ceiling: Rate) -> Self {
+		if let Some(observer) = &observer {
+			observer.set(demand.clone(), ceiling);
+		}
+		Self(observer)
+	}
+
+	fn update(&self, demand: &moq_net::track::Demand, ceiling: Rate) {
+		if let Some(observer) = &self.0 {
+			observer.set(demand.clone(), ceiling);
+		}
+	}
+}
+
+impl Drop for TrackRegistration {
+	fn drop(&mut self) {
+		if let Some(observer) = &self.0 {
+			observer.clear();
+		}
+	}
+}
+
 /// Encode and publication policy for [`Producer`].
 ///
 /// `#[non_exhaustive]`: construct via [`Options::new`] and set fields, so new knobs can be added
@@ -45,6 +100,9 @@ pub struct Options {
 	/// the track priority one below the lower rendition's, so the allocator fills that one first.
 	/// Needs a [`bandwidth`](Self::bandwidth) to follow, and a ceiling above the lower one's.
 	pub lower: Option<Rung>,
+	/// Optional observer notified with the active track's demand and ceiling on creation,
+	/// track switch, ceiling update, and release.
+	pub track_observer: Option<TrackObserver>,
 }
 
 impl Options {
@@ -55,6 +113,7 @@ impl Options {
 			config,
 			bandwidth: moq_net::bandwidth::Allocator::unlimited(),
 			lower: None,
+			track_observer: None,
 		}
 	}
 }
@@ -131,6 +190,8 @@ pub struct Producer {
 	reservation: Arc<moq_net::bandwidth::Reservation>,
 	/// The track `reservation` claims on, which stays the published one until a frame moves it.
 	demand: moq_net::track::Demand,
+	/// Reports the active track's demand and ceiling, clearing on finish or drop.
+	track_registration: TrackRegistration,
 	/// `None` once retired: the grant ended for good, so the encoder holds its rate.
 	grant: Option<rate::Grant>,
 	/// What the encoder produces, or reopens at.
@@ -166,6 +227,7 @@ pub struct Opened {
 	sink: Sink,
 	bandwidth: moq_net::bandwidth::Allocator,
 	lower: Option<Rung>,
+	track_observer: Option<TrackObserver>,
 }
 
 impl Opened {
@@ -177,6 +239,7 @@ impl Opened {
 			config,
 			bandwidth,
 			lower,
+			track_observer,
 		} = options;
 		let ceiling = config.resolved_bitrate();
 		if let Some(below) = lower.as_ref().and_then(|lower| lower.ceiling(&kio::Waiter::noop()))
@@ -200,6 +263,7 @@ impl Opened {
 			sink,
 			bandwidth,
 			lower,
+			track_observer,
 		})
 	}
 
@@ -257,8 +321,15 @@ impl Opened {
 			.as_ref()
 			.map_or(hang::catalog::PRIORITY.video, |lower| lower.priority.saturating_sub(1));
 		let track = create(catalog.track_info(priority))?;
-		let mut producer =
-			Producer::with_track(track, &catalog, self.config, self.rendition, self.bandwidth, self.lower)?;
+		let mut producer = Producer::with_track_observed(
+			track,
+			&catalog,
+			self.config,
+			self.rendition,
+			self.bandwidth,
+			self.lower,
+			self.track_observer,
+		)?;
 		producer.encoding = Encoding::Open(self.sink);
 		Ok(producer)
 	}
@@ -312,13 +383,27 @@ impl Producer {
 
 	/// Publish `rendition` on `track` with no encoder open yet: the next frame written, or
 	/// [`open`](Self::open), opens one.
+	#[cfg(test)]
 	pub(crate) fn with_track<E: CatalogExt>(
+		track: moq_net::track::Producer,
+		catalog: &moq_mux::catalog::Producer<E>,
+		config: Config,
+		rendition: hang::catalog::VideoConfig,
+		allocator: moq_net::bandwidth::Allocator,
+		lower: Option<Rung>,
+	) -> Result<Self, Error> {
+		Self::with_track_observed(track, catalog, config, rendition, allocator, lower, None)
+	}
+
+	/// Publish `rendition` on `track`, optionally reporting active track changes to `track_observer`.
+	pub(crate) fn with_track_observed<E: CatalogExt>(
 		track: moq_net::track::Producer,
 		catalog: &moq_mux::catalog::Producer<E>,
 		mut config: Config,
 		rendition: hang::catalog::VideoConfig,
 		allocator: moq_net::bandwidth::Allocator,
 		lower: Option<Rung>,
+		track_observer: Option<TrackObserver>,
 	) -> Result<Self, Error> {
 		let priority = track.info().priority;
 		// A refused rendition drops the track unfinished.
@@ -331,6 +416,7 @@ impl Producer {
 		config.bitrate = Some(ceiling);
 		let demand = publisher.demand();
 		let reservation = Arc::new(allocator.reserve(&demand, ceiling));
+		let track_registration = TrackRegistration::new(track_observer, &demand, ceiling);
 		let grant = rate::Grant::new(reservation.consume(), policy(ceiling, lower.as_ref()));
 		publisher.report_bitrate(ceiling);
 		Ok(Self {
@@ -343,6 +429,7 @@ impl Producer {
 			allocator,
 			reservation,
 			demand,
+			track_registration,
 			grant: Some(grant),
 			target: rate::Target::Enabled(ceiling),
 			watched: false,
@@ -461,6 +548,7 @@ impl Producer {
 			*ceiling = bitrate;
 		}
 		self.reservation.update(bitrate);
+		self.track_registration.update(&self.demand, bitrate);
 		// The grant follows from the rate the encoder applied itself, even when the ceiling is
 		// unchanged and the policy with it, so a grant below it retunes back down.
 		if let Some(grant) = self.grant.as_mut() {
@@ -498,11 +586,12 @@ impl Producer {
 			mut marked,
 			ceiling,
 			reservation,
+			track_registration,
 			..
 		} = self;
 		// The claim goes before the drain, so siblings can take the room while the last frames go
 		// out, and the ceiling closes, so a rung above stops counting on this one now.
-		drop((ceiling, reservation));
+		drop((ceiling, reservation, track_registration));
 		let drained = match encoding {
 			Encoding::Open(mut sink) => {
 				async {
@@ -536,6 +625,7 @@ impl Producer {
 			*current = ceiling;
 		}
 		self.reservation.update(ceiling);
+		self.track_registration.update(&self.demand, ceiling);
 		if self.grant.is_some() {
 			self.grant = Some(rate::Grant::new(
 				self.reservation.consume(),
@@ -700,6 +790,7 @@ impl Producer {
 		let ceiling = *self.ceiling.read();
 		self.reservation = Arc::new(self.allocator.reserve(&demand, ceiling));
 		self.demand = demand;
+		self.track_registration.update(&self.demand, ceiling);
 		if let Some(grant) = self.grant.as_mut() {
 			let mut moved = rate::Grant::new(self.reservation.consume(), grant.policy().clone());
 			moved.assume(self.target);

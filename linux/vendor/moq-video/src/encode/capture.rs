@@ -26,7 +26,7 @@ use crate::{Color, Error, FrameRate, Size, capture};
 
 use super::cuts::Cuts;
 use super::encoder::{self, Codec};
-use super::producer::{Producer, suffix};
+use super::producer::{Producer, TrackObserver, suffix};
 
 /// Last-resort framerate when neither the caller nor the camera reports one.
 const DEFAULT_FRAMERATE: FrameRate = FrameRate::integer(30);
@@ -102,6 +102,8 @@ pub struct Capture {
 	/// [`on_demand`](Self::on_demand) says, and with `on_demand` the source stays open while any
 	/// rendition is watched. A name that repeats fails [`publish_capture`].
 	pub renditions: Vec<Rendition>,
+	/// Optional observer notified with the captured rendition's active track demand and ceiling.
+	pub track_observer: Option<TrackObserver>,
 }
 
 /// A smaller rendition a [`Capture`] scales from its frames, published as `video/<name>`.
@@ -604,16 +606,19 @@ impl<E: CatalogExt> Driver<E> {
 			unreachable!("a driver runs once")
 		};
 		let mut producers: Vec<Producer> = Vec::with_capacity(tracks.len());
-		for ((track, config), rendition) in tracks.iter().zip(configs).zip(renditions) {
+		let original = tracks.len().saturating_sub(1);
+		for (index, ((track, config), rendition)) in tracks.iter().zip(configs).zip(renditions).enumerate() {
 			// Each rendition is the next rung up from the one before it.
 			let lower = producers.last().map(Producer::rung);
-			producers.push(Producer::with_track(
+			let observer = (index == original).then(|| options.track_observer.clone()).flatten();
+			producers.push(Producer::with_track_observed(
 				track.clone(),
 				&self.catalog,
 				config,
 				rendition,
 				options.bandwidth.clone(),
 				lower,
+				observer,
 			)?);
 		}
 		self.owned = Owned::Producers(producers);

@@ -376,7 +376,7 @@ async fn check_publish_grant(version: &str) {
         Some(publish.route(denied, Default::default()).unwrap())
     };
     let target = publisher.start_publish(&mut state, allowed).unwrap();
-    assert!(target.uplink.is_some());
+    assert!(matches!(target.bandwidth, PublishBandwidthSource::Relay(_)));
     let publish = target.origin;
     assert!(state.error.is_none());
     let accepted = publish.route(allowed, Default::default()).unwrap();

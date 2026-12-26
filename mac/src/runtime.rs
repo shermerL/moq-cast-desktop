@@ -1573,7 +1573,7 @@ fn start_share(
     };
     publication.start(
         start.generation.value(),
-        relay::PublishTarget::nearby(services.publish_origin()),
+        relay::PublishTarget::nearby(services.publish_origin(), services.publish_allocators()),
         publication::Destination::Nearby(services.local_peer_id().to_owned()),
         start.selection,
         video,

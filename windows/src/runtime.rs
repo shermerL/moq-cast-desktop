@@ -1513,7 +1513,10 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 snapshot.route = MediaRoute::Nearby;
                 start_publication(
                     snapshot,
-                    &relay::PublishTarget::nearby(active.sessions.publish_origin().clone()),
+                    &relay::PublishTarget::nearby(
+                        active.sessions.publish_origin().clone(),
+                        active.sessions.publish_allocators(),
+                    ),
                     PublicationRequest {
                         path,
                         system_audio,

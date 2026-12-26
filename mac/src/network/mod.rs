@@ -205,6 +205,10 @@ impl Services {
         self.sessions.publish_origin()
     }
 
+    pub(crate) fn publish_allocators(&self) -> crate::relay::NearbyPeers {
+        self.sessions.publish_allocators()
+    }
+
     fn handle_input(&mut self, input: Input) {
         match input {
             Input::Discovery(Some((mdns::Event::Found(peer), txt))) => {

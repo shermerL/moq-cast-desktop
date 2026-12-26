@@ -186,10 +186,16 @@ enum RelayConnection {
     Connected(Connection),
 }
 
+enum PublishBandwidthSource {
+    Relay(moq_net::bandwidth::Allocator),
+    #[allow(dead_code)]
+    Nearby(NearbyPeers),
+}
+
 /// Keep the publishing origin and its uplink tied to the same authorized connection.
 pub(crate) struct PublishTarget {
     pub(crate) origin: moq_net::origin::Producer,
-    uplink: Option<moq_net::bandwidth::Allocator>,
+    bandwidth: PublishBandwidthSource,
 }
 
 pub(crate) struct Owner {
@@ -277,7 +283,7 @@ impl Owner {
         }
         Ok(PublishTarget {
             origin: self.publish.clone(),
-            uplink: Some(connection.allocator()),
+            bandwidth: PublishBandwidthSource::Relay(connection.allocator()),
         })
     }
 

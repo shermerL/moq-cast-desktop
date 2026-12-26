@@ -88,6 +88,7 @@ pub(super) async fn run_listener(
     mut listener: moq_tokio::Listener,
     credential: String,
     origins: SessionOrigins,
+    allocators: crate::relay::NearbyAllocators,
     events: mpsc::Sender<RuntimeEvent>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<(), String> {
@@ -115,9 +116,11 @@ pub(super) async fn run_listener(
         let events = events.clone();
         let credential = credential.clone();
         let origins = origins.clone();
+        let allocators = allocators.clone();
         sessions.spawn(async move {
             match accept(request, &credential, origins).await {
                 Ok(session) => {
+                    let _allocator = allocators.insert_inbound(id, session.allocator());
                     tracing::debug!(
                         stage = "transport",
                         inbound_id = id,
@@ -130,6 +133,7 @@ pub(super) async fn run_listener(
                         })
                         .await;
                     let reason = crate::bandwidth::inbound(&session, id).await;
+                    drop(_allocator);
                     tracing::debug!(
                         stage = "transport",
                         inbound_id = id,
