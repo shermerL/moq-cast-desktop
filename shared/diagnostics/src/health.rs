@@ -766,6 +766,8 @@ pub struct SessionTracker {
     seq: u64,
     transition_seq: u64,
     last_end: Option<Duration>,
+    last_video_generation: Option<u64>,
+    last_audio_generation: Option<u64>,
     prev_transport: Option<TransportSnapshot>,
     prev_publisher: Option<PublisherBaseline>,
     debouncer: Debouncer,
@@ -792,6 +794,8 @@ impl SessionTracker {
             seq: 0,
             transition_seq: 0,
             last_end: None,
+            last_video_generation: None,
+            last_audio_generation: None,
             prev_transport: None,
             prev_publisher: None,
             debouncer: Debouncer::default(),
@@ -812,6 +816,8 @@ impl SessionTracker {
     pub fn reset(&mut self, reason: Reset) {
         self.active = false;
         self.last_end = None;
+        self.last_video_generation = None;
+        self.last_audio_generation = None;
         self.prev_transport = None;
         self.prev_publisher = None;
         self.encoder_overload.reset();
@@ -821,7 +827,7 @@ impl SessionTracker {
         }
         if matches!(
             reason,
-            Reset::Replaced | Reset::NoDemand | Reset::SamplingStopped
+            Reset::Replaced | Reset::NoDemand | Reset::SamplingStopped | Reset::Stale
         ) {
             self.latest = None;
         }
@@ -988,8 +994,20 @@ impl SessionTracker {
             return Some(window);
         }
 
+        let track_replaced = self
+            .last_video_generation
+            .is_some_and(|prev| input.video_generation != Some(prev))
+            || self
+                .last_audio_generation
+                .is_some_and(|prev| input.audio_generation != Some(prev));
+        if track_replaced {
+            self.reset(Reset::Replaced);
+        }
+
         self.active = true;
         self.last_end = Some(input.end);
+        self.last_video_generation = input.video_generation;
+        self.last_audio_generation = input.audio_generation;
 
         let mut signals = Vec::new();
         let (transport, transport_reset) = grade_transport(
@@ -1020,13 +1038,19 @@ impl SessionTracker {
         }
         self.suggest_720p_next_share = false;
 
+        let reset = if track_replaced {
+            Some(Reset::Replaced)
+        } else {
+            transport_reset
+        };
+
         let window = HealthWindow {
             seq: self.next_seq(),
             role: Role::Viewer,
             interval_ms: duration_ms(interval),
             verdict,
             stale: false,
-            reset: transport_reset,
+            reset,
             transport,
             media,
             signals,
@@ -1338,14 +1362,19 @@ fn grade_publisher_media(
         summary.codec_verdict = Verdict::Unhealthy;
     }
 
-    // Never misattribute transport flow-control credit stalls to local encoder overload.
+    // Never misattribute transport flow-control credit stalls or capture-side frame
+    // replacements (`sent.skipped` in `Lane::take`) to local encoder overload.
+    // Keep `skipped_verdict` for developer diagnostics and require independent local
+    // encoder overload evidence (`encode_time_overloaded`) before surfacing ordinary-mode advice.
     let backpressure_ambiguous = transport.credit_stalls.is_some_and(|count| count > 0);
     let overload_verdict = if backpressure_ambiguous {
         Verdict::Unknown
     } else if input.encode_time_overloaded {
         Verdict::Unhealthy
+    } else if previous.is_some() {
+        Verdict::Healthy
     } else {
-        summary.skipped_verdict
+        Verdict::Unknown
     };
 
     (summary, reset, overload_verdict)
@@ -1385,11 +1414,18 @@ fn grade_viewer_media(
     let ui_zero = input.video_ui_delta.is_some_and(|frames| frames == 0)
         || input.ui_fps.is_some_and(|fps| fps == 0.0);
 
-    let total_media_frames = input
+    // `video_decoded_delta` counts successfully decoded frames (so video decode errors are
+    // disjoint), whereas `moq-audio`'s `Stats::frames` already counts packets read including
+    // rejected packets (so audio errors must not be added to the denominator a second time).
+    let video_attempts = input
         .video_decoded_delta
         .unwrap_or(0)
-        .saturating_add(input.audio_frames_delta.unwrap_or(0))
-        .saturating_add(summary.decode_errors);
+        .saturating_add(input.video_errors_delta);
+    let audio_attempts = input
+        .audio_frames_delta
+        .unwrap_or(0)
+        .max(input.audio_errors_delta);
+    let total_media_frames = video_attempts.saturating_add(audio_attempts);
     let error_ratio = if total_media_frames > 0 {
         ratio(summary.decode_errors, total_media_frames)
     } else if summary.decode_errors > 0 {
@@ -1444,10 +1480,12 @@ fn grade_viewer_media(
     // Without foreground render evidence, late and stalled MUST remain Unknown and
     // DecodedWithoutUi MUST NOT trigger.
     if input.render_evidence == RenderEvidence::Available {
+        // All desktop players increment `decoded` before scheduler late-frame drops, so late
+        // frames are already included in `video_decoded_delta` and must not be added again.
         let late_denom = input
             .video_decoded_delta
             .unwrap_or(0)
-            .saturating_add(input.video_late_delta.unwrap_or(0));
+            .max(input.video_late_delta.unwrap_or(0));
         let late_ratio = input
             .video_late_delta
             .and_then(|late| ratio(late, late_denom));
@@ -1823,17 +1861,116 @@ mod tests {
         t.reset(Reset::SamplingStopped);
         assert_eq!(t.view().debounced, Verdict::Unknown);
         assert!(!t.view().active);
+        assert!(t.view().latest.is_none());
+
+        // Direct Reset::Stale (e.g. interrupted playback tick) clears live signals while
+        // preserving bounded historical export windows and transitions.
+        let mut t = SessionTracker::new(Role::Viewer, 1);
+        trigger_unhealthy(&mut t);
+        assert!(t.view().latest.is_some());
+        t.reset(Reset::Stale);
+        assert_eq!(t.view().debounced, Verdict::Unknown);
+        assert!(t.view().latest.is_none());
+        assert!(!t.recent_windows().is_empty());
+        assert!(!t.transitions().is_empty());
+    }
+
+    #[test]
+    fn viewer_decoder_and_audio_generation_changes_reset_streaks_and_alerts() {
+        // Confirmed decoder alert clears immediately when decoder generation changes or is removed.
+        let mut t = SessionTracker::new(Role::Viewer, 1);
+        let severe_video = |second, video_gen| ViewerWindowInput {
+            video_generation: video_gen,
+            audio_generation: Some(1),
+            video_mbps: Some(2.0),
+            decoded_fps: Some(0.0),
+            video_decoded_delta: Some(0),
+            ..healthy_viewer_window(second)
+        };
+        t.observe_viewer(&severe_video(0, Some(1))).unwrap();
+        t.observe_viewer(&severe_video(1, Some(1))).unwrap();
+        assert_eq!(t.view().debounced, Verdict::Unhealthy);
+
+        // Swapping to video decoder generation 2 resets before grading the new window.
+        let swapped = t
+            .observe_viewer(&ViewerWindowInput {
+                video_generation: Some(2),
+                audio_generation: Some(1),
+                ..healthy_viewer_window(2)
+            })
+            .unwrap();
+        assert_eq!(swapped.reset, Some(Reset::Replaced));
+        assert_eq!(t.view().debounced, Verdict::Healthy);
+
+        // Two audio gap windows on audio generation 1 + one on generation 2 must NOT combine into 3.
+        let mut t2 = SessionTracker::new(Role::Viewer, 2);
+        let audio_gap = |second, audio_gen| ViewerWindowInput {
+            video_generation: Some(1),
+            audio_generation: audio_gen,
+            audio_gaps_delta: 1,
+            audio_gaps_total: second + 1,
+            ..healthy_viewer_window(second)
+        };
+        t2.observe_viewer(&audio_gap(0, Some(1))).unwrap();
+        t2.observe_viewer(&audio_gap(1, Some(1))).unwrap();
+        assert_eq!(t2.view().debounced, Verdict::Unknown);
+        let w2 = t2.observe_viewer(&audio_gap(2, Some(2))).unwrap();
+        assert_eq!(w2.reset, Some(Reset::Replaced));
+        assert_eq!(t2.view().debounced, Verdict::Unknown);
+
+        // Removing the audio reader (Some(2) -> None) also resets streaks.
+        let w3 = t2.observe_viewer(&audio_gap(3, None)).unwrap();
+        assert_eq!(w3.reset, Some(Reset::Replaced));
+        assert_eq!(t2.view().debounced, Verdict::Unknown);
+    }
+
+    #[test]
+    fn viewer_late_and_audio_error_ratios_hit_exact_five_percent_boundary_without_double_counting()
+    {
+        // 1 late frame out of 20 decoded frames = 5.00% (>= 0.05 Unhealthy threshold).
+        let mut late_tracker = SessionTracker::new(Role::Viewer, 1);
+        let late_w = late_tracker
+            .observe_viewer(&ViewerWindowInput {
+                video_decoded_delta: Some(20),
+                video_ui_delta: Some(19),
+                decoded_fps: Some(20.0),
+                ui_fps: Some(19.0),
+                video_late_delta: Some(1),
+                render_evidence: RenderEvidence::Available,
+                ..healthy_viewer_window(0)
+            })
+            .unwrap();
+        assert!((late_w.media.late_ratio.unwrap() - 0.05).abs() < 1e-12);
+        assert_eq!(late_w.media.late_verdict, Verdict::Unhealthy);
+
+        // 1 refused audio packet out of 20 read audio packets (Stats::frames already includes
+        // refused packets) = 5.00% (>= 0.05 Unhealthy threshold).
+        let mut err_tracker = SessionTracker::new(Role::Viewer, 2);
+        let err_w = err_tracker
+            .observe_viewer(&ViewerWindowInput {
+                video_decoded_delta: Some(0),
+                video_ui_delta: Some(0),
+                decoded_fps: Some(0.0),
+                ui_fps: Some(0.0),
+                video_mbps: Some(0.0),
+                audio_frames_delta: Some(20),
+                audio_errors_delta: 1,
+                ..healthy_viewer_window(0)
+            })
+            .unwrap();
+        assert!((err_w.media.error_ratio.unwrap() - 0.05).abs() < 1e-12);
+        assert_eq!(err_w.media.error_verdict, Verdict::Unhealthy);
     }
 
     #[test]
     fn publisher_overload_advice_requires_confirmed_local_overload_above_720p() {
-        let mut tracker = SessionTracker::new(Role::Publisher, 1);
         let make = |sec: u64,
                     frames: u64,
                     skipped: u64,
                     limit: (u32, u32),
                     size: (u32, u32),
-                    credit_stalls: u64| PublisherWindowInput {
+                    credit_stalls: u64,
+                    encode_time_overloaded: bool| PublisherWindowInput {
             start: secs(sec),
             end: secs(sec + 1),
             demand_active: true,
@@ -1843,6 +1980,7 @@ mod tests {
             keyframes: sec + 1,
             skipped,
             target_bitrate_bps: Some(4_000_000),
+            encode_time_overloaded,
             send_limit: Some(limit),
             published_size: Some(size),
             transport: TransportSnapshot {
@@ -1852,49 +1990,88 @@ mod tests {
             ..PublisherWindowInput::default()
         };
 
-        // Baseline window (sec 0)
+        // Capture-only skipped replacements (encode_time_overloaded=false) at 1080p still grade
+        // skipped_verdict for developer diagnostics, but NEVER fire ordinary-mode 720p advice —
+        // even with unattributed transport.
+        let mut capture_only = SessionTracker::new(Role::Publisher, 10);
+        for (sec, frames, skipped) in [(0, 28, 0), (1, 56, 2), (2, 84, 4), (3, 112, 6)] {
+            let mut input = make(sec, frames, skipped, (1920, 1080), (1920, 1080), 0, false);
+            input.transport = TransportSnapshot {
+                attribution: TransportAttribution::Unattributed,
+                ..Default::default()
+            };
+            capture_only.observe_publisher(&input).unwrap();
+        }
+        assert_eq!(capture_only.view().debounced, Verdict::Unhealthy);
+        assert!(
+            capture_only
+                .view()
+                .latest
+                .unwrap()
+                .signals
+                .contains(&AnomalySignal::EncoderSkipped)
+        );
+        assert!(!capture_only.view().suggest_720p_next_share);
+
+        // Confirmed local encoder overload (encode_time_overloaded=true) at 1080p triggers
+        // gentle 720p advice after 2 consecutive windows and recovers after 3 healthy windows.
+        let mut tracker = SessionTracker::new(Role::Publisher, 1);
         tracker
-            .observe_publisher(&make(0, 30, 0, (1920, 1080), (1920, 1080), 0))
+            .observe_publisher(&make(0, 30, 0, (1920, 1080), (1920, 1080), 0, false))
             .unwrap();
         assert!(!tracker.view().suggest_720p_next_share);
 
-        // 1st severe skip window (10 skipped out of 30 => 25% >= 5%): debouncer holds off.
         tracker
-            .observe_publisher(&make(1, 60, 10, (1920, 1080), (1920, 1080), 0))
+            .observe_publisher(&make(1, 60, 0, (1920, 1080), (1920, 1080), 0, true))
             .unwrap();
         assert!(!tracker.view().suggest_720p_next_share);
 
-        // 2nd consecutive severe skip window at 1080p: triggers gentle 720p advice.
         tracker
-            .observe_publisher(&make(2, 90, 20, (1920, 1080), (1920, 1080), 0))
+            .observe_publisher(&make(2, 90, 0, (1920, 1080), (1920, 1080), 0, true))
             .unwrap();
         assert!(tracker.view().suggest_720p_next_share);
 
-        // Already 720p must NEVER repeat a "try 720p" suggestion.
+        // 3 consecutive non-overloaded windows clear the suggestion.
+        for sec in 3..6 {
+            tracker
+                .observe_publisher(&make(
+                    sec,
+                    (sec + 1) * 30,
+                    0,
+                    (1920, 1080),
+                    (1920, 1080),
+                    0,
+                    false,
+                ))
+                .unwrap();
+        }
+        assert!(!tracker.view().suggest_720p_next_share);
+
+        // Already 720p must NEVER repeat a "try 720p" suggestion even with confirmed overload.
         let mut p720 = SessionTracker::new(Role::Publisher, 2);
-        p720.observe_publisher(&make(0, 30, 0, (1280, 720), (1280, 720), 0))
+        p720.observe_publisher(&make(0, 30, 0, (1280, 720), (1280, 720), 0, false))
             .unwrap();
-        p720.observe_publisher(&make(1, 60, 10, (1280, 720), (1280, 720), 0))
+        p720.observe_publisher(&make(1, 60, 0, (1280, 720), (1280, 720), 0, true))
             .unwrap();
-        p720.observe_publisher(&make(2, 90, 20, (1280, 720), (1280, 720), 0))
+        p720.observe_publisher(&make(2, 90, 0, (1280, 720), (1280, 720), 0, true))
             .unwrap();
         assert_eq!(p720.view().debounced, Verdict::Unhealthy);
         assert!(!p720.view().suggest_720p_next_share);
 
         // Transport credit stalls mean backpressure cannot be excluded -> no local overload advice.
         let mut bp = SessionTracker::new(Role::Publisher, 3);
-        bp.observe_publisher(&make(0, 30, 0, (1920, 1080), (1920, 1080), 0))
+        bp.observe_publisher(&make(0, 30, 0, (1920, 1080), (1920, 1080), 0, false))
             .unwrap();
-        bp.observe_publisher(&make(1, 60, 10, (1920, 1080), (1920, 1080), 2))
+        bp.observe_publisher(&make(1, 60, 0, (1920, 1080), (1920, 1080), 2, true))
             .unwrap();
-        bp.observe_publisher(&make(2, 90, 20, (1920, 1080), (1920, 1080), 5))
+        bp.observe_publisher(&make(2, 90, 0, (1920, 1080), (1920, 1080), 5, true))
             .unwrap();
         assert!(!bp.view().suggest_720p_next_share);
 
         // Low connection headroom alone NEVER triggers local encoder overload advice.
         let mut low_hr = SessionTracker::new(Role::Publisher, 4);
         for sec in 0..4 {
-            let mut input = make(sec, (sec + 1) * 30, 0, (1920, 1080), (1920, 1080), 0);
+            let mut input = make(sec, (sec + 1) * 30, 0, (1920, 1080), (1920, 1080), 0, false);
             input.transport = relay_transport(1, 20, 2_000_000, (sec + 1) * 500_000, 0);
             low_hr.observe_publisher(&input).unwrap();
         }
@@ -1910,7 +2087,7 @@ mod tests {
         assert!(!low_hr.view().suggest_720p_next_share);
 
         // Unwatched publisher (no demand) resets immediately and does not grade headroom.
-        let mut unwatched = make(4, 150, 0, (1920, 1080), (1920, 1080), 0);
+        let mut unwatched = make(4, 150, 0, (1920, 1080), (1920, 1080), 0, false);
         unwatched.demand_active = false;
         assert!(low_hr.observe_publisher(&unwatched).is_none());
         assert_eq!(low_hr.view().debounced, Verdict::Unknown);

@@ -158,10 +158,21 @@ impl MoqCastApp {
             MediaState::Viewing { .. } | MediaState::PreparingView { .. }
         );
         if accepts_frames {
-            let minimized = context.input(|i| i.viewport().minimized.unwrap_or(false));
+            let render_state = context.input(|i| {
+                let vp = i.viewport();
+                if vp.minimized == Some(true) || vp.occluded == Some(true) {
+                    moqcast_playback_stats::RenderState::Background
+                } else if vp.minimized == Some(false)
+                    && (vp.occluded == Some(false) || vp.focused == Some(true))
+                {
+                    moqcast_playback_stats::RenderState::Available
+                } else {
+                    moqcast_playback_stats::RenderState::Unavailable
+                }
+            });
             self.runtime
                 .stats
-                .report_render_state(snapshot.view_generation, !minimized);
+                .report_render_state(snapshot.view_generation, render_state);
         }
         if accepts_frames
             && let Some(frame) = frame

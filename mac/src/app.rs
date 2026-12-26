@@ -209,10 +209,21 @@ impl MoqCastApp {
     fn update_playback_texture(&mut self, context: &egui::Context, snapshot: &AppSnapshot) {
         let player_active = Self::player_active(snapshot);
         if player_active {
-            let minimized = context.input(|i| i.viewport().minimized.unwrap_or(false));
+            let render_state = context.input(|i| {
+                let vp = i.viewport();
+                if vp.minimized == Some(true) || vp.occluded == Some(true) {
+                    moqcast_playback_stats::RenderState::Background
+                } else if vp.minimized == Some(false)
+                    && (vp.occluded == Some(false) || vp.focused == Some(true))
+                {
+                    moqcast_playback_stats::RenderState::Available
+                } else {
+                    moqcast_playback_stats::RenderState::Unavailable
+                }
+            });
             self.runtime
                 .stats
-                .report_render_state(snapshot.media.generation().value(), !minimized);
+                .report_render_state(snapshot.media.generation().value(), render_state);
         }
         let frame = self.runtime.playback_frame();
         // This slot retains its last frame until the playback owner explicitly clears it.

@@ -15,7 +15,9 @@ const WINDOW: Duration = Duration::from_secs(60);
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
 const AUDIO_POLL_LEAD: Duration = Duration::from_millis(25);
 const AUDIO_POLL_QUIET_NS: u64 = 250_000_000;
-const FOREGROUND_HEARTBEAT_TTL: Duration = Duration::from_secs(2);
+// Strictly below one 1-second sampling period so stopped UI updates cannot span
+// two consecutive windows and confirm a false severe render alert.
+const FOREGROUND_HEARTBEAT_TTL: Duration = Duration::from_millis(950);
 const POINTS: usize = 61;
 const EVENTS: usize = 64;
 
@@ -34,6 +36,7 @@ pub enum WindowReset {
     SamplingStopped,
     SessionEnded,
     Interrupted,
+    TrackReplaced,
 }
 
 /// One completed non-overlapping 1-second watch window emitted to an observer.
@@ -454,6 +457,13 @@ impl Observation {
         *self.snapshot.lock().unwrap()
     }
 
+    fn clear_health_counters(&self) {
+        let mut snap = self.snapshot.lock().unwrap();
+        snap.frames = None;
+        snap.errors = None;
+        snap.underruns = None;
+    }
+
     fn retire(&self) {
         self.enable_epoch.store(0, Release);
         self.poll.clear();
@@ -696,6 +706,7 @@ impl AudioRate {
         self.gap_in_window = false;
         self.gaps_in_window = 0;
         if let Some(reader) = self.reader.upgrade() {
+            reader.clear_health_counters();
             self.seen_seq = reader.load().obs_seq;
         }
     }
@@ -733,7 +744,6 @@ impl AudioRate {
             snap.errors,
         ) {
             (Some(prev), Some(curr)) => curr.saturating_sub(prev),
-            (None, Some(curr)) => curr,
             _ => 0,
         };
         let underruns_delta = match (
@@ -741,7 +751,6 @@ impl AudioRate {
             snap.underruns,
         ) {
             (Some(prev), Some(curr)) => curr.saturating_sub(prev),
-            (None, Some(curr)) => curr,
             _ => 0,
         };
         (gaps, frames_delta, errors_delta, underruns_delta)
@@ -841,12 +850,17 @@ impl History {
         })
     }
 
+    fn report_render_state_at(&mut self, at: Duration, state: RenderState) {
+        self.render_state = state;
+        self.render_reported_at = (state == RenderState::Available).then_some(at);
+    }
+
     fn effective_render_state(&self, now: Duration) -> RenderState {
         match self.render_state {
             RenderState::Available => {
                 if self
                     .render_reported_at
-                    .is_some_and(|at| now.saturating_sub(at) <= FOREGROUND_HEARTBEAT_TTL)
+                    .is_some_and(|at| now.saturating_sub(at) < FOREGROUND_HEARTBEAT_TTL)
                 {
                     RenderState::Available
                 } else {
@@ -1163,8 +1177,8 @@ impl PlaybackStats {
         }
     }
 
-    /// Report whether the watch surface is actively visible in the foreground.
-    pub fn report_render_state(&self, generation: u64, foreground: bool) {
+    /// Report the watch surface visibility observed by the player UI.
+    pub fn report_render_state(&self, generation: u64, state: RenderState) {
         let Some(s) = self.session(generation) else {
             return;
         };
@@ -1172,13 +1186,7 @@ impl PlaybackStats {
         if h.closed {
             return;
         }
-        if foreground {
-            h.render_state = RenderState::Available;
-            h.render_reported_at = Some(s.now());
-        } else {
-            h.render_state = RenderState::Background;
-            h.render_reported_at = None;
-        }
+        h.report_render_state_at(s.now(), state);
     }
 
     pub fn mark(&self, generation: u64) {
@@ -1250,11 +1258,15 @@ impl WatchSession {
         if h.closed {
             return PayloadCounter::inert();
         }
+        let replaced = h.audio.active_generation().is_some();
         let enabled = h.enabled;
         h.final_audio = None;
         let counter = h
             .audio
             .attach(enabled, self.session.clock, Arc::downgrade(&self.session));
+        if replaced {
+            h.emit(WindowEvent::Reset(WindowReset::TrackReplaced));
+        }
         if enabled {
             self.session.changed.notify_one();
         }
@@ -1295,6 +1307,7 @@ impl WatchSession {
         if h.closed || (decoder.is_none() && h.decoder.is_none()) {
             return;
         }
+        let had_active_decoder = h.decoder.is_some();
         if let Some(old) = &h.decoder {
             old.counts.enabled.store(false, Relaxed);
         }
@@ -1308,6 +1321,9 @@ impl WatchSession {
         // A new video decoder must not restart the audio measurement window.
         h.baseline = None;
         h.video_health_baseline = None;
+        if had_active_decoder {
+            h.emit(WindowEvent::Reset(WindowReset::TrackReplaced));
+        }
         if h.enabled && rebuilt {
             h.mark(self.session.now(), MarkKind::DecoderChanged);
         }

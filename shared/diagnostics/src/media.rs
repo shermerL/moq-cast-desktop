@@ -297,6 +297,7 @@ impl PublicationHealth {
             let after = tracker.view();
             before.debounced != after.debounced
                 || before.suggest_720p_next_share != after.suggest_720p_next_share
+                || before.latest.is_some() != after.latest.is_some()
         };
         if changed {
             wake_publication(self.id);

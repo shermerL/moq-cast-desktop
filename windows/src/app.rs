@@ -273,10 +273,21 @@ impl MoqCastApp {
             self.snapshot.view.phase,
             crate::playback::ViewPhase::Preparing | crate::playback::ViewPhase::Viewing
         ) {
-            let minimized = context.input(|i| i.viewport().minimized.unwrap_or(false));
+            let render_state = context.input(|i| {
+                let vp = i.viewport();
+                if vp.minimized == Some(true) || vp.occluded == Some(true) {
+                    moqcast_playback_stats::RenderState::Background
+                } else if vp.minimized == Some(false)
+                    && (vp.occluded == Some(false) || vp.focused == Some(true))
+                {
+                    moqcast_playback_stats::RenderState::Available
+                } else {
+                    moqcast_playback_stats::RenderState::Unavailable
+                }
+            });
             self.runtime
                 .playback_stats
-                .report_render_state(self.snapshot.view.generation, !minimized);
+                .report_render_state(self.snapshot.view.generation, render_state);
         }
         let current_frame = self.runtime.playback_frame();
         let empty = current_frame.is_none();

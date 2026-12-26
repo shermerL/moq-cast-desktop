@@ -1075,7 +1075,6 @@ fn window_observer_reports_gaps_errors_late_audio_and_render_evidence() {
     }
 
     // Window 2: foreground active, decoded frames, gap, decode error, late frames, audio error & underrun.
-    owner.report_render_state(7, true);
     video.decoded();
     video.decoded();
     video.gap();
@@ -1088,11 +1087,12 @@ fn window_observer_reports_gaps_errors_late_audio_and_render_evidence() {
     audio.observe_underruns(1);
     {
         let mut h = watch.session.state.lock().unwrap();
+        h.report_render_state_at(secs(1_900), RenderState::Available);
         h.tick(secs(2_000), false);
     }
 
     // Window 3: explicit background report.
-    owner.report_render_state(7, false);
+    owner.report_render_state(7, RenderState::Background);
     v_bytes.store(320_000, Relaxed);
     audio.observe_at(secs(3_000), || Some(32_000));
     {
@@ -1134,5 +1134,179 @@ fn window_observer_reports_gaps_errors_late_audio_and_render_evidence() {
         recorded
             .iter()
             .any(|e| matches!(e, WindowEvent::Reset(WindowReset::SamplingStopped)))
+    );
+}
+
+#[test]
+fn audio_lifetime_totals_do_not_replay_across_toggle_or_interruption() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(8);
+    let events = Arc::new(std::sync::Mutex::new(Vec::<WindowEvent>::new()));
+    let sink = events.clone();
+    watch.set_window_observer(move |event| sink.lock().unwrap().push(event));
+
+    let audio = watch.audio();
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(Duration::ZERO, true);
+        // Baseline window establishes initial nonzero lifetime counts without replaying them.
+        audio.observe_at(secs(1_000), || Some(10_000));
+        audio.observe_audio_stats(50, 2);
+        audio.observe_underruns(4);
+        h.tick(secs(1_000), false);
+
+        // Disable then re-enable sampling with unchanged cumulative totals (errors=2, underruns=4).
+        h.set_enabled(secs(1_500), false);
+        h.set_enabled(secs(2_000), true);
+        audio.observe_at(secs(3_000), || Some(20_000));
+        audio.observe_audio_stats(100, 2);
+        audio.observe_underruns(4);
+        h.tick(secs(3_000), false);
+
+        // Subsequent single increment must count exactly once.
+        audio.observe_at(secs(4_000), || Some(30_000));
+        audio.observe_audio_stats(150, 3);
+        audio.observe_underruns(5);
+        h.tick(secs(4_000), false);
+
+        // Simulated interruption (sleep/gap) resets baselines without replaying unchanged totals.
+        h.tick(secs(10_000), true);
+        audio.observe_at(secs(11_000), || Some(40_000));
+        audio.observe_audio_stats(200, 3);
+        audio.observe_underruns(5);
+        h.tick(secs(11_000), false);
+
+        // One more real increment after interruption counts exactly once.
+        audio.observe_at(secs(12_000), || Some(50_000));
+        audio.observe_audio_stats(250, 4);
+        audio.observe_underruns(6);
+        h.tick(secs(12_000), false);
+    }
+
+    let recorded = events.lock().unwrap();
+    let windows: Vec<&WindowObservation> = recorded
+        .iter()
+        .filter_map(|e| match e {
+            WindowEvent::Window(obs) => Some(obs),
+            WindowEvent::Reset(_) => None,
+        })
+        .collect();
+    assert_eq!(windows.len(), 5);
+    // Window 0 (initial baseline): zero replayed errors/underruns.
+    assert_eq!(windows[0].audio_errors_delta, 0);
+    assert_eq!(windows[0].audio_underruns_delta, 0);
+    assert_eq!(windows[0].audio_underruns_total, 0);
+    // Window 1 (post disable/enable baseline): unchanged lifetime counts do NOT replay.
+    assert_eq!(windows[1].audio_errors_delta, 0);
+    assert_eq!(windows[1].audio_underruns_delta, 0);
+    assert_eq!(windows[1].audio_underruns_total, 0);
+    // Window 2 (single real increment): counts once.
+    assert_eq!(windows[2].audio_errors_delta, 1);
+    assert_eq!(windows[2].audio_underruns_delta, 1);
+    assert_eq!(windows[2].audio_underruns_total, 1);
+    // Window 3 (post-interruption baseline): unchanged lifetime counts do NOT replay.
+    assert_eq!(windows[3].audio_errors_delta, 0);
+    assert_eq!(windows[3].audio_underruns_delta, 0);
+    assert_eq!(windows[3].audio_underruns_total, 1);
+    // Window 4 (single real increment after interruption): counts once.
+    assert_eq!(windows[4].audio_errors_delta, 1);
+    assert_eq!(windows[4].audio_underruns_delta, 1);
+    assert_eq!(windows[4].audio_underruns_total, 2);
+}
+
+#[test]
+fn track_replacement_emits_immediate_reset_without_disturbing_other_track_rate() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(9);
+    let events = Arc::new(std::sync::Mutex::new(Vec::<WindowEvent>::new()));
+    let sink = events.clone();
+    watch.set_window_observer(move |event| sink.lock().unwrap().push(event));
+
+    let video1 = watch.decoder(1);
+    let (v1_bytes, v1_read) = live_source(0);
+    video1.set_payload_source(v1_read);
+    let audio1 = watch.audio();
+
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(Duration::ZERO, true);
+        v1_bytes.store(100_000, Relaxed);
+        audio1.observe_at(secs(1_000), || Some(10_000));
+        h.tick(secs(1_000), false);
+    }
+
+    // Replacing video decoder emits TrackReplaced immediately (before next 1s tick)
+    // while preserving the existing audio rate baseline.
+    let _video2 = watch.decoder(2);
+    assert!(matches!(
+        events.lock().unwrap().last(),
+        Some(WindowEvent::Reset(WindowReset::TrackReplaced))
+    ));
+
+    audio1.observe_at(secs(2_000), || Some(22_000));
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.tick(secs(2_000), false);
+    }
+    let last_window = events
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            WindowEvent::Window(obs) => Some(*obs),
+            WindowEvent::Reset(_) => None,
+        })
+        .unwrap();
+    assert!(
+        last_window.audio_mbps.is_some(),
+        "audio rate baseline must survive video decoder replacement"
+    );
+
+    // Replacing audio reader also emits TrackReplaced immediately.
+    let _audio2 = watch.audio();
+    assert!(matches!(
+        events.lock().unwrap().last(),
+        Some(WindowEvent::Reset(WindowReset::TrackReplaced))
+    ));
+}
+
+#[test]
+fn render_heartbeat_ttl_cannot_span_two_consecutive_windows_and_preserves_unavailable() {
+    let owner = PlaybackStats::default();
+    let watch = owner.begin(10);
+    let events = Arc::new(std::sync::Mutex::new(Vec::<WindowEvent>::new()));
+    let sink = events.clone();
+    watch.set_window_observer(move |event| sink.lock().unwrap().push(event));
+
+    {
+        let mut h = watch.session.state.lock().unwrap();
+        h.set_enabled(Duration::ZERO, true);
+        // Uncertain visibility reports Unavailable and never promotes to Available.
+        h.report_render_state_at(secs(500), RenderState::Unavailable);
+        h.tick(secs(1_000), false);
+
+        // Foreground heartbeat at t=1.2s is fresh at t=2.0s (800ms < 950ms),
+        // then expired at t=3.0s (1800ms >= 950ms), so stopped updates can NEVER span 2 windows.
+        h.report_render_state_at(secs(1_200), RenderState::Available);
+        h.tick(secs(2_000), false);
+        h.tick(secs(3_000), false);
+    }
+
+    let recorded = events.lock().unwrap();
+    let states: Vec<RenderState> = recorded
+        .iter()
+        .filter_map(|e| match e {
+            WindowEvent::Window(obs) => Some(obs.render_state),
+            WindowEvent::Reset(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            RenderState::Unavailable,
+            RenderState::Available,
+            RenderState::Background,
+        ]
     );
 }

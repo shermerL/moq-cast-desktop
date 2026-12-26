@@ -729,6 +729,7 @@ pub(crate) async fn run(
                     None
                 };
                 let advance = scheduler.advance(anchor, std::time::Instant::now());
+                watch.stats.late(advance.late_drops);
                 if clock_source != Some(advance.audio_master) {
                     clock_source = Some(advance.audio_master);
                     tracing::info!(
@@ -794,7 +795,6 @@ pub(crate) async fn run(
                     }
                     _ = reports.tick() => {
                         let stats = scheduler.take_stats();
-                        watch.stats.late(stats.late);
                         tracing::info!(
                             view_generation = generation,
                             decoder_generation,

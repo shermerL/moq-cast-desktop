@@ -41,7 +41,7 @@ impl WatchSession {
         session.set_window_observer(move |event| match event {
             WindowEvent::Reset(reason) => {
                 let reset = match reason {
-                    WindowReset::SessionEnded => Reset::Replaced,
+                    WindowReset::SessionEnded | WindowReset::TrackReplaced => Reset::Replaced,
                     WindowReset::SamplingStopped => Reset::SamplingStopped,
                     WindowReset::Interrupted => Reset::Stale,
                 };

@@ -89,17 +89,119 @@ fn read_transport(monitor: Option<&moq_tokio::connection::Monitor>) -> Transport
     }
 }
 
+const MAX_PUBLISHER_TICK_SPAN: Duration = Duration::from_millis(2_500);
+
+trait PublisherHealthSink: Send {
+    fn limits(&self) -> moqcast_diagnostics::media::PublicationLimits;
+    fn observe(&mut self, input: &PublisherWindowInput);
+    fn reset(&mut self, reason: Reset);
+}
+
+impl PublisherHealthSink for PublicationHealth {
+    fn limits(&self) -> moqcast_diagnostics::media::PublicationLimits {
+        PublicationHealth::limits(self)
+    }
+
+    fn observe(&mut self, input: &PublisherWindowInput) {
+        PublicationHealth::observe(self, input);
+    }
+
+    fn reset(&mut self, reason: Reset) {
+        PublicationHealth::reset(self, reason);
+    }
+}
+
+struct SamplerState<H: PublisherHealthSink = PublicationHealth> {
+    origin: Instant,
+    reader: Option<HealthRead>,
+    last_sample_at: Option<Instant>,
+    health: H,
+}
+
+impl<H: PublisherHealthSink> SamplerState<H> {
+    fn new(health: H, origin: Instant) -> Self {
+        Self {
+            origin,
+            reader: None,
+            last_sample_at: None,
+            health,
+        }
+    }
+
+    fn set_live(&mut self, read: HealthRead) {
+        let was_live = self.reader.is_some();
+        self.reader = Some(read);
+        self.last_sample_at = None;
+        if was_live {
+            self.health.reset(Reset::Replaced);
+        }
+    }
+
+    fn set_idle(&mut self) {
+        self.reader = None;
+        self.last_sample_at = None;
+        self.health.reset(Reset::NoDemand);
+    }
+
+    fn sample_at(&mut self, now: Instant) {
+        let Some(read) = self.reader.as_ref() else {
+            return;
+        };
+        let Some(sample) = read() else {
+            self.last_sample_at = None;
+            self.health.reset(Reset::Stale);
+            return;
+        };
+        let end = Duration::from_secs(1) + now.saturating_duration_since(self.origin);
+        let start = match self.last_sample_at {
+            None => {
+                // First sample after live start or discontinuity establishes a clean baseline.
+                end.saturating_sub(Duration::from_secs(1))
+            }
+            Some(prev) => {
+                let span = now.saturating_duration_since(prev);
+                if span.is_zero() {
+                    return;
+                }
+                if span > MAX_PUBLISHER_TICK_SPAN {
+                    self.health.reset(Reset::Stale);
+                    end.saturating_sub(Duration::from_secs(1))
+                } else {
+                    Duration::from_secs(1) + prev.saturating_duration_since(self.origin)
+                }
+            }
+        };
+        self.last_sample_at = Some(now);
+        let limits = self.health.limits();
+        self.health.observe(&PublisherWindowInput {
+            start,
+            end,
+            age: Duration::ZERO,
+            demand_active: true,
+            track_key: sample.track_key,
+            frames: sample.frames,
+            bytes: sample.bytes,
+            keyframes: sample.keyframes,
+            skipped: sample.skipped,
+            target_bitrate_bps: sample.target_bitrate_bps,
+            grant_bps: sample.grant_bps,
+            encode_time_overloaded: false,
+            send_limit: limits.send_limit,
+            published_size: limits.published_size,
+            transport: sample.transport,
+        });
+    }
+}
+
 struct HealthSamplerGuard {
-    reader: Arc<Mutex<Option<HealthRead>>>,
-    health: PublicationHealth,
+    state: Arc<Mutex<SamplerState>>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl HealthSamplerGuard {
     fn new(health: PublicationHealth) -> Self {
         Self {
-            reader: Arc::new(Mutex::new(None)),
-            health,
+            state: Arc::new(Mutex::new(SamplerState::new(health, Instant::now()))),
             task: None,
         }
     }
@@ -113,7 +215,7 @@ impl HealthSamplerGuard {
         let catalog = catalog.clone();
         let publication = publication.clone();
         let monitor = monitor.cloned();
-        *self.reader.lock().unwrap() = Some(Box::new(move || {
+        let read: HealthRead = Box::new(move || {
             let key = only(
                 catalog
                     .snapshot()
@@ -133,46 +235,20 @@ impl HealthSamplerGuard {
                 grant_bps: publication.grant().map(|rate| rate.as_bps()),
                 transport: read_transport(monitor.as_ref()),
             })
-        }));
+        });
+        self.state.lock().unwrap().set_live(read);
         if self.task.is_none() {
-            let reader = Arc::downgrade(&self.reader);
-            let health = self.health.clone();
+            let state = Arc::downgrade(&self.state);
             self.task = Some(tokio::spawn(async move {
-                let origin = Instant::now();
-                let mut prev = Duration::ZERO;
                 let mut tick = tokio::time::interval(Duration::from_secs(1));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 tick.tick().await;
                 loop {
                     tick.tick().await;
-                    let Some(slot) = reader.upgrade() else {
+                    let Some(state) = state.upgrade() else {
                         return;
                     };
-                    let sample = slot.lock().unwrap().as_ref().and_then(|read| read());
-                    let now = origin.elapsed();
-                    let Some(sample) = sample else {
-                        prev = now;
-                        continue;
-                    };
-                    let limits = health.limits();
-                    health.observe(&PublisherWindowInput {
-                        start: prev,
-                        end: now,
-                        age: Duration::ZERO,
-                        demand_active: true,
-                        track_key: sample.track_key,
-                        frames: sample.frames,
-                        bytes: sample.bytes,
-                        keyframes: sample.keyframes,
-                        skipped: sample.skipped,
-                        target_bitrate_bps: sample.target_bitrate_bps,
-                        grant_bps: sample.grant_bps,
-                        encode_time_overloaded: false,
-                        send_limit: limits.send_limit,
-                        published_size: limits.published_size,
-                        transport: sample.transport,
-                    });
-                    prev = now;
+                    state.lock().unwrap().sample_at(Instant::now());
                 }
             }));
         }
@@ -180,14 +256,13 @@ impl HealthSamplerGuard {
 
     fn set_idle(&mut self) {
         // Release the catalog clone synchronously before returning to catalog.finish().
-        *self.reader.lock().unwrap() = None;
-        self.health.reset(Reset::NoDemand);
+        self.state.lock().unwrap().set_idle();
     }
 }
 
 impl Drop for HealthSamplerGuard {
     fn drop(&mut self) {
-        *self.reader.lock().unwrap() = None;
+        self.state.lock().unwrap().set_idle();
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -254,5 +329,142 @@ pub(super) async fn audio<F: Future>(
                 return driver.await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod health_sampler_tests {
+    use super::*;
+    use moqcast_diagnostics::health::{Role, SessionTracker, Verdict};
+    use moqcast_diagnostics::media::PublicationLimits;
+
+    struct LocalSink {
+        tracker: SessionTracker,
+        limits: PublicationLimits,
+    }
+
+    impl LocalSink {
+        fn new(limit: (u32, u32)) -> Self {
+            Self {
+                tracker: SessionTracker::new(Role::Publisher, 1),
+                limits: PublicationLimits {
+                    send_limit: Some(limit),
+                    published_size: Some(limit),
+                },
+            }
+        }
+    }
+
+    impl PublisherHealthSink for LocalSink {
+        fn limits(&self) -> PublicationLimits {
+            self.limits
+        }
+
+        fn observe(&mut self, input: &PublisherWindowInput) {
+            let _ = self.tracker.observe_publisher(input);
+        }
+
+        fn reset(&mut self, reason: Reset) {
+            self.tracker.reset(reason);
+        }
+    }
+
+    fn sample_with(frames: u64, skipped: u64) -> PublisherSample {
+        PublisherSample {
+            track_key: Some("video/0.avc3".into()),
+            frames,
+            bytes: frames * 12_000,
+            keyframes: 1,
+            skipped,
+            target_bitrate_bps: Some(4_000_000),
+            grant_bps: None,
+            transport: TransportSnapshot {
+                attribution: TransportAttribution::Unattributed,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn missed_tick_resets_streaks_and_baselines_without_combining_severe_windows() {
+        let origin = Instant::now();
+        let mut sampler = SamplerState::new(LocalSink::new((1920, 1080)), origin);
+        let next = Arc::new(Mutex::new(Some(sample_with(30, 0))));
+        let reader_slot = next.clone();
+        sampler.set_live(Box::new(move || reader_slot.lock().unwrap().take()));
+
+        // Baseline at t=0s, then 1 severe skip window at t=1s (streak=1, not yet confirmed).
+        sampler.sample_at(origin);
+        *next.lock().unwrap() = Some(sample_with(58, 2));
+        sampler.sample_at(origin + Duration::from_secs(1));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+
+        // Long 5s pause (> MAX_PUBLISHER_TICK_SPAN): resets streak and re-baselines cleanly.
+        *next.lock().unwrap() = Some(sample_with(86, 4));
+        sampler.sample_at(origin + Duration::from_secs(6));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+
+        // First post-pause delta window at t=7s is only streak 1 (not combined with pre-pause).
+        *next.lock().unwrap() = Some(sample_with(114, 6));
+        sampler.sample_at(origin + Duration::from_secs(7));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+
+        // Second consecutive post-pause severe skip window confirms diagnostic Unhealthy,
+        // while ordinary-mode 720p advice remains false on the production capture-only path.
+        *next.lock().unwrap() = Some(sample_with(142, 8));
+        sampler.sample_at(origin + Duration::from_secs(8));
+        let view = sampler.health.tracker.view();
+        assert_eq!(view.debounced, Verdict::Unhealthy);
+        assert!(!view.suggest_720p_next_share);
+    }
+
+    #[test]
+    fn absent_sample_and_coalesced_same_key_restart_clear_stale_evidence() {
+        let origin = Instant::now();
+        let mut sampler = SamplerState::new(LocalSink::new((1920, 1080)), origin);
+        let next = Arc::new(Mutex::new(Some(sample_with(30, 0))));
+        let reader_slot = next.clone();
+        sampler.set_live(Box::new(move || reader_slot.lock().unwrap().take()));
+
+        // Build confirmed Unhealthy skipped state over baseline + 2 severe windows.
+        sampler.sample_at(origin);
+        *next.lock().unwrap() = Some(sample_with(58, 2));
+        sampler.sample_at(origin + Duration::from_secs(1));
+        *next.lock().unwrap() = Some(sample_with(86, 4));
+        sampler.sample_at(origin + Duration::from_secs(2));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unhealthy);
+
+        // Absent sample clears tracker and live window immediately.
+        *next.lock().unwrap() = None;
+        sampler.sample_at(origin + Duration::from_secs(3));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+        assert!(sampler.health.tracker.view().latest.is_none());
+
+        // Rebuild confirmed Unhealthy state, then simulate coalesced Live -> Live restart
+        // where the same track key and cumulative counters survive.
+        *next.lock().unwrap() = Some(sample_with(100, 4));
+        sampler.sample_at(origin + Duration::from_secs(4));
+        *next.lock().unwrap() = Some(sample_with(128, 6));
+        sampler.sample_at(origin + Duration::from_secs(5));
+        *next.lock().unwrap() = Some(sample_with(156, 8));
+        sampler.sample_at(origin + Duration::from_secs(6));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unhealthy);
+
+        let restart_slot = next.clone();
+        sampler.set_live(Box::new(move || restart_slot.lock().unwrap().take()));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+        assert!(sampler.health.tracker.view().latest.is_none());
+
+        // First post-restart sample establishes a new baseline only.
+        *next.lock().unwrap() = Some(sample_with(184, 10));
+        sampler.sample_at(origin + Duration::from_secs(7));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+
+        // set_idle prevents any subsequent tick from committing.
+        sampler.set_idle();
+        *next.lock().unwrap() = Some(sample_with(212, 12));
+        sampler.sample_at(origin + Duration::from_secs(8));
+        assert_eq!(sampler.health.tracker.view().debounced, Verdict::Unknown);
+        assert!(sampler.health.tracker.view().latest.is_none());
     }
 }

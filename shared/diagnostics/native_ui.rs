@@ -811,7 +811,11 @@ mod format_recovery_tests {
         use std::time::Duration;
 
         let make_input =
-            |sec: u64, frames: u64, skipped: u64, limit: (u32, u32)| PublisherWindowInput {
+            |sec: u64,
+             frames: u64,
+             skipped: u64,
+             limit: (u32, u32),
+             encode_time_overloaded: bool| PublisherWindowInput {
                 start: Duration::from_secs(sec.saturating_sub(1)),
                 end: Duration::from_secs(sec),
                 age: Duration::ZERO,
@@ -823,7 +827,7 @@ mod format_recovery_tests {
                 skipped,
                 target_bitrate_bps: Some(4_000_000),
                 grant_bps: None,
-                encode_time_overloaded: false,
+                encode_time_overloaded,
                 send_limit: Some(limit),
                 published_size: Some(limit),
                 transport: TransportSnapshot {
@@ -834,11 +838,21 @@ mod format_recovery_tests {
 
         // Use a local SessionTracker rather than the process-global media::Session::publish
         // so parallel UI layout tests in the same crate never see transient publication banners.
-        // Case 1: 1080p publication with 2 consecutive severe skipped windows triggers passive 720p advice.
+        // Case 0: capture-only skipped replacements without confirmed encoder overload must NOT
+        // surface ordinary-mode 720p advice.
+        let mut tracker_capture_only = SessionTracker::new(Role::Publisher, 40);
+        tracker_capture_only.observe_publisher(&make_input(1, 28, 0, (1920, 1080), false));
+        tracker_capture_only.observe_publisher(&make_input(2, 56, 2, (1920, 1080), false));
+        tracker_capture_only.observe_publisher(&make_input(3, 84, 4, (1920, 1080), false));
+        let health_capture_only = tracker_capture_only.view();
+        assert!(!health_capture_only.suggest_720p_next_share);
+
+        // Case 1: 1080p publication with 2 consecutive confirmed encoder-overload windows triggers
+        // passive 720p advice.
         let mut tracker_1080 = SessionTracker::new(Role::Publisher, 41);
-        tracker_1080.observe_publisher(&make_input(1, 30, 0, (1920, 1080)));
-        tracker_1080.observe_publisher(&make_input(2, 50, 10, (1920, 1080)));
-        tracker_1080.observe_publisher(&make_input(3, 70, 20, (1920, 1080)));
+        tracker_1080.observe_publisher(&make_input(1, 30, 0, (1920, 1080), false));
+        tracker_1080.observe_publisher(&make_input(2, 50, 0, (1920, 1080), true));
+        tracker_1080.observe_publisher(&make_input(3, 70, 0, (1920, 1080), true));
         let health_1080 = tracker_1080.view();
         assert!(health_1080.suggest_720p_next_share);
 
@@ -868,9 +882,9 @@ mod format_recovery_tests {
 
         // Case 2: 720p publication must never repeat the 720p suggestion even under overload.
         let mut tracker_720 = SessionTracker::new(Role::Publisher, 42);
-        tracker_720.observe_publisher(&make_input(1, 30, 0, (1280, 720)));
-        tracker_720.observe_publisher(&make_input(2, 50, 10, (1280, 720)));
-        tracker_720.observe_publisher(&make_input(3, 70, 20, (1280, 720)));
+        tracker_720.observe_publisher(&make_input(1, 30, 0, (1280, 720), false));
+        tracker_720.observe_publisher(&make_input(2, 50, 0, (1280, 720), true));
+        tracker_720.observe_publisher(&make_input(3, 70, 0, (1280, 720), true));
         let health_720 = tracker_720.view();
         assert!(!health_720.suggest_720p_next_share);
 
