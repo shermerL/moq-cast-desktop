@@ -1002,6 +1002,47 @@ fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids()
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn nearby_format_hint_uses_current_receivers_and_follows_peer_loss() {
+    use mdns_avcaps::{Capabilities, VideoCodec};
+    let _ = crate::nearby_media::local();
+    let (mut app, mut commands) = fixture();
+    app.page = Page::ScreenShare;
+    app.locale = Locale::Chinese;
+    let mut state = AppSnapshot {
+        sources: SourceCatalog::Portal,
+        local_peer_id: Some("local".into()),
+        discovery: DiscoveryState::Ready,
+        ..Default::default()
+    };
+    state.upsert_peer(DiscoveredPeer {
+        id: "peer".into(),
+        name: "peer".into(),
+        endpoints: vec![],
+        fingerprint_pinned: true,
+        dial_role: DialRole::Outbound,
+    });
+    state.peers.get_mut("peer").unwrap().capabilities =
+        Some(Capabilities::new().send_video([VideoCodec::H264]));
+    let ctx = egui::Context::default();
+    theme::configure(&ctx);
+    let size = egui::vec2(1040.0, 700.0);
+    let out = render(&ctx, &mut app, &state, size, vec![]);
+    assert!(painted(&out, "1 台接收格式未知").is_positive());
+    state.peers.get_mut("peer").unwrap().capabilities =
+        Some(Capabilities::new().recv_video([VideoCodec::H264]));
+    let out = render(&ctx, &mut app, &state, size, vec![]);
+    let hint = "H.264（1 台附近设备声明可接收）";
+    assert!(painted(&out, hint).is_positive());
+    state.mark_peer_lost("peer");
+    let out = render(&ctx, &mut app, &state, size, vec![]);
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.job.text == hint)));
+    assert!(!app.format.needs_save());
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn relay_publish_command_uses_the_selected_resolution() {
     let (mut app, mut commands) = fixture();
     app.page = Page::RelayShare;

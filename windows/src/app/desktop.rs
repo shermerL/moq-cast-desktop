@@ -907,12 +907,50 @@ impl MoqCastApp {
         let p = Palette::for_ui(ui);
         ui.strong(self.text("编码与声音", "Encoding and sound"));
         if editable {
+            use media_diagnostics::ShareAudience;
+            let chinese = self.locale == Locale::Chinese;
+            let compatible = self.snapshot.media.video_encoding == VideoEncodingPolicy::Compatible;
+            let audience = if self.page == Page::RelayShare {
+                ShareAudience::Relay
+            } else {
+                #[cfg(target_os = "windows")]
+                let hint = if self.snapshot.access().ready && !self.nearby_turn_off_pending {
+                    use crate::nearby_media::SendPolicy;
+                    let policy = match self.snapshot.media.video_encoding {
+                        VideoEncodingPolicy::Compatible => SendPolicy::Compatible,
+                        VideoEncodingPolicy::NativeQhdHardware => {
+                            let source = self
+                                .snapshot
+                                .media
+                                .capture_sources
+                                .selected
+                                .as_ref()
+                                .filter(|_| can_start)
+                                .map(|choice| (choice.width, choice.height));
+                            SendPolicy::NativeQhd { source }
+                        }
+                    };
+                    let peers = self.snapshot.peers.values().filter(|peer| peer.present);
+                    crate::nearby_media::format_hint(
+                        self.format.selected(),
+                        policy,
+                        peers.map(|peer| peer.capabilities),
+                        chinese,
+                    )
+                } else {
+                    None
+                };
+                #[cfg(not(target_os = "windows"))]
+                let hint = None;
+                ShareAudience::Nearby(hint)
+            };
             retry = self.format.sharing(
                 ui,
-                self.locale == Locale::Chinese,
+                chinese,
                 self.snapshot.media.failed_encoder,
-                self.snapshot.media.video_encoding == VideoEncodingPolicy::Compatible,
+                compatible,
                 can_start,
+                audience,
             );
         }
         v2::settings_row(ui, self.text("视频编码", "Video encoding"), |ui| {
@@ -1795,6 +1833,29 @@ mod tests {
 
         click_share_control(&ctx, &mut app, "H.264");
         click_share_control(&ctx, &mut app, "H.265");
+        #[cfg(target_os = "windows")]
+        {
+            use mdns_avcaps::{Capabilities, VideoCodec};
+            let _ = crate::nearby_media::local();
+            let peer = PeerView {
+                capabilities: Some(Capabilities::new().recv_video([VideoCodec::H264])),
+                bandwidth: Default::default(),
+                id: "peer".into(),
+                candidates: vec![],
+                should_dial: false,
+                authenticated_discovery: false,
+                tls_pinned: true,
+                present: true,
+                transport: Default::default(),
+                screen: ScreenAvailability::Unavailable,
+            };
+            app.snapshot.peers.insert(peer.id.clone(), peer);
+            let out = render(&ctx, &mut app, vec2(1040.0, 700.0), vec![]);
+            let hint = "Consider H.264 (listed by 1 nearby receiver)";
+            assert!(painted(&out, hint).is_positive());
+            assert!(!app.format.needs_save());
+            assert!(commands.try_recv().is_err());
+        }
         click_share_control(&ctx, &mut app, "1080p");
         click_share_control(&ctx, &mut app, "720p");
         assert_eq!(

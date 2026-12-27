@@ -510,6 +510,22 @@ pub fn publication() -> Option<Record> {
     HISTORY.lock().unwrap().publication()
 }
 
+/// Codec and encoded size actually published in hardware by the last completed session.
+/// A new session supersedes this evidence. UI callers never wait for a media update.
+pub fn last_hardware_output() -> Option<(&'static str, (u32, u32))> {
+    let history = HISTORY.try_lock().ok()?;
+    let record = history.ended.as_ref()?;
+    if history.current.is_some()
+        || record.source.is_watch()
+        || !matches!(record.status, "stopped" | "ended")
+        || record.output_execution != Some("hardware")
+        || record.published_codec != record.codec
+    {
+        return None;
+    }
+    Some((record.published_codec?, record.published_size?))
+}
+
 /// Read the current publication and arm the sharing panel for the next change.
 /// Repeated reads share one pending notification until the output changes or the session ends.
 pub fn publication_on_change(wake: impl FnOnce() + Send + 'static) -> Option<Record> {
@@ -666,6 +682,48 @@ mod tests {
 
     // Media history is process-wide in the application and in this unit-test binary.
     static SESSION_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn hardware_output_requires_a_completed_publication_with_confirmed_execution() {
+        let _lock = SESSION_TEST.lock().unwrap();
+        let output = |execution| FirstOutput {
+            backend: Some("videotoolbox"),
+            execution,
+            codec: Some("H.265"),
+            width: Some(1920),
+            height: Some(1080),
+        };
+        let share = Session::publish(1, Source::Display, false);
+        share.format("H.265", None);
+        output(Some("hardware")).apply(share.id, false);
+        assert_eq!(last_hardware_output(), None);
+        share.stopped();
+        assert_eq!(last_hardware_output(), Some(("H.265", (1920, 1080))));
+        {
+            let _busy = HISTORY.lock().unwrap();
+            assert_eq!(last_hardware_output(), None);
+        }
+
+        let watch = Session::watch(2, WatchSource::Nearby);
+        assert_eq!(last_hardware_output(), None);
+        watch.decoder("videotoolbox");
+        output(Some("hardware")).apply(watch.id, true);
+        watch.stopped();
+        assert_eq!(last_hardware_output(), None);
+
+        for (execution, failed) in [
+            (None, false),
+            (Some("software"), false),
+            (Some("hardware"), true),
+        ] {
+            let next = Session::publish(3, Source::Display, false);
+            next.format("H.265", None);
+            output(execution).apply(next.id, false);
+            output(Some("hardware")).apply(share.id, false);
+            next.finish(failed);
+            assert_eq!(last_hardware_output(), None);
+        }
+    }
 
     #[test]
     fn publication_wakes_once_per_visible_change_and_never_for_a_replaced_session() {

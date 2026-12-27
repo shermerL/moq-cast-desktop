@@ -1,5 +1,6 @@
 //! Capture selection retains the Linux Portal/X11 ownership boundary.
 use super::super::{AppSnapshot, CaptureSource, Locale, MediaState, SourceCatalog, UserCommand};
+use crate::app::media_diagnostics::ShareAudience;
 use eframe::egui;
 use moqcast_ui::v2::{self, Action, ActionTone, Palette, StatusTone};
 pub(in crate::app) fn show(
@@ -247,6 +248,7 @@ fn show_inner(
                                     snapshot.failed_encoder,
                                     true,
                                     can_start,
+                                    ShareAudience::Relay,
                                 );
                             }
                             ui.add_space(4.0);
@@ -352,12 +354,28 @@ fn show_inner(
                         ));
                     }
                     if editable {
+                        let chinese = locale == Locale::Chinese;
+                        #[cfg(target_os = "linux")]
+                        let hint = if snapshot.access().ready && ui.is_enabled() {
+                            let peers = snapshot.peers.values().filter(|peer| peer.facts().discovered);
+                            crate::nearby_media::format_hint(
+                                format.selected(),
+                                crate::nearby_media::SendPolicy::Compatible,
+                                peers.map(|peer| peer.capabilities),
+                                chinese,
+                            )
+                        } else {
+                            None
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let hint = None;
                         retry = format.sharing(
                             ui,
-                            locale == Locale::Chinese,
+                            chinese,
                             snapshot.failed_encoder,
                             true,
                             can_start,
+                            ShareAudience::Nearby(hint),
                         );
                     }
                     v2::settings_row(ui, locale.system_audio(), |ui| {

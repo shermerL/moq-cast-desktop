@@ -903,6 +903,28 @@ fn capabilities_body_with_detail_rect(
 /// overridden from the saved default, a concise H.264 compatibility note for non-H.264
 /// formats, and optional start-failure recovery notices without discarding the draft.
 pub fn share_format_picker(ui: &mut Ui, view: &ShareFormatView<'_>) -> Option<ShareFormatAction> {
+    let action = share_format_picker_with_hint(ui, view, None);
+    if view.session_format != CodecFormat::H264 {
+        notice(
+            ui,
+            StatusTone::Neutral,
+            text(
+                view.locale,
+                "旧版观看端需使用 H.264。",
+                "Older viewers require H.264.",
+            ),
+        );
+    }
+    action
+}
+
+/// Render the same picker with a caller-supplied compatibility hint in place of
+/// the general note about older viewers. A hint never changes the available actions.
+pub fn share_format_picker_with_hint(
+    ui: &mut Ui,
+    view: &ShareFormatView<'_>,
+    hint: Option<&str>,
+) -> Option<ShareFormatAction> {
     let p = Palette::for_ui(ui);
     let locale = view.locale;
     let mut action = None;
@@ -982,16 +1004,8 @@ pub fn share_format_picker(ui: &mut Ui, view: &ShareFormatView<'_>) -> Option<Sh
         ui.add(egui::Label::new(RichText::new(desc).size(12.5).color(p.muted)).wrap());
     }
 
-    if view.session_format != CodecFormat::H264 {
-        notice(
-            ui,
-            StatusTone::Neutral,
-            text(
-                locale,
-                "旧版观看端需使用 H.264。",
-                "Older viewers require H.264.",
-            ),
-        );
+    if let Some(hint) = hint {
+        ui.add(egui::Label::new(RichText::new(hint).size(12.5).color(p.muted)).wrap());
     }
 
     action

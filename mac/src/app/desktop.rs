@@ -998,12 +998,31 @@ impl MoqCastApp {
                                 && share_action_available(self.capture_permission, snapshot)
                         };
                         if editable {
+                            use media_diagnostics::ShareAudience;
+                            let chinese = self.locale == Locale::Chinese;
+                            let audience = if relay {
+                                ShareAudience::Relay
+                            } else if ready
+                                && snapshot.discovery.phase() == DiscoveryPhase::Ready
+                                && self.nearby_action_pending.is_none()
+                            {
+                                let peers = snapshot.peers.values().filter(|peer| peer.discovered);
+                                ShareAudience::Nearby(crate::nearby_media::format_hint(
+                                    self.format.selected(),
+                                    crate::nearby_media::SendPolicy::Compatible,
+                                    peers.map(|peer| peer.capabilities),
+                                    chinese,
+                                ))
+                            } else {
+                                ShareAudience::Nearby(None)
+                            };
                             retry = self.format.sharing(
                                 ui,
-                                self.locale == Locale::Chinese,
+                                chinese,
                                 snapshot.failed_encoder,
                                 true,
                                 can_start,
+                                audience,
                             );
                         }
                         let audio_available = editable
