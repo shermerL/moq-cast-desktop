@@ -18,6 +18,28 @@ const LOW: Size = Size {
     height: 720,
 };
 
+#[test]
+fn cleanup_classifies_a_late_source_fault_without_masking_the_primary_error() {
+    let cleanup = || Err("stream failed".to_owned());
+    let fault = released(Ok(Some(())), cleanup()).unwrap_err();
+    assert!(matches!(
+        fault.downcast_ref::<moq_video::Error>(),
+        Some(moq_video::Error::SourceUnavailable(message)) if message == "stream failed"
+    ));
+
+    let stopped = released(Ok(None::<()>), cleanup()).unwrap_err();
+    assert!(stopped.downcast_ref::<moq_video::Error>().is_none());
+    assert_eq!(stopped.to_string(), "stream failed");
+
+    let busy = moq_video::Error::EncoderBusy("in use".into());
+    let primary = released::<()>(Err(busy.into()), cleanup()).unwrap_err();
+    assert!(matches!(
+        primary.downcast_ref::<moq_video::Error>(),
+        Some(moq_video::Error::EncoderBusy(_))
+    ));
+    assert!(primary.to_string().contains("stream failed"));
+}
+
 fn publication(origin: &origin::Producer) -> (origin::Route, catalog::Producer) {
     let route = origin
         .route("screen", origin::RouteOptions::hidden())
@@ -90,7 +112,7 @@ impl Source for Synthetic {
         Ok(Some(frame))
     }
 
-    async fn release(&mut self) -> Result<()> {
+    async fn release(&mut self) -> Result<(), String> {
         if std::mem::take(&mut self.active) {
             self.events.send(false).unwrap();
         }
@@ -510,13 +532,13 @@ async fn cancelling_an_open_waits_for_the_parent_close_and_reports_failure() {
             unreachable!("a cancelled open cannot produce frames")
         }
 
-        async fn release(&mut self) -> Result<()> {
+        async fn release(&mut self) -> Result<(), String> {
             assert_eq!(
                 self.dropped.try_recv(),
                 Err(oneshot::error::TryRecvError::Closed)
             );
             (&mut self.close).await.unwrap();
-            anyhow::bail!("failed to close the selected source")
+            Err("failed to close the selected source".into())
         }
     }
 
@@ -627,8 +649,8 @@ async fn a_full_lower_queue_never_stalls_the_main_encoder_or_publishes_late_inpu
             viewer
         );
         assert!(matches!(
-            released(&mut source, result).await.unwrap(),
-            End::Reopen
+            released(result.map(Some), source.release().await).unwrap(),
+            Some(End::Reopen)
         ));
     })
     .await

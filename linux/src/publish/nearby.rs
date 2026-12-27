@@ -50,7 +50,7 @@ impl Format {
 trait Source {
     async fn open(&mut self) -> Result<Format>;
     async fn read(&mut self) -> Result<Option<Frame>>;
-    async fn release(&mut self) -> Result<()>;
+    async fn release(&mut self) -> Result<(), String>;
 }
 
 #[cfg(target_os = "linux")]
@@ -114,7 +114,7 @@ impl Video<'_> {
             _ = cancelled.changed() => Ok(None),
             format = source.open() => format.map(Some),
         };
-        let Some(format) = released(source, probed).await? else {
+        let Some(format) = released(probed, source.release().await)? else {
             return Ok(());
         };
         let mut workers = Workers::new();
@@ -187,19 +187,19 @@ impl Video<'_> {
                 };
                 let captured = tokio::select! {
                     biased;
-                    _ = cancelled.changed() => Ok(End::Stopped),
-                    result = video.capture(source, &mut lower, control) => result,
+                    _ = cancelled.changed() => Ok(None),
+                    result = video.capture(source, &mut lower, control) => result.map(Some),
                 };
                 // Withdraw the old offer before waiting for portal shutdown.
                 // A cancelled open still owns its close. No viewer update
                 // may interrupt that barrier or start a second capture.
-                match released(source, captured).await? {
-                    End::Reopen => video.writer.discontinuity()?,
-                    End::Changed(changed) => {
+                match released(captured, source.release().await)? {
+                    Some(End::Reopen) => video.writer.discontinuity()?,
+                    Some(End::Changed(changed)) => {
                         format = changed;
                         break;
                     }
-                    End::Stopped => {
+                    None => {
                         drop(video.writer.finish()?);
                         return Ok(());
                     }
@@ -210,13 +210,16 @@ impl Video<'_> {
     }
 }
 
-async fn released<T>(source: &mut impl Source, result: Result<T>) -> Result<T> {
-    match (result, source.release().await) {
+fn released<T>(result: Result<Option<T>>, cleanup: Result<(), String>) -> Result<Option<T>> {
+    match (result, cleanup) {
         (Err(error), Err(close)) => {
             Err(error.context(format!("capture cleanup also failed: {close}")))
         }
         (result, Ok(())) => result,
-        (Ok(_), Err(close)) => Err(close),
+        // A stream fault may arrive only during cleanup. Match the SDK before
+        // reusing the source, but keep an explicit stop's close error separate.
+        (Ok(Some(_)), Err(close)) => Err(moq_video::Error::SourceUnavailable(close).into()),
+        (Ok(None), Err(close)) => Err(anyhow::Error::msg(close)),
     }
 }
 
@@ -232,7 +235,6 @@ struct Main<'a> {
 enum End {
     Reopen,
     Changed(Format),
-    Stopped,
 }
 
 impl Main<'_> {
