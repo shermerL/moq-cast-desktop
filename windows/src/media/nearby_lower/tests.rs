@@ -105,13 +105,14 @@ impl Share {
 
 struct Owner {
     revoke: oneshot::Sender<()>,
-    viewers: watch::Sender<Option<Offer>>,
+    viewers: watch::Sender<PayloadReaders>,
     offer: Offer,
 }
 
 impl Owner {
     fn confirm_reader(&self) {
-        self.viewers.send_replace(Some(self.offer.clone()));
+        self.viewers
+            .send_if_modified(|readers| readers.set(Some(self.offer.clone())));
     }
 
     fn subscribe(&self, driver: &Driver) -> track::Subscriber {
@@ -124,7 +125,7 @@ impl Owner {
 fn bind(candidate: Candidate<'_>) -> (Input, Driver, Owner) {
     let (grant, revoke) = grant(&candidate);
     let offer = candidate.offer();
-    let (viewers, demand) = watch::channel(None);
+    let (viewers, demand) = watch::channel(PayloadReaders::default());
     let (input, driver) = candidate.bind(grant, demand).unwrap();
     (
         input,
@@ -221,7 +222,7 @@ async fn wrong_share_track_offer_or_expired_grant_cannot_bind() {
             2 => approved.offer = stale.clone(),
             _ => drop(revoke),
         }
-        let (_owner, viewers) = watch::channel(None);
+        let (_owner, viewers) = watch::channel(PayloadReaders::default());
         assert!(candidate.bind(approved, viewers).is_err());
     }
     assert_eq!(
@@ -254,7 +255,9 @@ async fn track_information_and_header_only_reads_do_not_start_encoding() {
         drop(payload);
         assert_eq!(driver.track.subscription(), metadata_only);
         let payload = track.subscribe(None).await.unwrap();
-        owner.viewers.send_replace(Some(stale));
+        owner
+            .viewers
+            .send_if_modified(|readers| readers.set(Some(stale)));
         assert_eq!(driver.update(), LowerAction::Wait);
         let task = tokio::spawn(driver.run());
         owner.confirm_reader();
@@ -267,6 +270,28 @@ async fn track_information_and_header_only_reads_do_not_start_encoding() {
         assert!(!input.wanted());
     })
     .await;
+}
+
+#[tokio::test]
+async fn rapid_rejoin_retires_the_old_offer_before_the_next_frame() {
+    let mut share = Share::new(FHD);
+    let (input, mut driver, owner) = share.bind();
+    let reader = share.publication.route.broadcast().consume();
+    let _headers = reader
+        .meta(&input.name)
+        .unwrap()
+        .subscribe(None)
+        .await
+        .unwrap();
+    let viewer = owner.subscribe(&driver);
+    assert_eq!(driver.update(), LowerAction::Start);
+    owner.confirm_reader();
+    assert_eq!(driver.update(), LowerAction::Keep);
+
+    drop(viewer);
+    owner.viewers.send_if_modified(|readers| readers.set(None));
+    let _next = owner.subscribe(&driver);
+    assert_eq!(driver.update(), LowerAction::Retire);
 }
 
 #[tokio::test]

@@ -158,7 +158,7 @@ async fn subscribe(
         .clone()
         .unwrap();
     let subscriber = screen.track(&name).unwrap().subscribe(None).await.unwrap();
-    access.payload_readers.send(Some(current.offer)).unwrap();
+    assert!(access.set_readers(Some(current.offer)));
     (name, subscriber)
 }
 
@@ -194,9 +194,12 @@ async fn metadata_cannot_keep_the_lower_encoder_after_payload_readers_leave() {
         let (name, payload) = subscribe(&mut access, &screen).await;
         let headers = screen.meta(&name).unwrap().subscribe(None).await.unwrap();
         input.wait_for(Option::is_some).await.unwrap();
-        let old = access.payload_readers.borrow().clone().unwrap();
+        let old = access.current.borrow().as_ref().unwrap().offer.clone();
+        assert!(!access.set_readers(Some(old.clone())));
         drop(payload);
-        access.payload_readers.send(None).unwrap();
+        // Both changes reach the owner before the lower driver gets a turn.
+        assert!(access.set_readers(None));
+        assert!(access.set_readers(Some(old.clone())));
         // Keep the metadata subscription alive, without sending any frames.
         input.wait_for(Option::is_none).await.unwrap();
         let (next, second) = subscribe(&mut access, &screen).await;
@@ -205,7 +208,7 @@ async fn metadata_cannot_keep_the_lower_encoder_after_payload_readers_leave() {
 
         // Even real SDK subscriptions cannot keep a stale or closed signal alive.
         input.wait_for(Option::is_some).await.unwrap();
-        access.payload_readers.send(Some(old)).unwrap();
+        assert!(access.set_readers(Some(old)));
         input.wait_for(Option::is_none).await.unwrap();
         let (_, third) = subscribe(&mut access, &screen).await;
         input.wait_for(Option::is_some).await.unwrap();
@@ -340,7 +343,7 @@ async fn exercise() {
             .wait_for(|c| c.as_ref().is_some_and(|c| c.offer != first.offer))
             .await
             .unwrap();
-        access.payload_readers.send(None).unwrap();
+        assert!(access.set_readers(None));
         drop(low_group);
         assert!(opened.is_empty());
         frames.send(picture(SOURCE, 91_025, 172)).await.unwrap();

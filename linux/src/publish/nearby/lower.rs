@@ -10,7 +10,7 @@ use moq_video::{Frame, encode};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::nearby_quality::{LowerAction, LowerGate, Offer};
+use crate::nearby_quality::{LowerAction, LowerGate, Offer, PayloadReaders};
 
 /// Local handoff to the owner of Nearby read permissions. Only confirm an
 /// offer after verifying that *all* readers of this broadcast may read it.
@@ -22,9 +22,20 @@ use crate::nearby_quality::{LowerAction, LowerGate, Offer};
 pub(crate) struct Access {
     pub(crate) current: watch::Receiver<Option<Candidate>>,
     pub(crate) confirmed: watch::Sender<Option<(Identity, Offer)>>,
-    /// The subscription owner sends Some(offer) on the first live payload
-    /// reader and None on the last exit. Never count headers, intent or bandwidth.
-    pub(crate) payload_readers: watch::Sender<Option<Offer>>,
+    pub(super) payload_readers: watch::Sender<PayloadReaders>,
+}
+
+impl Access {
+    /// Confirm the first live payload reader and clear on the last exit.
+    /// Never count headers, intent or bandwidth.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "no production subscription owner yet")
+    )]
+    pub(crate) fn set_readers(&self, offer: Option<Offer>) -> bool {
+        self.payload_readers
+            .send_if_modified(|readers| readers.set(offer))
+    }
 }
 
 #[derive(Clone)]
@@ -46,14 +57,14 @@ pub(crate) struct Candidate {
 pub(in crate::publish) struct Control {
     current: watch::Sender<Option<Candidate>>,
     confirmed: watch::Receiver<Option<(Identity, Offer)>>,
-    payload_readers: watch::Receiver<Option<Offer>>,
+    payload_readers: watch::Receiver<PayloadReaders>,
 }
 
 impl Control {
     pub(in crate::publish) fn new() -> (Self, Access) {
         let (current, offered) = watch::channel(None);
         let (approve, confirmed) = watch::channel(None);
-        let (readers, payload_readers) = watch::channel(None);
+        let (readers, payload_readers) = watch::channel(PayloadReaders::default());
         (
             Self {
                 current,
@@ -211,7 +222,7 @@ impl Lower<'_> {
         candidate: &mut Candidate,
         current: &watch::Sender<Option<Candidate>>,
         approved: &watch::Receiver<Option<(Identity, Offer)>>,
-        readers: &mut watch::Receiver<Option<Offer>>,
+        readers: &mut watch::Receiver<PayloadReaders>,
     ) -> Result<()> {
         let name = self.broadcast.unique_name(".avc3");
         let request = self
@@ -230,16 +241,15 @@ impl Lower<'_> {
         current.send_replace(Some(candidate.clone()));
         // Metadata subscriptions can create exactly the same Live aggregate
         // as payload subscriptions, and keep it alive after the last viewer.
-        let admission = |gate: &mut LowerGate, readers: &watch::Receiver<Option<Offer>>| {
+        let admission = |gate: &mut LowerGate, readers: &watch::Receiver<PayloadReaders>| {
             let confirmation = approved.borrow();
             let permission = confirmation
                 .as_ref()
                 .filter(|(share, _)| *share == candidate.share && !confirmation.has_changed())
                 .map(|(_, offer)| offer);
             let evidence = readers.borrow();
-            let demand = evidence
-                .as_ref()
-                .filter(|_| matches!(readers.has_changed(), Ok(false)) && live(&track));
+            let demand =
+                (matches!(readers.has_changed(), Ok(false)) && live(&track)).then_some(&*evidence);
             gate.update(permission, demand)
         };
         let mut subscriber = track.clone();
@@ -328,7 +338,7 @@ enum Packet {
 fn encode_frames(
     config: &encode::Config,
     permission: &watch::Receiver<Option<(Identity, Offer)>>,
-    readers: &watch::Receiver<Option<Offer>>,
+    readers: &watch::Receiver<PayloadReaders>,
     mut input: mpsc::Receiver<Arc<Frame>>,
     output: mpsc::Sender<Packet>,
 ) -> Result<()> {
@@ -447,15 +457,15 @@ mod tests {
             assert!(input.borrow().is_none());
             assert!(access.current.borrow().as_ref().unwrap().config.is_none());
             // A premature snapshot from the owner cannot replace SDK Live.
-            access.payload_readers.send(Some(candidate.offer)).unwrap();
+            assert!(access.set_readers(Some(candidate.offer)));
             poll_pending(run.as_mut()).await;
-            access.payload_readers.send(None).unwrap();
+            assert!(access.set_readers(None));
             poll_pending(run.as_mut()).await;
             drop(lookup);
             let headers = reader.meta(&name).unwrap().subscribe(None).await.unwrap();
             poll_pending(run.as_mut()).await;
             let stale = LowerGate::new((1920, 1080)).unwrap().offer();
-            access.payload_readers.send(Some(stale)).unwrap();
+            assert!(access.set_readers(Some(stale)));
             poll_pending(run.as_mut()).await;
             drop(headers);
         }

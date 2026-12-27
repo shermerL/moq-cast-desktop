@@ -13,8 +13,8 @@ use moq_mux::catalog::{self, Stream};
 use moq_mux::container;
 use moq_net::{broadcast, track};
 use moq_video::{Color, Frame, FrameRate, Size, capture, encode};
-pub(super) use nearby_quality::Offer;
 use nearby_quality::{LowerAction, LowerGate, fit_size};
+pub(super) use nearby_quality::{Offer, PayloadReaders};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
@@ -29,7 +29,7 @@ pub(super) struct ReadGrant {
 /// The owner confirms this offer only while it has actual video payload
 /// readers. Clear on the last departure and close the channel on teardown.
 /// A header-only subscriber can produce the same SDK ranges as a video reader.
-pub(super) type ContentReaders = watch::Receiver<Option<Offer>>;
+pub(super) type ContentReaders = watch::Receiver<PayloadReaders>;
 
 struct Main {
     name: String,
@@ -290,7 +290,7 @@ impl Driver {
         }
         let open_live = live(self.track.subscription());
         let readers = self.readers.borrow();
-        let confirmed = if open_live { readers.as_ref() } else { None };
+        let confirmed = open_live.then_some(&*readers);
         let action = self.gate.update(Some(&self.authorized), confirmed);
         if action == LowerAction::Start {
             self.active.send_replace(true);
