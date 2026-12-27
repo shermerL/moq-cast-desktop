@@ -1255,7 +1255,13 @@ async fn start_services(
         Err(_) => return Err("LAN discovery could not start."),
     };
     let registry = PeerRegistry::new(discovery.id(), authenticated);
-    let sessions = match bound.start(discovery.credential().to_owned()).await {
+    let sessions = match bound
+        .start_nearby(
+            discovery.credential().to_owned(),
+            (!authenticated && config.node.is_none()).then(|| discovery.id()),
+        )
+        .await
+    {
         Ok(sessions) => sessions,
         Err(_) => return Err("The direct session listener could not start."),
     };

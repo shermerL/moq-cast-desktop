@@ -6,6 +6,20 @@ use moqcast_ui::v2::{
     Action, ActionTone, Palette, StatusTone, action, dialog_header, monitor, notice,
 };
 
+impl AppSnapshot {
+    fn invite_id(&self, pending: bool) -> Option<&str> {
+        self.local_peer_id.as_deref().filter(|id| {
+            !id.is_empty()
+                && !pending
+                && self.access().ready
+                && matches!(
+                    self.discovery.phase(),
+                    DiscoveryPhase::Scanning | DiscoveryPhase::Ready | DiscoveryPhase::Empty
+                )
+        })
+    }
+}
+
 impl MoqCastApp {
     pub(super) fn nearby_pending(&self) -> bool {
         self.nearby_action_pending.is_some()
@@ -259,6 +273,16 @@ impl MoqCastApp {
                     }
                 }
             });
+        self.invite.show(
+            root.ctx(),
+            snapshot.invite_id(self.nearby_pending()).filter(|_| {
+                self.page == Page::Nearby
+                    && !self.settings_open
+                    && self.detail_peer.is_none()
+                    && !self.confirm_turn_off_nearby
+            }),
+            self.locale == Locale::Chinese,
+        );
         if self.settings_open {
             let response = moqcast_ui::v2::settings_dialog(root.ctx(), |ui| {
                 if self.format.detail_open() {
@@ -565,6 +589,11 @@ impl MoqCastApp {
                     .size(12.0)
                     .color(p.muted),
             );
+            if let Some(id) = snapshot.invite_id(self.nearby_pending())
+                && moqcast_ui::v2::qr_button(ui, self.locale == Locale::Chinese)
+            {
+                self.invite.open(ui.ctx(), id);
+            }
         });
         ui.add_space(12.0);
         let card = p

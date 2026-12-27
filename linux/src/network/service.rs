@@ -44,6 +44,7 @@ pub(crate) enum StartError {
 pub(crate) struct Services {
     pub(crate) local_id: String,
     pub(crate) credential: String,
+    pub(crate) invites: Option<crate::nearby_invite::Listener>,
     discovery: Option<mdns::Discovery>,
     listener: Option<moq_tokio::Listener>,
     _tasks: JoinSet<()>,
@@ -54,10 +55,8 @@ pub(crate) struct Services {
 impl Services {
     pub(crate) async fn start() -> Result<Self, StartError> {
         let server = server::build()?;
-        let port = server
-            .local_addr()
-            .ok_or(StartError::MissingAddress)?
-            .port();
+        let bind = server.local_addr().ok_or(StartError::MissingAddress)?;
+        let port = bind.port();
         let fingerprint = server
             .certificates()
             .fingerprints()
@@ -71,12 +70,13 @@ impl Services {
         let local = None;
         let txt = crate::nearby_capabilities::registration(local);
         let discovery = mdns::Config::new(app, port)
-            .with_fingerprint(fingerprint)
+            .with_fingerprint(fingerprint.clone())
             .advertise_with_txt(txt)
             .await?;
         let local_id = discovery.id().to_owned();
         let credential = discovery.credential().to_owned();
         let listener = server.listen().await?;
+        let invites = crate::nearby_invite::Listener::register(&local_id, &fingerprint, bind);
         tracing::info!(
             stage = "discovery",
             listen_port = port,
@@ -86,6 +86,7 @@ impl Services {
         Ok(Self {
             local_id,
             credential,
+            invites,
             discovery: Some(discovery),
             listener: Some(listener),
             _tasks: JoinSet::new(),
@@ -95,6 +96,7 @@ impl Services {
     }
 
     pub(crate) async fn shutdown(mut self) -> Result<(), String> {
+        self.invites = None;
         let mut errors = crate::cleanup::Errors::default();
         if let Some(stop) = self.listener_stop.take() {
             let _ = stop.send(());
@@ -227,6 +229,7 @@ mod tests {
         let mut services = Services {
             local_id: "test".into(),
             credential: "test".into(),
+            invites: None,
             discovery: None,
             listener: Some(server.listen().await.unwrap()),
             _tasks: JoinSet::new(),
@@ -269,6 +272,7 @@ mod tests {
             let mut services = Services {
                 local_id: "test".into(),
                 credential: "test".into(),
+                invites: None,
                 discovery: None,
                 listener: Some(server.listen().await.unwrap()),
                 _tasks: JoinSet::new(),

@@ -141,7 +141,9 @@ impl Services {
             "Nearby advertisement ready"
         );
         let registry = PeerRegistry::new(discovery.id());
-        let sessions = bound.start(discovery.credential().to_owned()).await?;
+        let sessions = bound
+            .start_nearby(discovery.credential().to_owned(), Some(discovery.id()))
+            .await?;
         tracing::info!(stage = "discovery", "Nearby listener and discovery ready");
         let remote = remote::Directory::start(sessions.receive_origin(), discovery.id().to_owned());
 

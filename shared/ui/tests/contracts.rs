@@ -315,7 +315,7 @@ fn shared_font_covers_chinese_and_english_in_both_families() {
 }
 
 #[test]
-fn ui_dependencies_are_limited_to_egui_and_the_session_observation_model() {
+fn ui_dependencies_are_limited_to_egui_playback_stats_and_qr_encoding() {
     let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
         .expect("read shared UI manifest");
     let document = manifest
@@ -329,12 +329,17 @@ fn ui_dependencies_are_limited_to_egui_and_the_session_observation_model() {
         .collect::<BTreeSet<_>>();
     assert_eq!(
         dependencies,
-        BTreeSet::from(["egui", "moqcast-playback-stats"])
+        BTreeSet::from(["egui", "moqcast-playback-stats", "qrcode"])
     );
     assert_eq!(
         document["dependencies"]["moqcast-playback-stats"]["path"].as_str(),
         Some("../playback-stats")
     );
+    let qr = &document["dependencies"]["qrcode"];
+    assert_eq!(qr["default-features"].as_bool(), Some(false));
+    let features = qr["features"].as_array().expect("explicit QR features");
+    assert_eq!(features.len(), 1);
+    assert_eq!(features.get(0).and_then(|v| v.as_str()), Some("std"));
 }
 
 #[test]

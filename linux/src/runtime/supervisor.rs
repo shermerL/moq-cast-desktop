@@ -1535,12 +1535,7 @@ impl Supervisor {
             generation = self.discovery.generation,
             "inbound request reached application authorization"
         );
-        let Some(credential) = self
-            .discovery
-            .services
-            .as_ref()
-            .map(|services| services.credential.clone())
-        else {
+        let Some(services) = self.discovery.services.as_ref() else {
             tracing::warn!(
                 stage = "discovery",
                 "rejecting inbound peer while LAN services are unavailable"
@@ -1548,11 +1543,20 @@ impl Supervisor {
             request.reject(moq_net::SessionError::App(503));
             return LoopAction::Unchanged;
         };
-        if !server::authorized_request(&request, &credential) {
+        let origins = self
+            .origins
+            .as_ref()
+            .expect("LAN origins exist while connecting");
+        let Some(admitted) = server::admit(
+            request,
+            &services.credential,
+            services.invites.as_ref(),
+            &origins.publish,
+            &origins.receive,
+        ) else {
             tracing::warn!(stage = "auth", "rejecting unauthorized inbound peer");
-            request.reject(moq_net::SessionError::Unauthorized);
             return LoopAction::Unchanged;
-        }
+        };
 
         let key = self.mesh.next_inbound();
         let SessionKey::Inbound(id) = key else {
@@ -1565,15 +1569,10 @@ impl Supervisor {
         );
         let resources = self.mesh.inbound.entry(id).or_default();
         let generation = resources.advance();
-        let origins = self
-            .origins
-            .as_ref()
-            .expect("LAN origins exist while connecting");
-        let publish_origin = origins.publish.clone();
-        let receive_origin = origins.receive.clone();
         let events = self.operation_tx.clone();
         resources.pending = Some(tokio::spawn(async move {
-            let result = server::accept(request, &credential, &publish_origin, receive_origin)
+            let result = admitted
+                .accept()
                 .await
                 .map(PeerSession::Inbound)
                 .map_err(|error| error.to_string());

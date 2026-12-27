@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 moqcast-playback-stats = { path = "../playback-stats" }
 egui = "=0.36.1"
+qrcode = { version = "=0.15.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 eframe = { version = "=0.36.1", default-features = false, features = ["default_fonts", "wgpu", "x11"] }

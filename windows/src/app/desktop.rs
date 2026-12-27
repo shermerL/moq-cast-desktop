@@ -2,6 +2,21 @@
 use super::*;
 use egui::{RichText, UiBuilder, vec2};
 use moqcast_ui::v2::{self, Action, ActionTone, Metrics, Palette, StatusTone};
+#[cfg(target_os = "windows")]
+impl RuntimeSnapshot {
+    fn invite_id(&self, pending: bool) -> Option<&str> {
+        self.local_id.as_deref().filter(|id| {
+            !id.is_empty()
+                && !pending
+                && self.access().ready
+                && matches!(
+                    self.discovery,
+                    DiscoveryState::Ready | DiscoveryState::Empty
+                )
+        })
+    }
+}
+
 impl MoqCastApp {
     pub(super) fn nearby_pending(&self) -> bool {
         self.nearby_turn_off_pending
@@ -414,6 +429,17 @@ impl MoqCastApp {
                     });
                 });
         }
+        #[cfg(target_os = "windows")]
+        self.invite.show(
+            root.ctx(),
+            self.snapshot.invite_id(self.nearby_pending()).filter(|_| {
+                self.page == Page::Nearby
+                    && !self.settings_open
+                    && self.selected_peer.is_none()
+                    && !self.confirm_turn_off_nearby
+            }),
+            self.locale == Locale::Chinese,
+        );
         self.modals(root.ctx(), p);
     }
     fn nearby(&mut self, ui: &mut egui::Ui, metrics: Metrics) {
@@ -482,6 +508,12 @@ impl MoqCastApp {
                     .size(12.0)
                     .color(palette.muted),
             );
+            #[cfg(target_os = "windows")]
+            if let Some(id) = self.snapshot.invite_id(self.nearby_pending())
+                && moqcast_ui::v2::qr_button(ui, self.locale == Locale::Chinese)
+            {
+                self.invite.open(ui.ctx(), id);
+            }
         });
         ui.add_space(12.0);
         palette
@@ -1403,6 +1435,8 @@ mod tests {
                 locale: Locale::English,
                 developer_mode: false,
                 settings_open: false,
+                #[cfg(target_os = "windows")]
+                invite: Default::default(),
                 theme_preference: egui::ThemePreference::Light,
                 capture_kind: CaptureSourceKind::Display,
                 selected_peer: None,
@@ -2625,6 +2659,8 @@ mod tests {
             assert!(painted(&out, "附近设备 · 12AB34").is_positive());
             // Item 11: "附近设备" heading is above the list card
             let heading = painted(&out, "附近设备");
+            #[cfg(target_os = "windows")]
+            assert!(painted(&out, "显示二维码").left() > heading.right());
             let peer = painted(&out, "附近设备 · 12AB34");
             let peer_card = out
                 .shapes

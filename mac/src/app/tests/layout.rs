@@ -16,6 +16,7 @@ pub(in crate::app) fn app() -> (MoqCastApp, impl FnMut() -> bool) {
         diagnostics: diagnostics::DiagnosticsUi::new(diagnostics.handle(), false),
         detail_peer: None,
         settings_open: false,
+        invite: Default::default(),
         theme_preference: egui::ThemePreference::Light,
         command_error: false,
         confirm_turn_off_nearby: false,
@@ -1488,6 +1489,7 @@ fn mac_nearby_idle_neutral_turn_off_and_short_ids_with_collision_and_narrow_view
 
         // Item 11: list heading is above the device list card
         let heading = painted(&out, "附近设备");
+        assert!(painted(&out, "显示二维码").left() > heading.right());
         let first_peer = painted(&out, "附近设备 · 12AB34");
         assert!(heading.bottom() < first_peer.top());
 

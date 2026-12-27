@@ -399,7 +399,20 @@ impl SessionFoundation {
 }
 
 impl BoundServer {
+    #[cfg(test)]
     pub(crate) async fn start(self, credential: String) -> Result<SessionFoundation, StartError> {
+        self.start_nearby(credential, None).await
+    }
+
+    pub(crate) async fn start_nearby(
+        self,
+        credential: String,
+        instance: Option<&str>,
+    ) -> Result<SessionFoundation, StartError> {
+        let invites = instance.and_then(|id| {
+            let endpoint = self.advertisement();
+            crate::nearby_invite::Listener::register(id, &endpoint.fingerprint, endpoint.addr)
+        });
         let listener = self.listen().await?;
         let (publish, publish_driver) = spawn_origin();
         let (receive, receive_driver) = spawn_origin();
@@ -410,6 +423,7 @@ impl BoundServer {
         let listener_task = tokio::spawn(server::run_listener(
             listener,
             credential,
+            invites,
             origins.clone(),
             allocators.clone(),
             events.clone(),
