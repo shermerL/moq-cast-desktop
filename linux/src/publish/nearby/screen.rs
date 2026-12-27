@@ -32,10 +32,10 @@ impl Source for Screen {
         Ok(self.stream.as_mut().expect("screen is open").read().await?)
     }
 
-    async fn release(&mut self) -> Result<()> {
+    async fn release(&mut self) -> Result<(), String> {
         drop(self.stream.take());
         if let Some(cleanup) = self.cleanup.take() {
-            cleanup.finish().await.map_err(anyhow::Error::msg)?;
+            cleanup.finish().await?;
         }
         Ok(())
     }
