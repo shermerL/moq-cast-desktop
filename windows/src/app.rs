@@ -1,4 +1,7 @@
 mod desktop;
+#[cfg(target_os = "windows")]
+#[path = "../../shared/ui/nearby_invite_dialog.rs"]
+mod invite;
 #[path = "../../shared/diagnostics/native_ui.rs"]
 pub(crate) mod media_diagnostics;
 #[path = "../../shared/diagnostics/media_intent.rs"]
@@ -100,6 +103,8 @@ pub(crate) struct MoqCastApp {
     locale: Locale,
     developer_mode: bool,
     settings_open: bool,
+    #[cfg(target_os = "windows")]
+    invite: invite::Dialog,
     theme_preference: egui::ThemePreference,
     capture_kind: CaptureSourceKind,
     selected_peer: Option<String>,
@@ -163,6 +168,8 @@ impl MoqCastApp {
             locale,
             developer_mode,
             settings_open: false,
+            #[cfg(target_os = "windows")]
+            invite: Default::default(),
             theme_preference,
             capture_kind: snapshot
                 .media
@@ -395,6 +402,11 @@ impl MoqCastApp {
 }
 
 impl eframe::App for MoqCastApp {
+    #[cfg(target_os = "windows")]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.invite.dismiss_if_hidden(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         let next = self.runtime.snapshot();
         if tracing::enabled!(tracing::Level::DEBUG)
@@ -446,6 +458,8 @@ impl eframe::App for MoqCastApp {
         let fullscreen = viewing && self.page == Page::Watch && viewport_fullscreen;
 
         if fullscreen {
+            #[cfg(target_os = "windows")]
+            self.invite.close();
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::BLACK))
                 .show(ui, |ui| {

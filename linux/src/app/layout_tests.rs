@@ -12,6 +12,8 @@ fn fixture() -> (MoqCastApp, tokio::sync::mpsc::Receiver<UserCommand>) {
             relay_ui: Default::default(),
             selected_peer: None,
             settings_open: false,
+            #[cfg(target_os = "linux")]
+            invite: Default::default(),
             confirm_nearby_off: false,
             nearby_turn_off_pending: false,
             theme_preference: egui::ThemePreference::Light,
@@ -915,6 +917,8 @@ fn linux_nearby_idle_neutral_heading_above_card_no_local_heading_and_short_ids()
 
         // Item 11: heading above list card
         let heading = painted(&out, "附近设备");
+        #[cfg(target_os = "linux")]
+        assert!(painted(&out, "显示二维码").left() > heading.right());
         let peer = painted(&out, "附近设备 · 12AB34");
         let card = out
             .shapes

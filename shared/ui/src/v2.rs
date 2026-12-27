@@ -5,6 +5,7 @@ use egui::{Color32, Context, Frame, Margin, Response, RichText, Stroke, Ui, Vec2
 pub mod codecs;
 mod form;
 pub mod peer_details;
+mod qr;
 pub use form::{
     TextField, disclosure, disclosure_with_badge, home_header, search_field, segmented, select,
     select_with_width, switch, switch_with_label,
@@ -13,6 +14,7 @@ pub use peer_details::{
     BandwidthEstimates, CapabilityCell, PeerCapabilities, PeerDetails, PeerDetailsModal,
     PeerDetailsState, PeerNotice, peer_details_modal,
 };
+pub use qr::{QrCode, qr_button};
 
 /// Decimal Mbps for sender and receiver details. Reserve zero for a measured idle interval.
 pub fn payload_mbps_text(value: f64) -> String {

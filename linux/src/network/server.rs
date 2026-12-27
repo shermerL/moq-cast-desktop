@@ -1,9 +1,11 @@
 //! QUIC listener construction and inbound peer authorization.
 
+#[cfg(test)]
 use thiserror::Error;
 
 use super::security::authorized;
 
+#[cfg(test)]
 #[derive(Debug, Error)]
 pub(crate) enum AcceptError {
     #[error("LAN peer did not present this listener's credential")]
@@ -22,24 +24,25 @@ pub(crate) fn build() -> Result<moq_tokio::Server, moq_tokio::Error> {
     config.init(moq_tokio::quic::Config::default())
 }
 
-pub(crate) fn authorized_request(request: &moq_tokio::server::Request, credential: &str) -> bool {
-    authorized(request.path(), credential)
+pub(crate) fn admit(
+    request: moq_tokio::server::Request,
+    credential: &str,
+    invites: Option<&crate::nearby_invite::Listener>,
+    publish: &moq_net::origin::Producer,
+    receive: &moq_net::origin::Producer,
+) -> Option<crate::nearby_invite::Admitted> {
+    let mesh = authorized(request.path(), credential);
+    crate::nearby_invite::Admitted::new(request, mesh, invites, publish, receive)
 }
 
+#[cfg(test)]
 pub(crate) async fn accept(
     request: moq_tokio::server::Request,
     credential: &str,
     publish_origin: &moq_net::origin::Producer,
     receive_origin: moq_net::origin::Producer,
 ) -> Result<moq_net::Session, AcceptError> {
-    if !authorized_request(&request, credential) {
-        request.reject(moq_net::SessionError::Unauthorized);
-        return Err(AcceptError::Unauthorized);
-    }
-
-    Ok(request
-        .with_publisher(publish_origin)
-        .with_subscriber(receive_origin)
-        .ok()
-        .await?)
+    let request = admit(request, credential, None, publish_origin, &receive_origin)
+        .ok_or(AcceptError::Unauthorized)?;
+    Ok(request.accept().await?)
 }

@@ -68,25 +68,36 @@ pub(crate) fn bind(bind: SocketAddr) -> Result<BoundServer, StartError> {
     })
 }
 
+#[cfg(test)]
 pub(super) async fn accept(
     request: moq_tokio::server::Request,
     credential: &str,
     origins: SessionOrigins,
 ) -> Result<moq_net::Session, AcceptError> {
-    if !authorized(request.path(), credential) {
-        request.reject(moq_net::SessionError::Unauthorized);
-        return Err(AcceptError::Unauthorized);
-    }
-    Ok(request
-        .with_publisher(&origins.publish)
-        .with_subscriber(origins.receive)
-        .ok()
-        .await?)
+    accept_admitted(admit(request, credential, None, &origins)).await
+}
+
+fn admit(
+    request: moq_tokio::server::Request,
+    credential: &str,
+    invites: Option<&crate::nearby_invite::Listener>,
+    origins: &SessionOrigins,
+) -> Option<crate::nearby_invite::Admitted> {
+    let mesh = authorized(request.path(), credential);
+    crate::nearby_invite::Admitted::new(request, mesh, invites, &origins.publish, &origins.receive)
+}
+
+async fn accept_admitted(
+    admitted: Option<crate::nearby_invite::Admitted>,
+) -> Result<moq_net::Session, AcceptError> {
+    let request = admitted.ok_or(AcceptError::Unauthorized)?;
+    Ok(request.accept().await?)
 }
 
 pub(super) async fn run_listener(
     mut listener: moq_tokio::Listener,
     credential: String,
+    invites: Option<crate::nearby_invite::Listener>,
     origins: SessionOrigins,
     allocators: crate::relay::NearbyAllocators,
     events: mpsc::Sender<RuntimeEvent>,
@@ -114,11 +125,10 @@ pub(super) async fn run_listener(
             "inbound request reached application authorization"
         );
         let events = events.clone();
-        let credential = credential.clone();
-        let origins = origins.clone();
+        let admitted = admit(request, &credential, invites.as_ref(), &origins);
         let allocators = allocators.clone();
         sessions.spawn(async move {
-            match accept(request, &credential, origins).await {
+            match accept_admitted(admitted).await {
                 Ok(session) => {
                     let _allocator = allocators.insert_inbound(id, session.allocator());
                     tracing::debug!(
@@ -181,6 +191,7 @@ pub(super) async fn run_listener(
             errors.join("inbound observer", result, false);
         }
     };
+    drop(invites);
     listener.close().await;
     sessions.abort_all();
     while let Some(result) = sessions.join_next().await {

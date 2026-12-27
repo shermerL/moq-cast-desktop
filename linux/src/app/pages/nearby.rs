@@ -4,6 +4,8 @@ use eframe::egui;
 use moqcast_ui::v2::{self, Palette, StatusTone};
 
 pub(in crate::app) enum NearbyAction {
+    #[cfg(target_os = "linux")]
+    Invite,
     Details(String),
     Watch(String),
 }
@@ -71,6 +73,10 @@ pub(in crate::app) fn show(
                 .size(12.0)
                 .color(p.muted),
         );
+        #[cfg(target_os = "linux")]
+        if snapshot.invite_id(stopping).is_some() && v2::qr_button(ui, locale == Locale::Chinese) {
+            result = Some(NearbyAction::Invite);
+        }
     });
     ui.add_space(12.0);
     p.card()

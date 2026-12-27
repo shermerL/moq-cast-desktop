@@ -3,6 +3,9 @@ mod command;
 mod desktop;
 mod device;
 mod diagnostics;
+#[cfg(target_os = "linux")]
+#[path = "../../../shared/ui/nearby_invite_dialog.rs"]
+mod invite;
 mod locale;
 #[path = "../../../shared/diagnostics/native_ui.rs"]
 mod media_diagnostics;
@@ -57,6 +60,8 @@ pub struct MoqCastApp {
     relay_ui: crate::relay::controls::Ui,
     selected_peer: Option<String>,
     settings_open: bool,
+    #[cfg(target_os = "linux")]
+    invite: invite::Dialog,
     confirm_nearby_off: bool,
     nearby_turn_off_pending: bool,
     theme_preference: egui::ThemePreference,
@@ -113,6 +118,8 @@ impl MoqCastApp {
         Ok(Self {
             theme_preference,
             settings_open: false,
+            #[cfg(target_os = "linux")]
+            invite: Default::default(),
             confirm_nearby_off: false,
             nearby_turn_off_pending: false,
             page: Page::default(),
@@ -251,6 +258,11 @@ impl MoqCastApp {
     }
 }
 impl eframe::App for MoqCastApp {
+    #[cfg(target_os = "linux")]
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.invite.dismiss_if_hidden(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         let context = ui.ctx().clone();
         let snapshot = self.runtime.snapshot();
@@ -277,6 +289,8 @@ impl eframe::App for MoqCastApp {
         let fullscreen =
             self.player.reconcile_fullscreen(&context, player_visible) && player_visible;
         if fullscreen {
+            #[cfg(target_os = "linux")]
+            self.invite.close();
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(Color32::BLACK))
                 .show(ui, |ui| self.watch(ui, &snapshot));

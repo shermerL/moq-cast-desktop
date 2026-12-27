@@ -12,6 +12,9 @@ mod nearby_txt;
 #[path = "../../shared/nearby-capabilities.rs"]
 mod nearby_capabilities;
 
+#[path = "../../shared/nearby-invite.rs"]
+mod nearby_invite;
+
 #[path = "../../shared/nearby-details.rs"]
 mod nearby_details;
 

@@ -3,6 +3,8 @@
 mod capture_picker;
 mod desktop;
 mod diagnostics;
+#[path = "../../shared/ui/nearby_invite_dialog.rs"]
+mod invite;
 #[path = "../../shared/diagnostics/native_ui.rs"]
 mod media_diagnostics;
 #[cfg(test)]
@@ -102,6 +104,7 @@ pub(crate) struct MoqCastApp {
     diagnostics: diagnostics::DiagnosticsUi,
     detail_peer: Option<String>,
     settings_open: bool,
+    invite: invite::Dialog,
     theme_preference: egui::ThemePreference,
     command_error: bool,
     confirm_turn_off_nearby: bool,
@@ -168,6 +171,7 @@ impl MoqCastApp {
             diagnostics: diagnostics::DiagnosticsUi::new(diagnostics, developer_mode),
             detail_peer: None,
             settings_open: false,
+            invite: Default::default(),
             theme_preference,
             command_error: false,
             confirm_turn_off_nearby: false,
@@ -431,6 +435,10 @@ impl MoqCastApp {
 }
 
 impl eframe::App for MoqCastApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.invite.dismiss_if_hidden(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, app_frame: &mut eframe::Frame) {
         self.poll_capture_picker(ui.ctx());
         let snapshot = self.runtime.snapshot();
@@ -448,6 +456,7 @@ impl eframe::App for MoqCastApp {
         let player_active = self.page == Page::Watch && Self::player_active(&snapshot);
         let fullscreen = self.player.reconcile_fullscreen(ui.ctx(), player_active);
         if fullscreen {
+            self.invite.close();
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(Color32::BLACK))
                 .show(ui, |ui| self.watch_player(ui, &snapshot));
@@ -515,6 +524,7 @@ impl eframe::App for MoqCastApp {
     }
 
     fn on_exit(&mut self) {
+        self.invite.close();
         self.system_lifecycle.take();
         self.runtime.shutdown();
     }

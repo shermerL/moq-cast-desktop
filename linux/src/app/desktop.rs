@@ -3,6 +3,15 @@ use super::*;
 use egui::{Align, Layout, RichText, UiBuilder, vec2};
 use moqcast_ui::v2::{self, Action, ActionTone, Metrics, Palette, StatusTone};
 
+#[cfg(target_os = "linux")]
+impl AppSnapshot {
+    pub(super) fn invite_id(&self, pending: bool) -> Option<&str> {
+        self.local_peer_id.as_deref().filter(|id| {
+            !id.is_empty() && !pending && self.access().ready && self.discovery.is_active()
+        })
+    }
+}
+
 impl MoqCastApp {
     pub(super) fn nearby_pending(&self) -> bool {
         self.nearby_turn_off_pending
@@ -466,6 +475,17 @@ impl MoqCastApp {
                     });
                 });
         }
+        #[cfg(target_os = "linux")]
+        self.invite.show(
+            root.ctx(),
+            snapshot.invite_id(self.nearby_pending()).filter(|_| {
+                self.page == Page::Nearby
+                    && !self.settings_open
+                    && self.selected_peer.is_none()
+                    && !self.confirm_nearby_off
+            }),
+            self.locale == Locale::Chinese,
+        );
         if self.settings_open {
             let result = v2::settings_dialog(root.ctx(), |ui| {
                 if self.format.detail_open() {
@@ -652,6 +672,8 @@ impl MoqCastApp {
             self.nearby_turn_off_pending,
         ) {
             match action {
+                #[cfg(target_os = "linux")]
+                pages::nearby::NearbyAction::Invite => self.invite.open(ui.ctx(), local_full),
                 pages::nearby::NearbyAction::Details(id) => self.selected_peer = Some(id),
                 pages::nearby::NearbyAction::Watch(peer) => {
                     let path = crate::screen_path::for_peer(&peer);
