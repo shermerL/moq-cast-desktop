@@ -911,6 +911,10 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
             let watch = async {
                 let low = low_peer.choose(&left).await;
                 let remaining = other_peer.choose(&right).await;
+                // Both choices can be acknowledged before the encoder accepts input.
+                // The synthetic source sends no second frame until both viewers decode the first.
+                let mut lower_input = first.input;
+                lower_input.wait_for(Option::is_some).await.unwrap();
                 assert!(opened.is_empty());
                 frames.send(picture(MAIN, 8_000, 48)).await.unwrap();
                 let mut main = high.recv_group().await.unwrap().unwrap();

@@ -66,6 +66,8 @@ pub(crate) struct Candidate {
     pub(crate) track: Option<LowerTrack>,
     /// Published locally only after a real first keyframe.
     pub(crate) config: Option<hang::catalog::VideoConfig>,
+    #[cfg(test)]
+    pub(super) input: watch::Receiver<Option<Feed>>,
 }
 
 pub(super) struct Control {
@@ -188,6 +190,8 @@ impl Lower<'_> {
                 size: gate.size(),
                 track: None,
                 config: None,
+                #[cfg(test)]
+                input: self.feed.subscribe(),
             };
             let _published = Published {
                 current: &control.current,
