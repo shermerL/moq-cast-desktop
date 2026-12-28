@@ -197,6 +197,21 @@ impl FormatDraft {
                 "本次开播未能打开所选格式的编码器。",
                 "The encoder for this format could not open for this share.",
             ))),
+            #[cfg(target_os = "macos")]
+            Some(crate::video_format::EncoderFailure::OriginalSize) => {
+                let reason = if self.selected() == VideoFormat::H264 {
+                    text(
+                        "无法按原始尺寸开播。请尝试 H.265、1080p 或 720p。",
+                        "Could not share at original size. Try H.265, 1080p or 720p.",
+                    )
+                } else {
+                    text(
+                        "无法按原始尺寸开播。请尝试 1080p 或 720p。",
+                        "Could not share at original size. Try 1080p or 720p.",
+                    )
+                };
+                Some(ShareFormatRecovery::CannotStart { reason })
+            }
             None => None,
         }
     }

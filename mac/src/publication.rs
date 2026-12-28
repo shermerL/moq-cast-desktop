@@ -71,6 +71,34 @@ impl Failure {
         }
     }
 
+    pub(crate) fn video(video: crate::video_format::ShareVideo, error: moq_video::Error) -> Self {
+        use crate::video_format::{EncoderFailure, ResolutionLimit};
+        let format = video.format.label();
+        let encoder = match error {
+            moq_video::Error::EncoderBusy(_) => Some(EncoderFailure::Busy),
+            // A software fallback may report its size limit as a generic codec error.
+            moq_video::Error::NoEncoder(_) | moq_video::Error::Codec(_)
+                if video.limit == ResolutionLimit::Original =>
+            {
+                Some(EncoderFailure::OriginalSize)
+            }
+            moq_video::Error::NoEncoder(_) => Some(EncoderFailure::Unavailable),
+            _ => None,
+        };
+        let message = match encoder {
+            Some(EncoderFailure::Unavailable) => {
+                format!("No {format} encoder could open for this source.")
+            }
+            Some(EncoderFailure::Busy) => format!("The {format} encoder is temporarily busy."),
+            _ => format!("Screen capture or {format} encoding failed: {error}"),
+        };
+        Self {
+            message,
+            source_unavailable: false,
+            encoder,
+        }
+    }
+
     pub(crate) fn source_unavailable() -> Self {
         Self {
             message: "The selected screen is no longer available. Choose it again.".to_owned(),
@@ -400,7 +428,8 @@ impl Publication {
         let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
         let monitor = self.monitor.clone();
-        let format = self.video.format;
+        let video_config = self.video;
+        let format = video_config.format;
         let video: Running = Box::pin(async move {
             tracing::info!(
                 codec = format.label(),
@@ -447,32 +476,7 @@ impl Publication {
             };
             encode.await.map_err(|error| {
                 tracing::warn!(%error, "screen publication ended");
-                let kind = match error {
-                    moq_video::Error::EncoderBusy(_) => {
-                        Some(crate::video_format::EncoderFailure::Busy)
-                    }
-                    moq_video::Error::NoEncoder(_) => {
-                        Some(crate::video_format::EncoderFailure::Unavailable)
-                    }
-                    _ => None,
-                };
-                let message = match kind {
-                    Some(crate::video_format::EncoderFailure::Unavailable) => {
-                        format!("No {} encoder could open for this source.", format.label())
-                    }
-                    Some(crate::video_format::EncoderFailure::Busy) => {
-                        format!("The {} encoder is temporarily busy.", format.label())
-                    }
-                    None => format!(
-                        "Screen capture or {} encoding failed: {error}",
-                        format.label()
-                    ),
-                };
-                Failure {
-                    message,
-                    source_unavailable: false,
-                    encoder: kind,
-                }
+                Failure::video(video_config, error)
             })
         });
 
@@ -1007,6 +1011,33 @@ mod tests {
             .handle()
             .export(ExportRequest::new(directory.join("stopped.zip")))?;
         Ok(())
+    }
+
+    #[test]
+    fn original_size_retry_excludes_capture_errors_and_capped_shares() {
+        use crate::video_format::{EncoderFailure, ResolutionLimit, ShareVideo};
+        use moq_video::Error;
+
+        for error in [
+            Error::PermissionDenied("permission".into()),
+            Error::SourceUnavailable("window closed".into()),
+        ] {
+            assert_eq!(Failure::video(ShareVideo::default(), error).encoder, None);
+        }
+        for limit in [ResolutionLimit::P1080, ResolutionLimit::P720] {
+            let video = ShareVideo {
+                limit,
+                ..Default::default()
+            };
+            assert_eq!(
+                Failure::video(video, Error::Codec("frame".into())).encoder,
+                None
+            );
+            assert_eq!(
+                Failure::video(video, Error::NoEncoder("encoder".into())).encoder,
+                Some(EncoderFailure::Unavailable)
+            );
+        }
     }
 
     #[test]

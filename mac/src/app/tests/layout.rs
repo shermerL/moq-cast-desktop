@@ -2031,6 +2031,21 @@ fn changing_the_send_limit_invalidates_the_old_share_request() {
         let clicks: &[&str] = if dual {
             &["1080p", "720p"]
         } else {
+            app.format.submitted(None);
+            app.format.reconcile(true, true, None);
+            s.failed_encoder = Some((1, crate::video_format::EncoderFailure::OriginalSize));
+            app.format.reconcile(true, false, s.failed_encoder);
+            render(&ctx, &mut app, &s, size, vec![]);
+            let out = render(&ctx, &mut app, &s, size, vec![]);
+            assert!(
+                painted(
+                    &out,
+                    "Could not share at original size. Try H.265, 1080p or 720p."
+                )
+                .is_positive()
+            );
+            assert!(painted(&out, "Start sharing").is_positive());
+            assert!(!commands());
             &["Original", "1080p", "1080p", "720p"]
         };
         for &choice in clicks {
@@ -2061,6 +2076,7 @@ fn changing_the_send_limit_invalidates_the_old_share_request() {
             app.format.video(page == Page::ScreenShare).limit,
             crate::video_format::ResolutionLimit::P720
         );
+        assert_eq!(app.format.failure(s.failed_encoder), None);
         app.request_media(original, &s);
         assert!(!commands());
         app.request_media(app.share_intent(&s).unwrap(), &s);

@@ -79,6 +79,9 @@ pub enum EncoderFailure {
     Unavailable,
     /// A native encoder reported temporary resource contention.
     Busy,
+    /// The original-size share failed before the first video rendition was ready.
+    #[cfg(target_os = "macos")]
+    OriginalSize,
 }
 
 /// The publication generation distinguishes this attempt from an older draft.
