@@ -254,13 +254,14 @@ impl Drop for Display {
 
 /// A conventional mesh peer is bidirectional. An invitation only permits
 /// receiving this listener's own screen, never publishing into its origin.
-pub(crate) enum Admitted {
-    Mesh {
-        request: Request,
-        screens: Screens,
-        sharing: Option<Sharing>,
-    },
-    Invitation(Request),
+pub(crate) struct Admitted {
+    request: Request,
+    mesh: Option<Box<MeshAccess>>,
+}
+
+struct MeshAccess {
+    screens: Screens,
+    sharing: Option<Sharing>,
 }
 
 impl Admitted {
@@ -277,31 +278,34 @@ impl Admitted {
                 request.reject(moq_net::SessionError::Unauthorized);
                 return None;
             };
-            return Some(Self::Mesh {
+            return Some(Self {
                 request,
-                screens,
-                sharing: sharing.cloned(),
+                mesh: Some(Box::new(MeshAccess {
+                    screens,
+                    sharing: sharing.cloned(),
+                })),
             });
         }
         if let Some(prefixes) = listener.and_then(|l| l.redeem(&request))
             && let Ok(screen) = publish.consume().scope("", &prefixes)
         {
-            return Some(Self::Invitation(
-                request.with_publisher(screen).without_subscriber(),
-            ));
+            return Some(Self {
+                request: request.with_publisher(screen).without_subscriber(),
+                mesh: None,
+            });
         }
         request.reject(moq_net::SessionError::Unauthorized);
         None
     }
 
     pub(crate) async fn accept(self) -> Result<moq_net::Session, moq_tokio::Error> {
-        match self {
-            Self::Mesh {
-                request,
-                screens,
-                sharing,
-            } => screens.accept(request, sharing.as_ref()).await,
-            Self::Invitation(request) => request.ok().await,
+        match self.mesh {
+            Some(mesh) => {
+                mesh.screens
+                    .accept(self.request, mesh.sharing.as_ref())
+                    .await
+            }
+            None => self.request.ok().await,
         }
     }
 }
