@@ -194,6 +194,7 @@ enum PublishBandwidthSource {
 
 /// Keep the publishing origin and its uplink tied to the same authorized connection.
 pub(crate) struct PublishTarget {
+    pub(crate) sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
     pub(crate) origin: moq_net::origin::Producer,
     bandwidth: PublishBandwidthSource,
     monitor: Option<moq_tokio::connection::Monitor>,
@@ -289,6 +290,7 @@ impl Owner {
             return Err("Relay has not confirmed publishing permissions yet.");
         }
         Ok(PublishTarget {
+            sharing: None,
             origin: self.publish.clone(),
             bandwidth: PublishBandwidthSource::Relay(connection.allocator()),
             monitor: Some(connection.monitor()),

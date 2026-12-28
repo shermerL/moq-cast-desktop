@@ -33,7 +33,10 @@ fn startup_commands() -> (mpsc::Sender<UserCommand>, mpsc::Receiver<UserCommand>
 /// The latest decoded remote screen frame in tightly packed RGBA.
 #[derive(Clone)]
 pub(crate) struct PlaybackFrame {
+    #[cfg(target_os = "linux")]
+    pub(crate) nearby: Option<crate::nearby_decode::selection::Source>,
     pub(crate) identity: PlaybackFrameIdentity,
+    pub(crate) timestamp_us: Option<u128>,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) rgba: Vec<u8>,
@@ -58,17 +61,38 @@ impl PlaybackFrameIdentity {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl crate::nearby_decode::LowerPicture for PlaybackFrame {
+    fn from_lower(
+        frame: moq_video::Frame,
+        view_generation: u64,
+        decoder_generation: u64,
+        sequence: u64,
+    ) -> anyhow::Result<Self> {
+        let identity = PlaybackFrameIdentity {
+            view_generation,
+            decoder_generation,
+            sequence,
+        };
+        Self::from_video(frame, identity)
+    }
+}
+
 impl PlaybackFrame {
     #[cfg(target_os = "linux")]
     fn from_video(
         frame: moq_video::Frame,
         identity: PlaybackFrameIdentity,
     ) -> anyhow::Result<Self> {
+        let timestamp_us = frame.timestamp.as_micros().ok();
         let image = frame
             .surface
             .to_rgba(&moq_video::convert::Config::default())?;
         Ok(Self {
             identity,
+            #[cfg(target_os = "linux")]
+            nearby: None,
+            timestamp_us,
             width: image.width() as usize,
             height: image.height() as usize,
             rgba: image.into_data(),
@@ -231,6 +255,7 @@ mod tests {
         };
 
         let converted = PlaybackFrame::from_video(frame, identity).unwrap();
+        assert_eq!(converted.timestamp_us, Some(0));
         assert_eq!((converted.width, converted.height), (2, 2));
         assert_eq!(converted.rgba.len(), 16);
         assert_eq!(

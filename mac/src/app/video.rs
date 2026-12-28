@@ -98,6 +98,20 @@ impl Presenter {
         Ok(self.identity)
     }
 
+    // A lower conversion must never clear the original presenter on error.
+    pub(super) fn present_lower(&self, frame: &Frame, output: &mut Option<Self>) -> bool {
+        let candidate = output.get_or_insert_with(|| Self::new(self.state.clone()));
+        if let Err(error) = candidate.present(frame) {
+            tracing::warn!(%error, "lower video conversion failed");
+            if candidate.identity.is_none() {
+                *output = None;
+            }
+            return false;
+        }
+        candidate.identity = Some(frame.identity);
+        true
+    }
+
     fn present(&mut self, frame: &Frame) -> anyhow::Result<()> {
         if self.renderer.is_none() {
             self.renderer = Some(render::Renderer::new(

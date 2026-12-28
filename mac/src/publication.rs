@@ -1,5 +1,13 @@
 //! ScreenCaptureKit source selection and screen publication ownership.
 
+// The native frame adapter remains an isolated harness. The opt-in path
+// uses the common capture owner instead of a second capture driver.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no mapped-frame hook in the capture driver")
+)]
+mod lower;
+
 #[path = "../../shared/diagnostics/publication_payload.rs"]
 mod payload;
 use moqcast_diagnostics::media::PublicationTracks;
@@ -297,6 +305,7 @@ struct Publication {
     source_size: (u32, u32),
     video: crate::video_format::ShareVideo,
     audio: AudioPlan,
+    sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
     bandwidth: Option<crate::relay::PublishBandwidth>,
     monitor: Option<moq_tokio::connection::Monitor>,
 }
@@ -360,11 +369,14 @@ impl Publication {
         stopped: tokio::sync::oneshot::Receiver<()>,
         tracks: PublicationTracks,
     ) -> Result<(), Failure> {
-        let mut capture = moq_video::capture::Config::default();
-        capture.source = self.source.clone();
-        capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
-        capture.cursor = moq_video::capture::Cursor::Drawn;
-
+        let sharing = self
+            .sharing
+            .take()
+            .filter(|_| {
+                self.monitor.is_none()
+                    && crate::nearby_sender::eligible(self.video, self.bandwidth.is_none())
+            })
+            .map(|sharing| (self.route.clone(), sharing));
         let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth.take() {
             Some(bandwidth) => {
                 let (video, audio, bridge) = bandwidth.into_parts();
@@ -372,9 +384,7 @@ impl Publication {
             }
             None => (None, None, None),
         };
-        let mut options = moq_video::encode::Capture::default();
-        options.capture = capture;
-        options.on_demand = true;
+        let mut options = screen_options(&self.source, self.video);
         if let Some(video_bandwidth) = video_bandwidth {
             options.bandwidth = video_bandwidth.allocator;
             options.track_observer = video_bandwidth
@@ -382,18 +392,6 @@ impl Publication {
                 .map(moq_video::encode::TrackObserver::new);
         }
         let (width, height) = self.video.limit.bounds();
-        options.max_size = Some(moq_video::Size::new(width, height));
-        options.codec = match self.video.format {
-            crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
-            crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
-            #[cfg(feature = "software-codecs")]
-            crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
-            #[cfg(feature = "software-codecs")]
-            crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
-            #[cfg(feature = "software-codecs")]
-            crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
-        };
-        options.backend = moq_video::encode::Backend::Auto;
 
         let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
@@ -406,6 +404,22 @@ impl Publication {
                 max_height = height,
                 "screen publication requested"
             );
+            if let Some((route, sharing)) = sharing {
+                let mut primary = tracks.video;
+                payload::bind_video(&mut primary, &video_catalog);
+                return crate::nearby_sender::run_until(
+                    &route,
+                    &video_catalog,
+                    options,
+                    sharing,
+                    stopped,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "Nearby screen publication ended");
+                    Failure::pipeline("Nearby screen publication ended.")
+                });
+            }
             let encode = async {
                 let (publication, driver) = moq_video::encode::publish_capture(
                     video_broadcast,
@@ -525,6 +539,34 @@ impl Publication {
             .finish()
             .map_err(|error| Failure::pipeline(error.to_string()))
     }
+}
+
+fn screen_options(
+    source: &moq_video::capture::Source,
+    video: crate::video_format::ShareVideo,
+) -> moq_video::encode::Capture {
+    let mut capture = moq_video::capture::Config::default();
+    capture.source = source.clone();
+    capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
+    capture.cursor = moq_video::capture::Cursor::Drawn;
+
+    let mut options = moq_video::encode::Capture::default();
+    options.capture = capture;
+    options.on_demand = true;
+    let (width, height) = video.limit.bounds();
+    options.max_size = Some(moq_video::Size::new(width, height));
+    options.codec = match video.format {
+        crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
+        crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
+        #[cfg(feature = "software-codecs")]
+        crate::video_format::VideoFormat::Av1 => moq_video::encode::Codec::Av1,
+        #[cfg(feature = "software-codecs")]
+        crate::video_format::VideoFormat::Vp8 => moq_video::encode::Codec::Vp8,
+        #[cfg(feature = "software-codecs")]
+        crate::video_format::VideoFormat::Vp9 => moq_video::encode::Codec::Vp9,
+    };
+    options.backend = moq_video::encode::Backend::Auto;
+    options
 }
 
 enum AudioDriverPlan {
@@ -765,6 +807,7 @@ async fn prepare(
         audio,
         bandwidth: target.video_bandwidth(video.format),
         monitor: target.monitor(),
+        sharing: target.sharing,
     })
 }
 

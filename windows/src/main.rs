@@ -9,6 +9,9 @@
 #[path = "../../shared/nearby-txt-tests.rs"]
 mod nearby_txt;
 
+#[path = "../../shared/nearby-quality/ingress.rs"]
+mod nearby_ingress;
+
 #[path = "../../shared/nearby-capabilities.rs"]
 mod nearby_capabilities;
 
@@ -21,6 +24,25 @@ mod nearby_details;
 #[cfg(target_os = "windows")]
 #[path = "../../shared/nearby-media.rs"]
 mod nearby_media;
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[path = "../../shared/nearby-quality.rs"]
+mod nearby_quality;
+
+#[cfg(target_os = "windows")]
+#[path = "../../shared/nearby-quality/sender/mod.rs"]
+mod nearby_sender;
+
+#[cfg(target_os = "windows")]
+#[path = "../../shared/nearby-quality/decode.rs"]
+mod nearby_decode;
+
+#[cfg(target_os = "windows")]
+#[path = "../../shared/nearby-quality/controls.rs"]
+mod nearby_controls;
+
+#[path = "../../shared/nearby-quality/timing.rs"]
+mod nearby_timing;
 
 #[path = "../../shared/task-cleanup.rs"]
 mod cleanup;

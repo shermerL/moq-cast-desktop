@@ -2,6 +2,20 @@
 
 mod capture_picker;
 mod desktop;
+use crate::nearby_quality::playback as nearby_playback;
+
+impl nearby_playback::Picture for crate::playback::Frame {
+    fn view(&self) -> u64 {
+        self.identity.view_generation
+    }
+    fn decoder(&self) -> u64 {
+        self.identity.decoder_generation
+    }
+    fn pts_us(&self) -> Option<u128> {
+        self.video.timestamp.as_micros().ok()
+    }
+}
+
 mod diagnostics;
 #[path = "../../shared/ui/nearby_invite_dialog.rs"]
 mod invite;
@@ -113,6 +127,7 @@ pub(crate) struct MoqCastApp {
     system_lifecycle: Option<system_lifecycle::Observer>,
     player: player::Player,
     video: Option<video::Presenter>,
+    lower: nearby_playback::Display<crate::playback::Frame, video::Presenter>,
     capture_picker: Option<capture_picker::Picker>,
     capture_permission: CapturePermission,
     picker_kind: capture_picker::Kind,
@@ -180,6 +195,7 @@ impl MoqCastApp {
             system_lifecycle,
             player: player::Player::default(),
             video: Some(video::Presenter::new(render_state)),
+            lower: Default::default(),
             capture_picker: None,
             capture_permission,
             picker_kind: capture_picker::Kind::default(),
@@ -236,17 +252,30 @@ impl MoqCastApp {
         let Some(video) = self.video.as_mut() else {
             return;
         };
-        match video.update(generation, frame.as_deref()) {
-            Ok(Some(id)) => {
-                self.runtime
-                    .stats
-                    .accepted(id.view_generation, id.decoder_generation, id.sequence)
+        self.lower.sync(generation);
+        self.lower.poll(frame.as_deref(), |frame, output| {
+            video.present_lower(frame, output)
+        });
+        if frame
+            .as_deref()
+            .is_none_or(|frame| self.lower.accepts(frame))
+        {
+            match video.update(generation, frame.as_deref()) {
+                Ok(Some(id)) => {
+                    self.lower
+                        .committed(frame.as_deref().expect("presented frame"));
+                    self.runtime.stats.accepted(
+                        id.view_generation,
+                        id.decoder_generation,
+                        id.sequence,
+                    )
+                }
+                Ok(None) => {}
+                Err(error) => Self::fail_video(
+                    frame.as_deref().expect("presentation needs a frame"),
+                    &error,
+                ),
             }
-            Ok(None) => {}
-            Err(error) => Self::fail_video(
-                frame.as_deref().expect("presentation needs a frame"),
-                &error,
-            ),
         }
     }
 
@@ -324,8 +353,22 @@ impl MoqCastApp {
 
     fn watch_player(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
         self.s2_command_notice(ui);
+        let picture = self.runtime.playback_frame();
+        let choices = picture
+            .as_ref()
+            .filter(|f| f.identity.view_generation == snapshot.media.generation().value())
+            .and_then(|f| f.nearby.as_ref());
+        self.player.chrome.set_quality(
+            snapshot.media.generation().value(),
+            crate::nearby_controls::action(
+                choices,
+                &self.lower,
+                snapshot.media.generation().value(),
+            ),
+        );
         let device_name = self.player_device_name(snapshot);
-        let texture = self.video.as_ref().and_then(video::Presenter::texture);
+        let visible = self.lower.output().or(self.video.as_ref());
+        let texture = visible.and_then(video::Presenter::texture);
         match self.player.show(
             ui,
             player::PlayerView {
@@ -334,9 +377,7 @@ impl MoqCastApp {
                 locale: self.locale,
                 generation: snapshot.media.generation().value(),
                 phase: snapshot.media.phase(),
-                frame: self
-                    .video
-                    .as_ref()
+                frame: visible
                     .and_then(video::Presenter::identity)
                     .map(|identity| PlayerFrameSample {
                         view_generation: identity.view_generation,
@@ -350,6 +391,16 @@ impl MoqCastApp {
                 texture,
             },
         ) {
+            Some(player::PlayerAction::Quality(requested)) => {
+                let context = ui.ctx().clone();
+                crate::nearby_controls::apply(
+                    choices,
+                    &mut self.lower,
+                    snapshot.media.generation().value(),
+                    requested,
+                    move || context.request_repaint(),
+                );
+            }
             Some(player::PlayerAction::Stop) => {
                 self.command_error = !self.runtime.stop_watching(snapshot.media.generation());
             }
