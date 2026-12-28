@@ -60,14 +60,14 @@ pub(crate) fn dial_with_sharing(
     config.tls = moq_tokio::tls::Connect::default();
     config.tls.fingerprint = vec![fingerprint.clone()];
 
-    Ok(
-        super::transport::Screens::new(publish_origin, &receive_origin)?.dial(
-            config,
-            addrs,
-            &peer_path(&peer.credential),
-            sharing,
-        )?,
-    )
+    // The Linux supervisor already owns bounded retries after a close.
+    let (connection, _) = super::transport::Screens::new(publish_origin, &receive_origin)?.dial(
+        config,
+        addrs,
+        &peer_path(&peer.credential),
+        sharing,
+    )?;
+    Ok(connection)
 }
 
 fn targets(peer: &PeerRecord) -> Result<moq_tokio::Addrs, DialError> {

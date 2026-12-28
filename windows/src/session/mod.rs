@@ -48,6 +48,7 @@ pub(super) enum RuntimeEvent {
 }
 
 struct Outbound {
+    reconnect: transport::Reconnect,
     bandwidth: moqcast_lan_state::bandwidth::View,
     connection: moq_tokio::Connecting,
     task: JoinHandle<()>,
@@ -113,8 +114,15 @@ impl SessionFoundation {
         peer_id: &str,
         record: &PeerRecord,
     ) -> Option<TransportUpdate> {
-        let current = &self.outbound.get(peer_id)?.record;
-        if current.same_advertisement(record) {
+        let current = self.outbound.get_mut(peer_id)?;
+        if current.record.same_advertisement(record) {
+            // A healthy dial keeps its identity, but recovery must use the
+            // latest address set. Pending dials still compare the old set.
+            if current.reconnect == transport::Reconnect::Owner
+                && self.states.get(peer_id)?.phase() == TransportPhase::Connected
+            {
+                current.record = record.clone();
+            }
             return None;
         }
         self.disconnect(peer_id).await
@@ -172,7 +180,7 @@ impl SessionFoundation {
         }
         self.stop_outbound(peer_id).await;
         let state = self.states.begin(peer_id);
-        let connection = match peer::dial(record, self.origins.clone(), deadline) {
+        let (connection, reconnect) = match peer::dial(record, self.origins.clone(), deadline) {
             Ok(connection) => connection,
             Err(error) => {
                 self.states
@@ -266,6 +274,7 @@ impl SessionFoundation {
         self.outbound.insert(
             peer_id.clone(),
             Outbound {
+                reconnect,
                 bandwidth: bandwidth.clone(),
                 connection,
                 task,
@@ -288,6 +297,15 @@ impl SessionFoundation {
             subject: SessionSubject::Peer(peer.to_owned()),
             state,
         })
+    }
+
+    pub(crate) fn redial_record(&self, id: &str, generation: u64) -> Option<&PeerRecord> {
+        let state = self.states.get(id)?;
+        let outbound = self.outbound.get(id)?;
+        (outbound.reconnect == transport::Reconnect::Owner
+            && state.generation() == generation
+            && state.phase() == TransportPhase::Disconnected)
+            .then_some(&outbound.record)
     }
 
     pub(crate) async fn recv(&mut self) -> Option<TransportUpdate> {
@@ -453,6 +471,55 @@ mod tests {
             credential: "proof".into(),
         };
         (foundation, record, silent)
+    }
+
+    #[tokio::test]
+    async fn only_the_closed_private_dial_can_start_a_fresh_generation() {
+        let (mut sessions, mut record, _silent) = pending_peer().await;
+        let reachable = sessions.advertisement().addr;
+        record.addrs = vec![reachable];
+        record.urls = vec![format!("moqt://{reachable}").parse().unwrap()];
+        sessions.origins.sharing = Some(crate::nearby_quality::link::sharing::Sharing::new(
+            &sessions.origins.publish,
+        ));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let first = sessions
+                .connect_record("remote", &record)
+                .await
+                .unwrap()
+                .state
+                .generation();
+            loop {
+                let update = sessions.recv().await.unwrap();
+                if !matches!(update.subject, SessionSubject::Peer(_)) {
+                    continue;
+                }
+                match update.state.phase() {
+                    TransportPhase::Connected if update.state.generation() == first => {
+                        assert!(sessions.redial_record("remote", first).is_none());
+                        sessions.outbound["remote"]
+                            .connection
+                            .abort(moq_net::SessionError::Cancel.into());
+                    }
+                    TransportPhase::Disconnected => {
+                        let generation = update.state.generation();
+                        assert_eq!(generation, first);
+                        let id = "remote";
+                        let retry = sessions.redial_record(id, generation).unwrap().clone();
+                        let next = sessions.connect_record(id, &retry).await.unwrap();
+                        assert!(next.state.generation() > first);
+                        assert!(sessions.redial_record(id, first).is_none());
+                    }
+                    TransportPhase::Connected => break,
+                    phase => panic!("unexpected outbound phase: {phase:?}"),
+                }
+            }
+            sessions.disconnect("remote").await.unwrap();
+            assert!(sessions.redial_record("remote", first).is_none());
+        })
+        .await
+        .expect("private dial did not recover");
+        sessions.shutdown().await.unwrap();
     }
 
     #[tokio::test]
@@ -660,6 +727,7 @@ mod tests {
         foundation.outbound.insert(
             "test".into(),
             super::Outbound {
+                reconnect: crate::nearby_quality::transport::Reconnect::Sdk,
                 bandwidth: Default::default(),
                 connection,
                 task: tokio::spawn(std::future::pending()),
@@ -742,6 +810,7 @@ mod tests {
         foundation.outbound.insert(
             "test".into(),
             super::Outbound {
+                reconnect: crate::nearby_quality::transport::Reconnect::Sdk,
                 bandwidth: Default::default(),
                 connection,
                 task,

@@ -7,6 +7,14 @@ use moq_net::{Prefixes, origin};
 use super::link::sharing::Sharing;
 use crate::nearby_ingress;
 
+/// A direct session with a private grant must be rebuilt by its owner.
+/// Ordinary sessions retain the SDK's transparent reconnect policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reconnect {
+    Sdk,
+    Owner,
+}
+
 pub(crate) struct Screens {
     publish: origin::Consumer,
     receive: origin::Producer,
@@ -47,20 +55,22 @@ impl Screens {
         targets: moq_tokio::Addrs,
         expected_path: &str,
         sharing: Option<&Sharing>,
-    ) -> Result<moq_tokio::Connecting, moq_tokio::Error> {
+    ) -> Result<(moq_tokio::Connecting, Reconnect), moq_tokio::Error> {
         let sharing = sharing.filter(|sender| {
             sender.origin().node() == self.publish.node()
                 && crate::nearby_quality::link::direct_target(&config, &targets, expected_path)
         });
         let client = config.init(moq_tokio::quic::Config::default())?;
         if let Some(sharing) = sharing {
-            return sharing.dial(client, targets, self.receive);
+            let connection = sharing.dial(client, targets, self.receive)?;
+            return Ok((connection, Reconnect::Owner));
         }
-        Ok(client
+        let connection = client
             .with_reconnect(true)
             .with_publisher(self.publish)
             .with_subscriber(self.receive)
-            .connect(targets))
+            .connect(targets);
+        Ok((connection, Reconnect::Sdk))
     }
 
     // The listener must check its path credential first.

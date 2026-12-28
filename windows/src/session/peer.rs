@@ -61,7 +61,7 @@ pub(super) fn dial(
     peer: &PeerRecord,
     origins: SessionOrigins,
     deadline: tokio::time::Instant,
-) -> Result<moq_tokio::Connecting, DialError> {
+) -> Result<(moq_tokio::Connecting, super::transport::Reconnect), DialError> {
     let fingerprint = peer
         .fingerprint
         .as_ref()
@@ -126,6 +126,7 @@ mod tests {
             origins,
             tokio::time::Instant::now() + super::RECONNECT_BUDGET,
         )
+        .map(|(connection, _)| connection)
     }
     use crate::session::{SessionOrigins, server};
 

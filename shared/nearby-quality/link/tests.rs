@@ -518,7 +518,11 @@ pub(crate) async fn before_share(
         let address = connect::Addr::pinned(url, [addr]).unwrap();
         let targets = Addrs::new(address);
         assert!(direct_target(&config, &targets, PATH));
-        let dial = screens.dial(config, targets, PATH, Some(sharing)).unwrap();
+        let (dial, reconnect) = screens.dial(config, targets, PATH, Some(sharing)).unwrap();
+        assert_eq!(
+            reconnect,
+            crate::nearby_quality::transport::Reconnect::Owner
+        );
         let request = listener.accept().await.unwrap();
         assert_eq!(request.path(), PATH);
         let (remote, local) = tokio::join!(request.with_subscriber(media.clone()).ok(), dial);
