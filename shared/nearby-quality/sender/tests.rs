@@ -782,7 +782,9 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
         let (mut link, low_peer) = connect(&origin, &route, true).await;
         let (mut other, other_peer) = connect(&origin, &route, false).await;
         let (_original_link, high_peer) = connect(&origin, &route, false).await;
-        let (mut source, frames, mut opened) = synthetic(SOURCE);
+        // The single-source test covers downscaling the original from 1440p.
+        // Keep the original at 1080p here and scale only the shared 720p stream.
+        let (mut source, frames, mut opened) = synthetic(MAIN);
         let (control, mut access) = Control::new(&origin);
         let (stop, cancelled) = watch::channel(false);
         let video = Video {
@@ -835,7 +837,7 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
                 let low = low_peer.choose(&left).await;
                 let remaining = other_peer.choose(&right).await;
                 assert!(opened.is_empty());
-                frames.send(picture(SOURCE, 8_000, 48)).await.unwrap();
+                frames.send(picture(MAIN, 8_000, 48)).await.unwrap();
                 let mut main = high.recv_group().await.unwrap().unwrap();
                 let mut same = original.recv_group().await.unwrap().unwrap();
                 let start = decoded(&mut main, &mut primary, MAIN, true, 48).await;
@@ -893,7 +895,7 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
                     first_display.retire();
 
                     // Original playback can advance before a newer lower frame is due.
-                    frames.send(picture(SOURCE, 28_000, 86)).await.unwrap();
+                    frames.send(picture(MAIN, 28_000, 86)).await.unwrap();
                     let pts = decoded(&mut same, &mut fallback, MAIN, false, 86).await;
                     let next = Picture::original(pts, 86);
                     assert!(display.accepts(&next));
@@ -904,7 +906,7 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
                     assert_eq!(pts, start + 20_000);
                     assert_eq!(decoded(&mut main, &mut primary, MAIN, false, 86).await, pts);
 
-                    frames.send(picture(SOURCE, 54_321, 115)).await.unwrap();
+                    frames.send(picture(MAIN, 54_321, 115)).await.unwrap();
                     present(&mut right_clock, start + 46_321).await;
                     wake.notified().await;
                     display.poll(None, |frame, output| {
@@ -927,7 +929,7 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
 
                     // A renderer failure retires the last lower subscription
                     // even if the capture goes static immediately afterwards.
-                    frames.send(picture(SOURCE, 84_321, 142)).await.unwrap();
+                    frames.send(picture(MAIN, 84_321, 142)).await.unwrap();
                     present(&mut right_clock, start + 76_321).await;
                     wake.notified().await;
                     display.poll(None, |_, _| false);
@@ -971,7 +973,7 @@ async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leav
             let sample = hang::container::Frame::decode(sample.payload).unwrap();
             assert_eq!(sample.timestamp, silence(20_000).timestamp);
             assert_eq!(sample.payload, silence(20_000).payload);
-            frames.send(picture(SOURCE, 110_000, 170)).await.unwrap();
+            frames.send(picture(MAIN, 110_000, 170)).await.unwrap();
             assert_eq!(
                 decoded(&mut main, &mut primary, MAIN, false, 170).await - start,
                 102_000
