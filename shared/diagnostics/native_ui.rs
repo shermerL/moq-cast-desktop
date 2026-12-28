@@ -23,6 +23,11 @@ fn app_format(format: moqcast_ui::v2::codecs::CodecFormat) -> Option<VideoFormat
         .find(|candidate| candidate.label() == format.label())
 }
 
+pub(crate) enum ShareAudience {
+    Nearby(Option<String>),
+    Relay,
+}
+
 #[derive(Default)]
 pub(crate) struct FormatDraft {
     default: VideoFormat,
@@ -230,6 +235,7 @@ impl FormatDraft {
         receipt: Option<crate::video_format::FailedEncoder>,
         compatible_mode: bool,
         can_retry: bool,
+        audience: ShareAudience,
     ) -> bool {
         use moqcast_ui::v2::codecs::*;
         let selectable = Self::selectable();
@@ -242,7 +248,12 @@ impl FormatDraft {
             can_retry,
             recovery: self.recovery(chinese, receipt, compatible_mode),
         };
-        let action = share_format_picker(ui, &view);
+        let action = match audience {
+            ShareAudience::Nearby(hint) => {
+                share_format_picker_with_hint(ui, &view, hint.as_deref())
+            }
+            ShareAudience::Relay => share_format_picker(ui, &view),
+        };
         if compatible_mode {
             self.resolution_picker(ui, chinese);
         } else {

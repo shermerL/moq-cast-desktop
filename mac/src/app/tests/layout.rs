@@ -598,6 +598,43 @@ fn sharing_keeps_audio_and_primary_action_visible_at_minimum_size() {
 }
 
 #[test]
+fn nearby_format_hint_tracks_live_declarations_without_starting_a_share() {
+    use mdns_avcaps::{Capabilities, VideoCodec};
+    let _ = crate::nearby_media::local();
+    let (mut app, mut commands) = app();
+    app.page = Page::ScreenShare;
+    let mut s = snapshot(2);
+    s.discovery.begin(DiscoveryPhase::Ready);
+    s.peers.get_mut("peer-00").unwrap().capabilities =
+        Some(Capabilities::new().recv_video([VideoCodec::H264]));
+    let ctx = egui::Context::default();
+    moqcast_ui::v2::install(&ctx);
+    let size = egui::vec2(680.0, 520.0);
+    let hint = "H.264 (listed by 1 nearby receiver) · 1 unknown";
+    for _ in 0..3 {
+        render(&ctx, &mut app, &s, size, vec![]);
+    }
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(painted(&out, hint).is_positive());
+    assert!(painted(&out, "Share system audio").is_positive());
+    assert!(painted(&out, "Start sharing").is_positive());
+    s.peers.get_mut("peer-00").unwrap().discovered = false;
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(painted(&out, "Playback formats unknown for 1 device").is_positive());
+    s.discovery.begin(DiscoveryPhase::Failed);
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.job.text.contains("Playback formats unknown"))));
+    s.discovery.begin(DiscoveryPhase::Ready);
+    app.page = Page::RelayShare;
+    let out = render(&ctx, &mut app, &s, size, vec![]);
+    assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+        egui::Shape::Text(t) if t.galley.job.text.contains("Playback formats unknown"))));
+    assert!(!app.format.needs_save());
+    assert!(!commands());
+}
+
+#[test]
 fn sharing_can_enable_nearby_without_leaving_source_setup() {
     let ctx = egui::Context::default();
     moqcast_ui::v2::install(&ctx);
