@@ -69,6 +69,23 @@ impl Drop for Grant<'_, '_> {
 }
 
 impl Link<'_> {
+    // A cancelled or expired handshake consumes this offer, not the screen.
+    // Keep errors from the signal tracks distinct from an incomplete request.
+    async fn confirmed(
+        &mut self,
+        held: &mut track::Producer,
+        next: &mut track::Producer,
+        deadline: Instant,
+    ) -> Result<bool> {
+        tokio::select! {
+            biased;
+            () = self.ended() => Ok(false),
+            result = released(held) => result.map(|()| false),
+            () = tokio::time::sleep_until(deadline) => Ok(false),
+            result = requested(next) => result.map(|()| true),
+        }
+    }
+
     /// Serve a locally approved option, never a path supplied by the peer.
     /// The caller may withdraw the option by dropping this future at any time.
     pub(crate) async fn serve_choice(&mut self, output: &Output, deadline: Instant) -> Result<()> {
@@ -143,36 +160,30 @@ impl Link<'_> {
         let deadline =
             deadline.unwrap_or_else(|| Instant::now() + std::time::Duration::from_secs(5));
         reply(&request, ticket.as_str().as_bytes())?;
-        tokio::select! {
-            biased;
-            () = self.ended() => return Ok(()),
-            result = released(&mut request) => {
-                result?;
-                // The viewer cancelled before confirming. Retire this reply
-                // and let the same link advertise a fresh choice.
-                self.generation = generation;
-                return Ok(());
-            }
-            result = timeout_at(deadline, requested(&mut watch)) => result??,
-        }
         let signals = &route.broadcast().info().path;
-        ensure!(self.reading(signals, REQUEST), "missing viewer request");
+        if !self.confirmed(&mut request, &mut watch, deadline).await?
+            || !self.reading(signals, REQUEST)
+        {
+            // No grant was issued, but this ticket must never be reused.
+            self.generation = generation;
+            return Ok(());
+        }
         drop(request);
         let receipt = self.begin(&selected, output)?;
         let grant = Grant {
             link: self,
             receipt,
         };
-        tokio::select! {
-            () = grant.link.ended() => return Ok(()),
-            result = released(&mut watch) => return result,
-            result = timeout_at(deadline, requested(&mut ready)) => result??,
+        if !grant
+            .link
+            .confirmed(&mut watch, &mut ready, deadline)
+            .await?
+            || !grant.link.reading(signals, ticket.as_str())
+            || !grant.link.subscribed(&grant.receipt, output)
+        {
+            // Dropping the grant revokes only this viewer's pending read.
+            return Ok(());
         }
-        ensure!(
-            grant.link.reading(signals, ticket.as_str())
-                && grant.link.subscribed(&grant.receipt, output),
-            "missing video subscription on this Nearby link"
-        );
         reply(&ready, &[1])?;
         tokio::select! {
             () = grant.link.ended() => Ok(()),
@@ -463,7 +474,7 @@ impl Viewing {
 
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancelling_after_the_reply_does_not_end_the_offer_for_this_screen() {
+async fn cancelled_and_incomplete_requests_leave_a_fresh_choice_on_the_same_screen() {
     use super::{
         sharing::Sharing,
         tests::{before_share, next_choice},
@@ -499,8 +510,25 @@ async fn cancelling_after_the_reply_does_not_end_the_offer_for_this_screen() {
         let cancelled = prepared.request(std::future::ready(())).await.unwrap();
         assert!(cancelled.is_none());
 
+        let second = next_choice(&mut routes, &current).await;
+        assert_ne!(second.path, first.path);
+        // The video subscription can disappear before the publisher sees
+        // ready. Keep both signals open so only the missing video rejects it.
+        let control = second
+            .prepare(&media, &current, deadline)
+            .await
+            .unwrap()
+            .control;
+        let mut request = subscribe(&control, REQUEST).await.unwrap();
+        let ticket = response(&mut request).await.unwrap();
+        let _watch = subscribe(&control, std::str::from_utf8(&ticket.payload).unwrap())
+            .await
+            .unwrap();
+        if let Ok(mut ready) = subscribe(&control, READY).await {
+            assert!(response(&mut ready).await.is_err());
+        }
         let next = next_choice(&mut routes, &current).await;
-        assert_ne!(next.path, first.path);
+        assert_ne!(next.path, second.path);
         assert!(!readers.has_changed().unwrap());
         let viewing = next
             .watch(&media, &current, Instant::now() + Duration::from_secs(3))

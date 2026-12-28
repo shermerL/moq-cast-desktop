@@ -20,14 +20,8 @@ fn next_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-enum Action {
-    Offered(u64),
-    Requested(u64),
-    Cancelling,
-}
-
 struct Ticket {
-    action: Mutex<Action>,
+    offer: Mutex<Option<u64>>,
     media: origin::Consumer,
     screen: broadcast::Consumer,
     choice: Choice,
@@ -169,7 +163,7 @@ async fn observe(
         if live && let Some(choice) = Choice::announced(screen, &event) {
             active = Some((prefix.clone(), route.identity().clone()));
             tx.send_replace(Some(Arc::new(Ticket {
-                action: Mutex::new(Action::Offered(next_id())),
+                offer: Mutex::new(Some(next_id())),
                 media: media.clone(),
                 screen: screen.clone(),
                 choice,
@@ -201,20 +195,7 @@ impl Source {
         }
         let current = self.offers.borrow();
         let ticket = current.as_ref()?;
-        match *ticket.action.lock().unwrap() {
-            Action::Offered(id) => Some(id),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn cancel(&self, id: u64) {
-        let current = self.offers.borrow();
-        if let Some(ticket) = current.as_ref() {
-            let mut action = ticket.action.lock().unwrap();
-            if matches!(*action, Action::Requested(active) if id == active) {
-                *action = Action::Cancelling;
-            }
-        }
+        *ticket.offer.lock().unwrap()
     }
 
     pub(crate) fn select<F: LowerPicture + Send + Sync + 'static, R>(
@@ -231,15 +212,15 @@ impl Source {
         if !matches!(offers.has_changed(), Ok(false)) || !self.clock.is_open() {
             return;
         }
-        let mut action = ticket.action.lock().unwrap();
-        if !matches!(*action, Action::Offered(current) if current == id) {
+        let mut offer = ticket.offer.lock().unwrap();
+        if *offer != Some(id) {
             return;
         }
         let Some(reader) = display.prepare(view, id, wake.clone()) else {
             return;
         };
-        *action = Action::Requested(id);
-        drop(action);
+        *offer = None;
+        drop(offer);
         let clock = self.clock.clone();
         let size = self.original;
         self.runtime.spawn(async move {
@@ -247,18 +228,17 @@ impl Source {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let prepared = tokio::select! {
                     biased;
-                    () = reader.retired() => {
-                        // No request was sent. After that boundary only a new
-                        // announcement can make the button available again.
-                        let mut action = ticket.action.lock().unwrap();
-                        if matches!(*action, Action::Cancelling) {
-                            *action = Action::Offered(next_id());
-                            drop(action);
-                            wake();
-                        }
-                        return Ok(());
-                    }
-                    result = ticket.choice.prepare(&ticket.media, &ticket.screen, deadline) => result?,
+                    () = reader.retired() => Ok(None),
+                    result = ticket.choice.prepare(&ticket.media, &ticket.screen, deadline) => result.map(Some),
+                };
+                // Before the request, neither cancellation nor a failed lookup
+                // spent this ticket. A retry still requires a fresh click.
+                if !matches!(prepared, Ok(Some(_))) {
+                    *ticket.offer.lock().unwrap() = Some(next_id());
+                    wake();
+                }
+                let Some(prepared) = prepared? else {
+                    return Ok(());
                 };
                 let Some(viewing) = prepared.request(reader.retired()).await? else {
                     return Ok(());

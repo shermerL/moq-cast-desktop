@@ -38,9 +38,6 @@ pub(crate) fn apply<F: LowerPicture + Send + Sync + 'static, R>(
             }
         }
         WatchQuality::Original(_) | WatchQuality::Cancel(_) => {
-            if let (Some(source), WatchQuality::Cancel(id)) = (source, requested) {
-                source.cancel(id);
-            }
             display.retire();
             wake();
         }
