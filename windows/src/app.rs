@@ -263,12 +263,11 @@ impl MoqCastApp {
             crate::nearby_controls::action(choices, &self.lower, self.snapshot.view.generation),
         );
         let source = self.watch_source();
+        let lower = self.lower.output();
         let mut info = crate::player::player_info_snapshot(
             &self.snapshot.view,
-            self.lower
-                .output()
-                .map(|(_, id)| *id)
-                .or(self.playback_identity),
+            self.playback_identity,
+            lower,
             source.as_deref(),
             &self.runtime.playback_stats,
         );
@@ -277,8 +276,7 @@ impl MoqCastApp {
             ui,
             self.locale,
             &self.snapshot.view,
-            self.lower
-                .output()
+            lower
                 .map(|(texture, _)| texture)
                 .or(self.playback_texture.as_ref()),
             info,

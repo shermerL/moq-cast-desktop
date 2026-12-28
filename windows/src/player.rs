@@ -122,9 +122,8 @@ impl LivePlayer {
     ) -> Option<PlayerAction> {
         let fullscreen = self.fullscreen.active();
         let available = ui.available_size();
-        let source = view
-            .width
-            .zip(view.height)
+        let source = snapshot
+            .resolution
             .map(|(width, height)| egui::vec2(width as f32, height as f32));
         let layout = player_layout(source, available, fullscreen);
         let signature = PlayerLayoutSignature {
@@ -216,11 +215,18 @@ fn paint_surface(
 
 pub(crate) fn player_info_snapshot<'a>(
     view: &'a ViewSnapshot,
-    frame_identity: Option<PlaybackFrameIdentity>,
+    original: Option<PlaybackFrameIdentity>,
+    lower: Option<&(TextureHandle, PlaybackFrameIdentity)>,
     source: Option<&'a str>,
     stats: &'a moqcast_playback_stats::PlaybackStats,
 ) -> PlayerInfoSnapshot<'a> {
     let observed = moqcast_diagnostics::media::watch_record(view.generation);
+    let (frame_identity, resolution) = if let Some((texture, identity)) = lower {
+        let [width, height] = texture.size();
+        (Some(*identity), Some((width as u32, height as u32)))
+    } else {
+        (original, view.width.zip(view.height))
+    };
     PlayerInfoSnapshot {
         developer_mode: false,
         presentation: (frame_identity.is_some()).then_some("egui texture"),
@@ -238,10 +244,7 @@ pub(crate) fn player_info_snapshot<'a>(
             decoder_generation: identity.decoder_generation,
             sequence: identity.sequence,
         }),
-        resolution: view
-            .width
-            .zip(view.height)
-            .or_else(|| observed.as_ref().and_then(|r| r.dimensions)),
+        resolution: resolution.or_else(|| observed.as_ref().and_then(|r| r.dimensions)),
         video_codec: view.video_codec.as_deref(),
         decoder: observed
             .as_ref()
@@ -301,6 +304,47 @@ mod tests {
     fn assert_size(actual: egui::Vec2, expected: egui::Vec2) {
         assert!((actual.x - expected.x).abs() < 0.001);
         assert!((actual.y - expected.y).abs() < 0.001);
+    }
+
+    #[test]
+    fn playback_info_follows_the_displayed_frame_across_quality_switches() {
+        let context = egui::Context::default();
+        let view = ViewSnapshot {
+            generation: 7,
+            width: Some(1728),
+            height: Some(1080),
+            ..Default::default()
+        };
+        let original = PlaybackFrameIdentity {
+            view_generation: view.generation,
+            decoder_generation: 1,
+            sequence: 42,
+        };
+        let lower = (
+            context.load_texture(
+                "lower",
+                egui::ColorImage::filled([1152, 720], Color32::BLACK),
+                Default::default(),
+            ),
+            PlaybackFrameIdentity {
+                sequence: 43,
+                ..original
+            },
+        );
+        let stats = moqcast_playback_stats::PlaybackStats::default();
+        let resumed = PlaybackFrameIdentity {
+            sequence: 44,
+            ..original
+        };
+        for (primary, displayed, size, sequence) in [
+            (original, None, (1728, 1080), 42),
+            (original, Some(&lower), (1152, 720), 43),
+            (resumed, None, (1728, 1080), 44),
+        ] {
+            let info = player_info_snapshot(&view, Some(primary), displayed, None, &stats);
+            assert_eq!(info.resolution, Some(size));
+            assert_eq!(info.frame.unwrap().sequence, sequence);
+        }
     }
 
     #[test]
@@ -496,7 +540,7 @@ mod tests {
                             Locale::English,
                             &view,
                             ready.then_some(&texture),
-                            player_info_snapshot(&view, None, Some("Source"), &stats)
+                            player_info_snapshot(&view, None, None, Some("Source"), &stats)
                         )
                         .is_none()
                 );
