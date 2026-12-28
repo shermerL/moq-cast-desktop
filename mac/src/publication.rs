@@ -1,7 +1,7 @@
 //! ScreenCaptureKit source selection and screen publication ownership.
 
-// The SDK driver owns the mapped frames and capture lifetime. Leave the
-// optional Nearby sender disconnected until both can be shared with it.
+// The native frame adapter remains an isolated harness. The opt-in path
+// uses the common capture owner instead of a second capture driver.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "no mapped-frame hook in the capture driver")
@@ -305,6 +305,7 @@ struct Publication {
     source_size: (u32, u32),
     video: crate::video_format::ShareVideo,
     audio: AudioPlan,
+    sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
     bandwidth: Option<crate::relay::PublishBandwidth>,
     monitor: Option<moq_tokio::connection::Monitor>,
 }
@@ -368,6 +369,14 @@ impl Publication {
         stopped: tokio::sync::oneshot::Receiver<()>,
         tracks: PublicationTracks,
     ) -> Result<(), Failure> {
+        let sharing = self
+            .sharing
+            .take()
+            .filter(|_| {
+                self.monitor.is_none()
+                    && crate::nearby_sender::eligible(self.video, self.bandwidth.is_none())
+            })
+            .map(|sharing| (self.route.clone(), sharing));
         let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth.take() {
             Some(bandwidth) => {
                 let (video, audio, bridge) = bandwidth.into_parts();
@@ -395,6 +404,22 @@ impl Publication {
                 max_height = height,
                 "screen publication requested"
             );
+            if let Some((route, sharing)) = sharing {
+                let mut primary = tracks.video;
+                payload::bind_video(&mut primary, &video_catalog);
+                return crate::nearby_sender::run_until(
+                    &route,
+                    &video_catalog,
+                    options,
+                    sharing,
+                    stopped,
+                )
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, "Nearby screen publication ended");
+                    Failure::pipeline("Nearby screen publication ended.")
+                });
+            }
             let encode = async {
                 let (publication, driver) = moq_video::encode::publish_capture(
                     video_broadcast,
@@ -782,6 +807,7 @@ async fn prepare(
         audio,
         bandwidth: target.video_bandwidth(video.format),
         monitor: target.monitor(),
+        sharing: target.sharing,
     })
 }
 

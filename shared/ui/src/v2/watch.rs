@@ -30,8 +30,21 @@ impl WatchPhase {
     }
 }
 
+/// The action available on this frame, keyed to one invitation or reader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WatchQuality {
+    /// Request the advertised lower picture.
+    Offer720(u64),
+    /// Stop waiting for a lower picture.
+    Cancel(u64),
+    /// Return to the original picture.
+    Original(u64),
+}
+
 /// Media commands are dispatched by the platform that owns the session.
 pub enum WatchCommand {
+    /// Select or retire the indicated video without touching the audio.
+    Quality(WatchQuality),
     /// Stop the watch session.
     Stop,
     /// Change local playback gain.
@@ -64,6 +77,7 @@ impl HideTimer {
 /// Interaction state scoped to a playback generation. Switching pages preserves volume.
 #[derive(Default)]
 pub struct WatchChrome {
+    quality: Option<(u64, WatchQuality)>,
     timer: HideTimer,
     info: PlayerInfoState,
     volume: PlayerVolumeState,
@@ -72,6 +86,11 @@ pub struct WatchChrome {
 }
 
 impl WatchChrome {
+    /// Supply a session-bound control for the next paint only.
+    pub fn set_quality(&mut self, generation: u64, action: Option<WatchQuality>) {
+        self.quality = action.map(|a| (generation, a));
+    }
+
     /// Forget the previous fullscreen deadline when the native viewport leaves fullscreen.
     pub fn leave_fullscreen(&mut self) {
         self.timer = HideTimer::default();
@@ -88,6 +107,10 @@ impl WatchChrome {
         locale: PlayerInfoLocale,
         mut snapshot: PlayerInfoSnapshot<'_>,
     ) -> Option<WatchCommand> {
+        let quality = self
+            .quality
+            .take()
+            .filter(|(g, _)| *g == snapshot.generation && phase == WatchPhase::Live);
         if self.volume.sync_generation(snapshot.generation) {
             self.leave_fullscreen();
             self.stats = StatsCard::default();
@@ -259,7 +282,22 @@ impl WatchChrome {
                             badge_text = badge_text.variation(b"wght", 600.0);
                         }
                         ui.label(badge_text);
-                        if phase == WatchPhase::Live
+                        if let Some((generation, action)) = quality {
+                            let label = match action {
+                                WatchQuality::Offer720(_) => "720p",
+                                WatchQuality::Cancel(_) => text("取消", "Cancel"),
+                                WatchQuality::Original(_) => text("原画", "Original"),
+                            };
+                            // A release after a route or reader change cannot act
+                            // on the new choice at the same screen position.
+                            let button = ui
+                                .push_id((generation, action), |ui| ui.button(label))
+                                .inner;
+                            active |= button.has_focus();
+                            if button.clicked() {
+                                command = Some(WatchCommand::Quality(action));
+                            }
+                        } else if phase == WatchPhase::Live
                             && let Some(codec) = snapshot.video_codec
                         {
                             ui.label(crate::v2::codecs::canonical_format_label(codec));
@@ -461,12 +499,8 @@ mod tests {
         assert!(!timer.visible(43.5, false, false));
     }
 
-    #[test]
-    fn fullscreen_capsule_controls_stay_frameless_and_equal_height() {
-        let ctx = egui::Context::default();
-        super::super::install(&ctx);
-        let mut chrome = WatchChrome::default();
-        let snapshot = PlayerInfoSnapshot {
+    fn live_snapshot() -> PlayerInfoSnapshot<'static> {
+        PlayerInfoSnapshot {
             developer_mode: false,
             stats: None,
             generation: 1,
@@ -485,7 +519,78 @@ mod tests {
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
             health: None,
+        }
+    }
+
+    #[test]
+    fn quality_requires_a_fresh_click_on_the_current_offer() {
+        let ctx = egui::Context::default();
+        super::super::install(&ctx);
+        let mut chrome = WatchChrome::default();
+        let available = Rect::from_min_size(egui::Pos2::ZERO, vec2(620.0, 480.0));
+        let mut paint = |offer, pointer: Option<(egui::Pos2, bool)>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(available),
+                ..Default::default()
+            };
+            if let Some((pos, pressed)) = pointer {
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut request = None;
+            let output = ctx.run_ui(input, |root| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(root, |ui| {
+                        if let Some((generation, id)) = offer {
+                            chrome.set_quality(generation, Some(WatchQuality::Offer720(id)));
+                        }
+                        if let Some(WatchCommand::Quality(action)) = chrome.show(
+                            ui,
+                            available,
+                            false,
+                            WatchPhase::Live,
+                            PlayerInfoLocale::English,
+                            live_snapshot(),
+                        ) {
+                            request = Some(action);
+                        }
+                    });
+            });
+            let center = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == "720p" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            (center, request)
         };
+        assert_eq!(paint(Some((2, 11)), None), (None, None));
+        let first = Some((1, 11));
+        let next = Some((1, 12));
+        let pos = paint(first, None).0.unwrap();
+        assert_eq!(paint(first, Some((pos, true))).1, None);
+        assert_eq!(paint(next, Some((pos, false))).1, None);
+        assert_eq!(paint(next, Some((pos, true))).1, None);
+        assert_eq!(
+            paint(next, Some((pos, false))).1,
+            Some(WatchQuality::Offer720(12))
+        );
+        assert_eq!(paint(None, None), (None, None));
+    }
+
+    #[test]
+    fn fullscreen_capsule_controls_stay_frameless_and_equal_height() {
+        let ctx = egui::Context::default();
+        super::super::install(&ctx);
+        let mut chrome = WatchChrome::default();
+        let snapshot = live_snapshot();
         let available = Rect::from_min_size(egui::Pos2::ZERO, vec2(1040.0, 700.0));
         let mut out = ctx.run_ui(
             egui::RawInput {

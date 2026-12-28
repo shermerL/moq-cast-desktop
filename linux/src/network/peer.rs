@@ -25,10 +25,20 @@ pub(crate) enum DialError {
     Target(#[from] moq_tokio::connect::Error),
 }
 
+#[cfg(test)]
 pub(crate) fn dial(
     peer: &PeerRecord,
     publish_origin: &moq_net::origin::Producer,
     receive_origin: moq_net::origin::Producer,
+) -> Result<moq_tokio::Connecting, DialError> {
+    dial_with_sharing(peer, publish_origin, receive_origin, None)
+}
+
+pub(crate) fn dial_with_sharing(
+    peer: &PeerRecord,
+    publish_origin: &moq_net::origin::Producer,
+    receive_origin: moq_net::origin::Producer,
+    sharing: Option<&crate::nearby_quality::link::sharing::Sharing>,
 ) -> Result<moq_tokio::Connecting, DialError> {
     let fingerprint = peer
         .fingerprint
@@ -50,12 +60,14 @@ pub(crate) fn dial(
     config.tls = moq_tokio::tls::Connect::default();
     config.tls.fingerprint = vec![fingerprint.clone()];
 
-    let client = config
-        .init(moq_tokio::quic::Config::default())?
-        .with_reconnect(true)
-        .with_publisher(publish_origin)
-        .with_subscriber(receive_origin);
-    Ok(client.connect(addrs))
+    Ok(
+        super::transport::Screens::new(publish_origin, &receive_origin)?.dial(
+            config,
+            addrs,
+            &peer_path(&peer.credential),
+            sharing,
+        )?,
+    )
 }
 
 fn targets(peer: &PeerRecord) -> Result<moq_tokio::Addrs, DialError> {

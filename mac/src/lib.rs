@@ -1,6 +1,10 @@
 //! MoQCast macOS application state and runtime ownership.
 
 #[cfg(feature = "network")]
+#[path = "../../shared/nearby-quality/ingress.rs"]
+mod nearby_ingress;
+
+#[cfg(feature = "network")]
 #[path = "../../shared/nearby-capabilities.rs"]
 mod nearby_capabilities;
 
@@ -11,6 +15,30 @@ mod nearby_details;
 #[cfg(feature = "publish")]
 #[path = "../../shared/nearby-media.rs"]
 mod nearby_media;
+
+#[cfg(feature = "network")]
+#[cfg_attr(
+    not(feature = "app"),
+    allow(dead_code, reason = "the display requires the app")
+)]
+#[path = "../../shared/nearby-quality.rs"]
+mod nearby_quality;
+
+#[cfg(feature = "publish")]
+#[path = "../../shared/nearby-quality/sender/mod.rs"]
+mod nearby_sender;
+
+#[cfg(any(feature = "app", all(test, feature = "publish")))]
+#[path = "../../shared/nearby-quality/decode.rs"]
+mod nearby_decode;
+
+#[cfg(feature = "app")]
+#[path = "../../shared/nearby-quality/controls.rs"]
+mod nearby_controls;
+
+#[cfg(feature = "watch")]
+#[path = "../../shared/nearby-quality/timing.rs"]
+mod nearby_timing;
 
 #[cfg(feature = "network")]
 #[path = "../../shared/task-cleanup.rs"]

@@ -60,7 +60,7 @@ struct Share {
 impl Share {
     fn new((width, height): (u32, u32)) -> Self {
         let (origin, driver) = origin::Producer::new(Default::default());
-        let publication = Publication::prepare(&origin, "screen").unwrap();
+        let publication = Publication::prepare(&origin, "moqcast.screen/test").unwrap();
         let track = publication
             .route
             .broadcast()
@@ -82,7 +82,7 @@ impl Share {
             .resolve(PublicationInfo { width, height })
             .unwrap()
             .capture_options(Source::Window("test".into()), ShareVideo::default());
-        let lane = LowerLane::new(&publication);
+        let lane = LowerLane::new(&publication, &origin);
         Self {
             publication,
             main,
@@ -165,6 +165,19 @@ async fn complete<T>(test: impl Future<Output = T>) -> T {
 }
 
 #[tokio::test]
+async fn withdrawing_the_direct_output_does_not_require_capture() {
+    let mut share = Share::new(FHD);
+    let candidate = share.candidate();
+    let (grant, _revoke) = grant(&candidate);
+    let (input, driver, output) = candidate.bind_direct(grant).unwrap();
+    assert!(!input.wanted());
+    drop(output);
+    driver.run().await.unwrap();
+    assert!(input.lower.broadcast.is_closed());
+    input.finish();
+}
+
+#[tokio::test]
 async fn actual_main_must_match_current_limit_source_and_codec() {
     let mut share = Share::new(FHD);
     let source = Size::new(3840, 2160);
@@ -237,12 +250,12 @@ async fn track_information_and_header_only_reads_do_not_start_encoding() {
         let mut share = Share::new(FHD);
         let stale = share.candidate().offer();
         let (mut input, mut driver, owner) = share.bind();
-        let reader = share.publication.route.broadcast().consume();
-        let track = reader.track(&input.name).unwrap();
+        let reader = &input.lower.broadcast;
+        let track = reader.track(&input.lower.name).unwrap();
         track.info().await.unwrap();
         assert!(driver.track.subscription().is_none());
         let _headers = reader
-            .meta(&input.name)
+            .meta(&input.lower.name)
             .unwrap()
             .subscribe(None)
             .await
@@ -276,9 +289,9 @@ async fn track_information_and_header_only_reads_do_not_start_encoding() {
 async fn rapid_rejoin_retires_the_old_offer_before_the_next_frame() {
     let mut share = Share::new(FHD);
     let (input, mut driver, owner) = share.bind();
-    let reader = share.publication.route.broadcast().consume();
+    let reader = &input.lower.broadcast;
     let _headers = reader
-        .meta(&input.name)
+        .meta(&input.lower.name)
         .unwrap()
         .subscribe(None)
         .await
@@ -307,7 +320,7 @@ async fn only_live_readers_start_one_worker_and_last_leave_releases_without_a_fr
             .subscribe(None)
             .await
             .unwrap();
-        let descriptor = reader.track(&input.name).unwrap();
+        let descriptor = input.lower.broadcast.track(&input.lower.name).unwrap();
         let _history = descriptor
             .subscribe(track::Subscription::from(track::Range::ALL.with_end(100)))
             .await
@@ -356,7 +369,7 @@ async fn revocation_source_replacement_and_cancellation_wake_an_idle_encoder() {
         let mut names = std::collections::HashSet::new();
         for reason in [End::Retired, End::Replaced, End::Stopped, End::Finished] {
             let (mut input, driver, owner) = share.bind();
-            assert!(names.insert(input.name.clone()));
+            assert!(names.insert(input.lower.name.clone()));
             let _live = owner.subscribe(&driver);
             let task = tokio::spawn(driver.run());
             assert!(input.changed().await);
@@ -444,7 +457,7 @@ async fn source_reopens_and_publication_stop_retire_even_without_new_pictures() 
             let (mut old, first, _reader1, _grant1) = start(&mut lane);
             assert!(old.changed().await);
             let (mut next, second, _reader2, _grant2) = start(&mut lane);
-            assert_ne!(old.name, next.name);
+            assert_ne!(old.lower.name, next.lower.name);
             assert_eq!(first.await.unwrap().unwrap(), End::Replaced);
             assert!(next.changed().await);
             assert!(!old.wanted());
@@ -542,7 +555,7 @@ async fn an_in_flight_encode_and_one_waiting_frame_cannot_hold_the_main_track() 
         let mut group = main.recv_group().await.unwrap().unwrap();
         assert!(group.read_frame().await.unwrap().is_some());
         let (next, driver, owner) = share.bind();
-        assert_ne!(input.name, next.name);
+        assert_ne!(input.lower.name, next.lower.name);
         let _live = owner.subscribe(&driver);
         let replacement =
             tokio::spawn(driver.run_with(|_, _| panic!("opened before prior MFT released")));

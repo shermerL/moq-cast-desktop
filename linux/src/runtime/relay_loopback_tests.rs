@@ -392,6 +392,9 @@ async fn watch_owner_recovery() {
     while !demand.wanted_changed().await.unwrap() {}
     let volume = owner.view.volume.as_ref().unwrap().clone();
     frames.send_replace(Some(Arc::new(PlaybackFrame {
+        #[cfg(target_os = "linux")]
+            nearby: None,
+        timestamp_us: None,
         identity: crate::runtime::PlaybackFrameIdentity {
             view_generation: original,
             decoder_generation: 1,

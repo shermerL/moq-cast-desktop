@@ -497,6 +497,7 @@ impl ViewOwner {
         source: WatchSource,
         path: String,
         broadcast: moq_net::broadcast::Consumer,
+        nearby: Option<moq_net::origin::Consumer>,
         monitor: Option<moq_tokio::connection::Monitor>,
         events: mpsc::Sender<ViewEvent>,
         frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
@@ -512,7 +513,8 @@ impl ViewOwner {
                 source,
                 &self.stats,
                 monitor,
-            ),
+            )
+            .with_nearby(nearby),
             path,
             broadcast,
             events,
@@ -1523,7 +1525,8 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     &relay::PublishTarget::nearby(
                         active.sessions.publish_origin().clone(),
                         active.sessions.publish_allocators(),
-                    ),
+                    )
+                    .with_sharing(active.sessions.sharing()),
                     PublicationRequest {
                         path,
                         system_audio,
@@ -1566,7 +1569,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 return false;
             }
             if let Some(active) = services.services.as_ref() {
-                start_view(path, snapshot, &active.remote, view, view_events, playback);
+                start_view(path, snapshot, active, view, view_events, playback);
             } else {
                 snapshot.last_error = Some("Start LAN discovery before watching.");
             }
@@ -1646,6 +1649,7 @@ async fn handle_relay_update(
                         WatchSource::Relay,
                         s.path.clone(),
                         broadcast,
+                        None,
                         relay.monitor(),
                         view_events.clone(),
                         playback.clone(),
@@ -1849,6 +1853,7 @@ async fn start_publication(
         .configure(
             &selected,
             policy,
+            target.sharing.clone(),
             target.video_bandwidth(video.format),
             target.monitor(),
         )
@@ -1899,7 +1904,7 @@ async fn start_publication(
 fn start_view(
     path: String,
     snapshot: &mut RuntimeSnapshot,
-    remote: &RemoteDirectory,
+    active: &LanServices,
     view: &mut ViewOwner,
     events: &mpsc::Sender<ViewEvent>,
     playback: &watch::Sender<Option<Arc<PlaybackFrame>>>,
@@ -1924,7 +1929,7 @@ fn start_view(
         snapshot.last_error = Some("The selected remote screen is no longer available.");
         return;
     }
-    let Some(broadcast) = remote.broadcast(&path) else {
+    let Some(broadcast) = active.remote.broadcast(&path) else {
         snapshot.last_error = Some("The selected remote screen is no longer available.");
         return;
     };
@@ -1945,6 +1950,7 @@ fn start_view(
         WatchSource::Nearby,
         path,
         broadcast,
+        Some(active.sessions.receive_origin().consume()),
         None,
         events.clone(),
         playback.clone(),
@@ -2544,6 +2550,9 @@ mod tests {
                 sequence: 1,
             },
             timestamp_us: 0,
+            #[cfg(target_os = "windows")]
+            nearby: None,
+            source_timed: false,
             width: 1,
             height: 1,
             display_width: 1,

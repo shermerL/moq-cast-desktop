@@ -2,25 +2,23 @@
 //! Only the publication owner can supply the read grant and mapped frames.
 //! This module never opens a capture stream or reads a clock.
 
-#[path = "../../../shared/nearby-quality.rs"]
-mod nearby_quality;
-
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use crate::nearby_quality::{self, LowerAction, LowerGate, LowerOutput, LowerTrack, fit_size};
+pub(super) use crate::nearby_quality::{Offer, PayloadReaders};
+use anyhow::{Result, ensure};
 use hang::catalog::VideoConfig;
 use moq_mux::catalog::{self, Stream};
 use moq_mux::container;
 use moq_net::{broadcast, track};
 use moq_video::{Color, Frame, FrameRate, Size, capture, encode};
-use nearby_quality::{LowerAction, LowerGate, fit_size};
-pub(super) use nearby_quality::{Offer, PayloadReaders};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 /// Supplied by the Nearby owner only after it has established read access.
 /// Neither a track name nor an Offer is an access credential.
 pub(super) struct ReadGrant {
+    pub(super) origin: moq_net::origin::Producer,
     pub(super) broadcast: broadcast::Consumer,
     pub(super) offer: Offer,
     pub(super) revoked: oneshot::Receiver<()>,
@@ -123,6 +121,20 @@ impl<'a> Candidate<'a> {
         self.gate.offer()
     }
 
+    /// Return one connection-facing output for all viewers of this encoder.
+    /// Losing that owner closes the receiver even when capture is idle.
+    pub(super) fn bind_direct(
+        self,
+        grant: ReadGrant,
+    ) -> Result<(LowerVideo, nearby_quality::link::Output)> {
+        let offer = self.offer();
+        let (viewers, readers) = watch::channel(PayloadReaders::default());
+        let video = self.bind(grant, readers)?;
+        let output =
+            nearby_quality::link::Output::new(video.lower.clone(), offer, Arc::new(viewers));
+        Ok((video, output))
+    }
+
     /// Reserve a name without starting capture or encoding. The owner sends
     /// or drops the revocation signal on any loss of access.
     pub(super) fn bind(self, grant: ReadGrant, readers: ContentReaders) -> Result<LowerVideo> {
@@ -161,18 +173,16 @@ impl<'a> Candidate<'a> {
         );
         let ended = self.main.ended(self.catalog.consume()?, grant.broadcast);
 
-        // Unlisted only keeps the legacy catalog and discovery unchanged. Any
-        // reader of the broadcast can still read this track by name.
-        let name = self.screen.unique_name(".avc3");
-        let track = self
-            .screen
-            .reserve_unlisted_track(name.as_str())
-            .context("could not reserve a fresh lower video track")?
-            .accept(self.catalog.track_info(hang::catalog::PRIORITY.video));
+        let (output, lower, track) = LowerOutput::open(
+            &grant.origin,
+            self.screen,
+            self.catalog.track_info(hang::catalog::PRIORITY.video),
+        )?;
         let (frames, input) = mpsc::channel(1);
         let (active, demand) = watch::channel(false);
         let (stop, stopped) = oneshot::channel();
         let driver = Driver {
+            _output: output,
             gate: self.gate,
             authorized: grant.offer,
             revoked: grant.revoked,
@@ -184,7 +194,7 @@ impl<'a> Candidate<'a> {
         };
         let task = tokio::spawn(driver.run(open, ended));
         Ok(LowerVideo {
-            name,
+            lower,
             source: self.source,
             demand,
             frames,
@@ -197,7 +207,7 @@ impl<'a> Candidate<'a> {
 /// The main publication still owns the only capture. Race `changed` alongside
 /// its own demand, even when a read is pending or the screen has gone blank.
 pub(super) struct LowerVideo {
-    name: String,
+    pub(super) lower: LowerTrack,
     source: Size,
     demand: watch::Receiver<bool>,
     frames: mpsc::Sender<Arc<Frame>>,
@@ -207,7 +217,7 @@ pub(super) struct LowerVideo {
 
 impl LowerVideo {
     pub(super) fn name(&self) -> &str {
-        &self.name
+        &self.lower.name
     }
 
     pub(super) fn needs_capture(&self, main_wanted: bool) -> bool {
@@ -262,6 +272,7 @@ fn live(subscription: Option<track::Subscription>) -> bool {
 }
 
 struct Driver {
+    _output: LowerOutput,
     gate: LowerGate,
     authorized: Offer,
     revoked: oneshot::Receiver<()>,

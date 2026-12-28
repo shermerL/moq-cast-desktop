@@ -200,8 +200,11 @@ pub(crate) struct PlaybackFrameIdentity {
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) struct PlaybackFrame {
+    #[cfg(target_os = "windows")]
+    pub(crate) nearby: Option<crate::nearby_decode::selection::Source>,
     pub(crate) identity: PlaybackFrameIdentity,
     pub(crate) timestamp_us: u128,
+    pub(crate) source_timed: bool,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) display_width: u32,
@@ -706,6 +709,7 @@ pub(crate) async fn run(
             volume.clone(),
             watch.stats.audio(),
         );
+        let choices = crate::nearby_decode::selection::Menu::observe(watch.nearby.as_ref(), &broadcast, || {});
         let mut scheduler = sync::VideoScheduler::<PendingFrame>::default();
         let mut audio_sync_allowed = audio_selection.playable();
         let mut clock_source = None;
@@ -721,8 +725,28 @@ pub(crate) async fn run(
         let mut accepting_video_frames = true;
         let mut last_timestamp_us = None;
         let mut view_high_water_timestamp_us = None;
+        let mut original_parked = false;
         let mut loop_result: anyhow::Result<Option<WatchStop>> = async {
             loop {
+                if scheduler.lower.lower_visible() && let Some(mut task) = video_task.take() {
+                    // Retire this viewer's video only. The lower reader still uses
+                    // this scheduler, the broadcast and the original audio clock.
+                    if let Err(error) = task.stop().await {
+                        tracing::debug!(%error, "replaced original video reader ended with an error");
+                    }
+                    while video_updates_rx.try_recv().is_ok() {}
+                    scheduler.discard_original();
+                    watch.stats.clear_decoder();
+                    original_parked = true;
+                }
+                if original_parked && !scheduler.lower.lower_visible() {
+                    original_parked = false;
+                    decoder_generation = decoder_generation.saturating_add(1);
+                    sequence = 0;
+                    decoder_ready = false;
+                    last_timestamp_us = None;
+                    opening = Some(open_decoder(&selection, &current_catalog.video, &excluded_tracks));
+                }
                 let anchor = if audio_sync_allowed {
                     audio_task.clock.anchor()
                 } else {
@@ -744,18 +768,26 @@ pub(crate) async fn run(
                         let size = pending.decoded.size();
                         session.frame_size(size.width, size.height);
                     }
-                    let frame = tokio::task::spawn_blocking(move || {
+                    // Media Foundation may substitute the oldest pending or last
+                    // timestamp when an output sample cannot be matched.
+                    let source_timed = decoder_name == "openh264";
+                    let original_size = pending.decoded.size();
+                    let mut frame = tokio::task::spawn_blocking(move || {
                         PlaybackFrame::from_video(
                             pending.decoded,
                             pending.identity,
                             pending.display,
                             pending.quarter_turns,
                             pending.flip,
+                            source_timed,
                         )
                     })
                     .await??;
                     let width = frame.display_width;
                     let height = frame.display_height;
+                    if frame.source_timed && frame.display_width as usize == frame.width && frame.display_height as usize == frame.height {
+                        frame.nearby = choices.as_ref().and_then(|menu| menu.frame(scheduler.lower.clock(), original_size));
+                    }
                     frames.send_replace(Some(Arc::new(frame)));
                     presented_video = true;
                     if !decoder_ready {
@@ -788,6 +820,7 @@ pub(crate) async fn run(
                             None => std::future::pending().await,
                         }
                     } => continue,
+                    _ = scheduler.lower.changed() => continue,
                     _ = audio_task.clock.changed() => {
                         // Losing an audio estimate changes pacing, not the video timeline.
                         // The next iteration presents queued frames without an audio master.
@@ -924,6 +957,9 @@ pub(crate) async fn run(
                     }
                     sequence = sequence.saturating_add(1);
                     let pts = std::time::Duration::try_from(decoded.timestamp)?;
+                    if !scheduler.lower.accepts_original(pts) {
+                        continue;
+                    }
                     let timestamp_us = pts.as_micros();
                     if let Some(previous_timestamp_us) = last_timestamp_us
                         && timestamp_us < previous_timestamp_us
@@ -993,6 +1029,7 @@ pub(crate) async fn run(
                 let Some(next) = Selection::from_catalog(&current_catalog, &excluded_tracks, presented_video, Some(&selection.name))? else {
                     if accepting_video_frames {
                         accepting_video_frames = false;
+                        original_parked = false;
                         scheduler.reset();
                         frames.send_replace(None);
                         watch.stats.clear_decoder();
@@ -1012,7 +1049,7 @@ pub(crate) async fn run(
                     }
                     continue;
                 };
-                let active = video_task.is_some() || opening.is_some();
+                let active = video_task.is_some() || opening.is_some() || original_parked;
                 let video_changed = !active || !accepting_video_frames || pending_changed || selection.needs_decoder(&next);
                 if !video_changed {
                     selection = next;
@@ -1047,6 +1084,7 @@ pub(crate) async fn run(
                     decoder_generation = decoder_generation.saturating_add(1);
                 }
                 video_task = None;
+                original_parked = false;
                 selection = next;
                 scheduler.reset();
                 accepting_video_frames = true;
@@ -1117,6 +1155,23 @@ pub(crate) async fn run(
 }
 
 #[cfg(target_os = "windows")]
+impl crate::nearby_decode::LowerPicture for PlaybackFrame {
+    fn from_lower(
+        frame: moq_video::Frame,
+        view_generation: u64,
+        decoder_generation: u64,
+        sequence: u64,
+    ) -> anyhow::Result<Self> {
+        let identity = PlaybackFrameIdentity {
+            view_generation,
+            decoder_generation,
+            sequence,
+        };
+        Self::from_video(frame, identity, None, 0, false, true)
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl PlaybackFrame {
     fn from_video(
         frame: moq_video::Frame,
@@ -1124,6 +1179,7 @@ impl PlaybackFrame {
         display: Option<(u32, u32)>,
         quarter_turns: u8,
         flip: bool,
+        source_timed: bool,
     ) -> anyhow::Result<Self> {
         let width = frame.surface.width() as usize;
         let height = frame.surface.height() as usize;
@@ -1141,6 +1197,9 @@ impl PlaybackFrame {
         Ok(Self {
             identity,
             timestamp_us,
+            #[cfg(target_os = "windows")]
+            nearby: None,
+            source_timed,
             width,
             height,
             display_width,
@@ -1737,6 +1796,7 @@ mod color_tests {
             Some((640, 360)),
             turns,
             flip,
+            true,
         )
         .unwrap();
         assert_eq!(result.identity, identity);

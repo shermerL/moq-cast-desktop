@@ -96,7 +96,7 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
     // individual reads and lifecycle transitions separately from the whole run.
     tokio::time::timeout(Duration::from_secs(60), async {
         let (origin, _driver) = origin::Producer::new(Default::default());
-        let publication = Publication::prepare(&origin, "screen").unwrap();
+        let publication = Publication::prepare(&origin, "moqcast.screen/test").unwrap();
         let broadcast = publication.route.broadcast();
         let reader = broadcast.consume();
         let mut main_config = encode::Config::new(FHD.0, FHD.1, screen_frame_rate());
@@ -137,7 +137,7 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
             })
             .unwrap()
             .capture_options(Source::Window("test".into()), ShareVideo::default());
-        let mut lane = LowerLane::new(&publication);
+        let mut lane = LowerLane::new(&publication, &origin);
         let open = |lane: &mut LowerLane, main: &encode::Producer| {
             bind(lane.begin(&options, main.demand(), source).unwrap())
         };
@@ -152,7 +152,7 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
         assert!(!input.wanted());
         assert!(lane.hardware.try_lock().is_ok());
 
-        let mut low = subscribe(&reader, &input.name, Kind::Video).await;
+        let mut low = subscribe(&input.lower.broadcast, &input.lower.name, Kind::Video).await;
         owner.confirm_reader();
         assert!(complete(input.changed()).await);
         let first = (39_415, 48);
@@ -210,9 +210,9 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
         drop(high);
         assert!(!main.demand().wanted());
         let (mut again, driver, next_owner) = open(&mut lane, &main);
-        assert_ne!(input.name, again.name);
-        assert_ne!(busy.name, again.name);
-        let mut low = subscribe(&reader, &again.name, Kind::Video).await;
+        assert_ne!(input.lower.name, again.lower.name);
+        assert_ne!(busy.lower.name, again.lower.name);
+        let mut low = subscribe(&again.lower.broadcast, &again.lower.name, Kind::Video).await;
         let task = tokio::spawn(driver.run_with(software_worker));
         next_owner.confirm_reader();
         assert!(complete(again.changed()).await);
@@ -240,7 +240,7 @@ async fn one_mapped_picture_reaches_two_decoders_with_the_original_audio_and_cat
 #[ignore = "requires a Windows GPU supporting two concurrent H.264 Media Foundation sessions"]
 async fn native_qhd_and_lower_media_foundation_round_trip() {
     let (origin, _driver) = origin::Producer::new(Default::default());
-    let publication = Publication::prepare(&origin, "screen").unwrap();
+    let publication = Publication::prepare(&origin, "moqcast.screen/test").unwrap();
     let broadcast = publication.route.broadcast();
     let reader = broadcast.consume();
     let source = Size::new(2560, 1440);
@@ -264,10 +264,10 @@ async fn native_qhd_and_lower_media_foundation_round_trip() {
     .unwrap();
     let name = main.demand().name().to_owned();
     let mut high = subscribe(&reader, &name, Kind::Video).await;
-    let mut lane = LowerLane::new(&publication);
+    let mut lane = LowerLane::new(&publication, &origin);
     let candidate = lane.begin(&options, main.demand(), source).unwrap();
     let (mut input, driver, owner) = bind(candidate);
-    let mut low = subscribe(&reader, &input.name, Kind::Video).await;
+    let mut low = subscribe(&input.lower.broadcast, &input.lower.name, Kind::Video).await;
     let task = tokio::spawn(driver.run());
     owner.confirm_reader();
     assert!(input.changed().await);

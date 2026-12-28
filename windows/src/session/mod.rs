@@ -4,6 +4,7 @@ mod peer;
 mod security;
 mod server;
 mod state;
+use crate::nearby_quality::transport;
 
 use std::{collections::BTreeMap, net::SocketAddr};
 
@@ -56,6 +57,7 @@ struct Outbound {
 
 #[derive(Clone)]
 struct SessionOrigins {
+    sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
     publish: moq_net::origin::Producer,
     receive: moq_net::origin::Producer,
 }
@@ -86,6 +88,10 @@ impl SessionFoundation {
 
     pub(crate) fn advertisement(&self) -> &Advertisement {
         &self.advertisement
+    }
+
+    pub(crate) fn sharing(&self) -> Option<crate::nearby_quality::link::sharing::Sharing> {
+        self.origins.sharing.clone()
     }
 
     pub(crate) fn publish_origin(&self) -> &moq_net::origin::Producer {
@@ -371,7 +377,11 @@ impl BoundServer {
         let listener = self.listen().await?;
         let (publish, publish_driver) = spawn_origin();
         let (receive, receive_driver) = spawn_origin();
-        let origins = SessionOrigins { publish, receive };
+        let origins = SessionOrigins {
+            sharing: crate::nearby_quality::link::sharing::Sharing::enabled(&publish),
+            publish,
+            receive,
+        };
         let (events, recv) = mpsc::channel(EVENT_CAPACITY);
         let (listener_shutdown, shutdown) = oneshot::channel();
         let allocators = crate::relay::NearbyAllocators::default();

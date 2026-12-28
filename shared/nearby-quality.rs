@@ -1,4 +1,29 @@
-//! Geometry and admission for one optional lower-quality Nearby video track.
+//! Geometry, admission and playback for one optional lower-quality Nearby video track.
+
+#[path = "nearby-quality/transport.rs"]
+pub(crate) mod transport;
+
+#[path = "nearby-playback.rs"]
+pub(crate) mod playback;
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "internal grant for optional direct sharing")
+)]
+#[path = "nearby-quality/access.rs"]
+pub(crate) mod access;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "internal direct sharing, before interactive selection"
+    )
+)]
+#[path = "nearby-quality/link.rs"]
+pub(crate) mod link;
+#[path = "nearby-quality/output.rs"]
+mod output;
+pub(crate) use output::{LowerOutput, LowerTrack};
 
 use std::sync::Arc;
 
@@ -47,19 +72,32 @@ impl Eq for Offer {}
 /// coalesce a last departure and a new arrival into a single live snapshot.
 /// Retain the period identity across overlapping readers, never across a gap.
 #[derive(Default)]
-pub(crate) struct PayloadReaders(Option<Arc<Offer>>);
+pub(crate) struct PayloadReaders {
+    period: Option<Arc<Offer>>,
+    count: usize,
+}
 
 impl PayloadReaders {
+    /// A worker may reuse the same notification channel across fresh offers.
+    #[allow(
+        dead_code,
+        reason = "Linux reuses the channel; other platforms recreate it"
+    )]
+    pub(crate) fn clear_previous(&mut self, current: &Offer) -> bool {
+        self.period.as_deref().is_some_and(|old| old != current) && self.set(None)
+    }
+
     /// Use with send_if_modified on first arrival, last departure or replacement.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "no production subscription owner yet")
     )]
     pub(crate) fn set(&mut self, offer: Option<Offer>) -> bool {
-        if self.0.as_deref() == offer.as_ref() {
+        if self.period.as_deref() == offer.as_ref() {
             return false;
         }
-        self.0 = offer.map(Arc::new);
+        self.count = usize::from(offer.is_some());
+        self.period = offer.map(Arc::new);
         true
     }
 }
@@ -112,7 +150,7 @@ impl LowerGate {
         live: Option<&PayloadReaders>,
     ) -> LowerAction {
         let period = live
-            .and_then(|readers| readers.0.as_ref())
+            .and_then(|readers| readers.period.as_ref())
             .filter(|offer| offer.as_ref() == &self.offer && authorized == Some(&self.offer));
         match (&self.state, period) {
             (State::Idle, None) => LowerAction::Wait,

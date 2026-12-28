@@ -14,13 +14,14 @@ use moq_video::{Color, Frame, Size, capture::Source, encode};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::Publication;
-use crate::nearby_quality::{LowerAction, LowerGate, Offer, PayloadReaders, fit_size};
+use crate::nearby_quality::{
+    LowerAction, LowerGate, LowerOutput, LowerTrack, Offer, PayloadReaders, fit_size,
+};
 
 mod avc;
 
-/// Supplied by the publication owner only after confirming that *all* readers
-/// of this broadcast may read the lower track. An unlisted name cannot enforce
-/// a narrower permission. Sending or dropping the sender revokes this grant.
+/// The owner supplies the pre-scoped origin and revokes this offer on loss
+/// of access. A main-only grant must never cover its sibling video path.
 pub(super) struct ReadGrant {
     pub(super) share: Identity,
     pub(super) main: String,
@@ -32,6 +33,7 @@ pub(super) struct ReadGrant {
 /// shutdown remain with Publication::run_tracks. Only the optional encoder
 /// waits for its predecessor to release the MFT.
 pub(super) struct LowerLane {
+    origin: moq_net::origin::Producer,
     share: Identity,
     broadcast: broadcast::Producer,
     catalog: moq_mux::catalog::Producer,
@@ -47,8 +49,9 @@ pub(super) struct Candidate<'a> {
 }
 
 impl LowerLane {
-    pub(super) fn new(publication: &Publication) -> Self {
+    pub(super) fn new(publication: &Publication, origin: &moq_net::origin::Producer) -> Self {
         Self {
+            origin: origin.clone(),
             share: publication.route.identity(),
             broadcast: publication.route.broadcast().clone(),
             catalog: publication.catalog.clone(),
@@ -110,6 +113,19 @@ impl Candidate<'_> {
         self.gate.offer()
     }
 
+    /// Only this offer's connection owner can wake the optional worker.
+    pub(super) fn bind_direct(
+        self,
+        grant: ReadGrant,
+    ) -> Result<(Input, Driver, crate::nearby_quality::link::Output)> {
+        let offer = self.offer();
+        let (viewers, readers) = watch::channel(PayloadReaders::default());
+        let (input, driver) = self.bind(grant, readers)?;
+        let output =
+            crate::nearby_quality::link::Output::new(input.lower.clone(), offer, Arc::new(viewers));
+        Ok((input, driver, output))
+    }
+
     /// Reserve a fresh track without changing the original catalog. The owner
     /// independently confirms actual payload readers of this offer. Clear the
     /// snapshot on the last departure, even if another viewer is about to join.
@@ -132,21 +148,20 @@ impl Candidate<'_> {
             viewers.has_changed().is_ok(),
             "Nearby viewer owner has stopped"
         );
-        let broadcast = &self.lane.broadcast;
-        let name = broadcast.unique_name(".avc3");
         // Keep both existing media tracks ahead of this optional track.
         let priority = hang::catalog::PRIORITY.video.saturating_sub(1);
-        let track = broadcast
-            .reserve_unlisted_track(name.clone())
-            .context("could not reserve a new Nearby video track")?
-            .accept(self.lane.catalog.track_info(priority));
+        let (output, lower, track) = LowerOutput::open(
+            &self.lane.origin,
+            &self.lane.broadcast,
+            self.lane.catalog.track_info(priority),
+        )?;
         let (current, replaced) = oneshot::channel();
         self.lane.current = Some(current);
         let (active, frames) = watch::channel(None);
         let (stop, stopped) = oneshot::channel();
         let (ready, config) = oneshot::channel();
         let input = Input {
-            name,
+            lower,
             config,
             source: self.source,
             share: grant.share,
@@ -155,6 +170,7 @@ impl Candidate<'_> {
             stop: Some(stop),
         };
         let driver = Driver {
+            _output: output,
             gate: self.gate,
             main: self.main,
             track,
@@ -174,7 +190,7 @@ impl Candidate<'_> {
 /// The capture owner drops this on stop, source replacement or cancellation.
 /// Only the main write can backpressure capture or return a publication error.
 pub(super) struct Input {
-    pub(super) name: String,
+    pub(super) lower: LowerTrack,
     /// In-band parameters checked and the first IDR written. Use only while
     /// this input is current. This is not a remote playback acknowledgement.
     pub(super) config: oneshot::Receiver<VideoConfig>,
@@ -259,6 +275,7 @@ pub(super) enum End {
 }
 
 pub(super) struct Driver {
+    _output: LowerOutput,
     gate: LowerGate,
     main: track::Demand,
     track: track::Producer,

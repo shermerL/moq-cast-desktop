@@ -201,6 +201,14 @@ impl Services {
         self.discovery.id()
     }
 
+    pub(crate) fn receive_origin(&self) -> moq_net::origin::Consumer {
+        self.sessions.receive_origin().consume()
+    }
+
+    pub(crate) fn sharing(&self) -> Option<crate::nearby_quality::link::sharing::Sharing> {
+        self.sessions.sharing()
+    }
+
     pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
         self.sessions.publish_origin()
     }

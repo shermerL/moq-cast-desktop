@@ -25,6 +25,7 @@ fn fixture() -> (MoqCastApp, tokio::sync::mpsc::Receiver<UserCommand>) {
             command_error: None,
             playback_texture: None,
             playback_identity: None,
+            lower: Default::default(),
             player: player::LivePlayer::default(),
         },
         commands,
@@ -591,6 +592,9 @@ fn waiting_for_another_video_track_clears_the_uploaded_texture() {
     state.view_generation = 7;
     state.finish_view().unwrap();
     let frame = crate::runtime::PlaybackFrame {
+        #[cfg(target_os = "linux")]
+            nearby: None,
+        timestamp_us: None,
         identity: PlaybackFrameIdentity {
             view_generation: 7,
             decoder_generation: 1,

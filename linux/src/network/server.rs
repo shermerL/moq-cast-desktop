@@ -26,20 +26,31 @@ pub(crate) fn authorized_request(request: &moq_tokio::server::Request, credentia
     authorized(request.path(), credential)
 }
 
+#[cfg(test)]
 pub(crate) async fn accept(
     request: moq_tokio::server::Request,
     credential: &str,
     publish_origin: &moq_net::origin::Producer,
     receive_origin: moq_net::origin::Producer,
 ) -> Result<moq_net::Session, AcceptError> {
+    accept_with_sharing(request, credential, publish_origin, receive_origin, None).await
+}
+
+pub(crate) async fn accept_with_sharing(
+    request: moq_tokio::server::Request,
+    credential: &str,
+    publish_origin: &moq_net::origin::Producer,
+    receive_origin: moq_net::origin::Producer,
+    sharing: Option<&crate::nearby_quality::link::sharing::Sharing>,
+) -> Result<moq_net::Session, AcceptError> {
     if !authorized_request(&request, credential) {
         request.reject(moq_net::SessionError::Unauthorized);
         return Err(AcceptError::Unauthorized);
     }
 
-    Ok(request
-        .with_publisher(publish_origin)
-        .with_subscriber(receive_origin)
-        .ok()
-        .await?)
+    Ok(
+        super::transport::Screens::new(publish_origin, &receive_origin)?
+            .accept(request, sharing)
+            .await?,
+    )
 }

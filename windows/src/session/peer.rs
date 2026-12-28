@@ -68,12 +68,14 @@ pub(super) fn dial(
         .ok_or(DialError::MissingFingerprint)?;
     let addrs = targets(peer)?;
 
-    let client = config(fingerprint, deadline)?
-        .init(moq_tokio::quic::Config::default())?
-        .with_reconnect(true)
-        .with_publisher(&origins.publish)
-        .with_subscriber(origins.receive);
-    Ok(client.connect(addrs))
+    Ok(
+        super::transport::Screens::new(&origins.publish, &origins.receive)?.dial(
+            config(fingerprint, deadline)?,
+            addrs,
+            &peer_path(&peer.credential),
+            origins.sharing.as_ref(),
+        )?,
+    )
 }
 
 fn config(
@@ -147,6 +149,7 @@ mod tests {
 
     fn origins() -> SessionOrigins {
         SessionOrigins {
+            sharing: None,
             publish: moq_tokio::origin::spawn(),
             receive: moq_tokio::origin::spawn(),
         }

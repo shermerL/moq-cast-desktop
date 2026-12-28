@@ -405,6 +405,8 @@ pub(super) async fn run(
         }
     };
     let mut frames_sequence = FrameSequence::new(view_generation);
+    let choices =
+        crate::nearby_decode::selection::Menu::observe(watch.nearby.as_ref(), &broadcast, || {});
     let mut video_scheduler = sync::VideoScheduler::<moq_video::Frame>::default();
     let (video_updates_tx, mut video_updates_rx) = mpsc::channel(VIDEO_EVENT_CAPACITY);
     let mut video_task = None;
@@ -452,8 +454,21 @@ pub(super) async fn run(
         watch.stats.audio(),
     );
 
+    let mut original_parked = false;
     let result = async {
         loop {
+            if video_scheduler.lower.lower_visible() && let Some(mut task) = video_task.take() {
+                // Retire this viewer's video only. The lower reader still uses
+                // this scheduler, the broadcast and the original audio clock.
+                if let Err(error) = task.stop().await {
+                    tracing::debug!(%error, "replaced original video reader ended with an error");
+                }
+                while video_updates_rx.try_recv().is_ok() {}
+                video_scheduler.discard_original();
+                watch.stats.clear_decoder();
+                original_parked = true;
+            }
+            let returning = original_parked && !video_scheduler.lower.lower_visible();
             let advance = video_scheduler.advance(media_clock.audio_anchor(), Instant::now());
             if advance.skipped_due > 0 {
                 watch.stats.late(advance.skipped_due as u64);
@@ -464,10 +479,12 @@ pub(super) async fn run(
                     let size = decoded.size();
                     session.frame_size(size.width, size.height);
                 }
-                let frame = tokio::task::spawn_blocking(move || {
+                let original_size = decoded.size();
+                let mut frame = tokio::task::spawn_blocking(move || {
                     PlaybackFrame::from_video(decoded, identity)
                 })
                 .await??;
+                frame.nearby = choices.as_ref().and_then(|menu| menu.frame(video_scheduler.lower.clock(), original_size));
                 frames.send_replace(Some(Arc::new(frame)));
                 if identity.sequence == 1 {
                     events.send(Event::Video(RemoteVideoSnapshot {
@@ -491,9 +508,10 @@ pub(super) async fn run(
                     break reason.map(Some);
                 }
                 _ = wait_for_deadline(advance.deadline), if advance.deadline.is_some() => {}
+                _ = video_scheduler.lower.changed() => {}
                 _ = media_clock.changed() => {}
                 update = async {
-                    if reselect { Ok(Some(latest.clone())) } else { catalog.next().await }
+                    if reselect || returning { Ok(Some(latest.clone())) } else { catalog.next().await }
                 } => {
                     let Some(update) = update? else {
                         anyhow::ensure!(frames_sequence.started, "remote screen catalog ended before the first video frame");
@@ -506,7 +524,8 @@ pub(super) async fn run(
                     available.video.renditions.retain(|name, _| video_tracks::can_open(&excluded_tracks, name));
                     let mut next = Selection::from_catalog(available, Some(&selection));
                     if next.video.is_none() && let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks) { anyhow::bail!(reason); }
-                    let changes = media_changes(&selection, &next, video_task.is_some());
+                    let active = video_task.is_some() || (original_parked && !returning);
+                    let changes = media_changes(&selection, &next, active);
                     if !changes.video && !changes.audio {
                         selection = next;
                         continue;
@@ -557,12 +576,15 @@ pub(super) async fn run(
                     }
                     if changes.video {
                         // Await the previous reader's teardown before opening a replacement.
+                        original_parked = false;
                         watch.stats.clear_decoder();
-                        video_scheduler.reset();
-                        frames.send_replace(None);
                         decoder_name = None;
-                        events.send(Event::Video(RemoteVideoSnapshot::default())).await
-                            .map_err(|_| anyhow::anyhow!("playback event receiver closed"))?;
+                        if !returning || selection.video != next.video {
+                            video_scheduler.reset();
+                            frames.send_replace(None);
+                            events.send(Event::Video(RemoteVideoSnapshot::default())).await
+                                .map_err(|_| anyhow::anyhow!("playback event receiver closed"))?;
+                        }
                         if let Some(video) = &mut next.video {
                             if let Some(mut task) = video_task.take()
                                 && let Err(error) = task.stop().await
@@ -647,6 +669,9 @@ pub(super) async fn run(
                                 unreachable!("frame disposition carries a frame")
                             };
                             let pts = Duration::try_from(decoded.timestamp)?;
+                            if !video_scheduler.lower.accepts_original(pts) {
+                                continue;
+                            }
                             let _ = video_scheduler.push(
                                 pts,
                                 decoded,

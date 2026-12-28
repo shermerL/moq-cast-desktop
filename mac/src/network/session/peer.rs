@@ -39,12 +39,14 @@ pub(super) fn dial(
     let addrs = targets(peer)?;
 
     let config = direct_config(fingerprint.clone());
-    let client = config
-        .init(moq_tokio::quic::Config::default())?
-        .with_reconnect(true)
-        .with_publisher(&origins.publish)
-        .with_subscriber(origins.receive);
-    Ok(client.connect(addrs))
+    Ok(
+        super::transport::Screens::new(&origins.publish, &origins.receive)?.dial(
+            config,
+            addrs,
+            &cluster_path(&peer.credential),
+            origins.sharing.as_ref(),
+        )?,
+    )
 }
 
 fn direct_config(fingerprint: String) -> moq_tokio::connect::Config {
@@ -106,6 +108,7 @@ mod tests {
 
     fn origins() -> SessionOrigins {
         SessionOrigins {
+            sharing: None,
             publish: moq_tokio::origin::spawn(),
             receive: moq_tokio::origin::spawn(),
         }
