@@ -1454,7 +1454,7 @@ mod tests {
                 },
                 timestamp_us: u128::from(sequence),
                 #[cfg(target_os = "windows")]
-            nearby: None,
+                nearby: None,
                 source_timed: true,
                 width: 1,
                 height: 1,

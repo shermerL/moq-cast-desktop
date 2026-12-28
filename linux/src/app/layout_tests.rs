@@ -593,7 +593,7 @@ fn waiting_for_another_video_track_clears_the_uploaded_texture() {
     state.finish_view().unwrap();
     let frame = crate::runtime::PlaybackFrame {
         #[cfg(target_os = "linux")]
-            nearby: None,
+        nearby: None,
         timestamp_us: None,
         identity: PlaybackFrameIdentity {
             view_generation: 7,
