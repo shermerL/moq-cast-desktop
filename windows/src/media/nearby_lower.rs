@@ -13,12 +13,10 @@ use moq_net::{Identity, broadcast, track};
 use moq_video::{Color, Frame, Size, capture::Source, encode};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
-use super::Publication;
+use super::{Publication, avc};
 use crate::nearby_quality::{
     LowerAction, LowerGate, LowerOutput, LowerTrack, Offer, PayloadReaders, fit_size,
 };
-
-mod avc;
 
 /// The owner supplies the pre-scoped origin and revokes this offer on loss
 /// of access. A main-only grant must never cover its sibling video path.

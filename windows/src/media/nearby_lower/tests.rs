@@ -647,6 +647,16 @@ fn access_units_require_in_band_idr_then_ordered_i_or_p_slices() {
         );
         assert!(avc.check(&unit, size).is_err());
     }
+    // A second slice starting at macroblock 8,159 fits a 1080p picture;
+    // 8,160 is just outside it. Both exceed the old 720p-only bound.
+    for (last, valid) in [(0x40, true), (0xc0, false)] {
+        let unit = encode::Encoded::new(
+            Timestamp::from_micros(if valid { 50_000 } else { 60_000 }).unwrap(),
+            vec![0, 0, 1, 0x41, 0xc0, 0, 0, 1, 0x41, 0, 0x0f, 0xf0, last].into(),
+            false,
+        );
+        assert_eq!(avc.check(&unit, size).is_ok(), valid);
+    }
     let mut changed = packet(0, 70_050, true);
     let mut payload = changed.payload.to_vec();
     // Change only the AVC level in the reference SPS, keeping its dimensions.

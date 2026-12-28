@@ -128,6 +128,34 @@ impl Timeline {
     }
 }
 
+// One guard per open encoder, including when a viewer returns after idle.
+enum OutputOrder {
+    Confirmed,
+    #[cfg(target_os = "windows")]
+    Inspect(Box<crate::media::avc::AccessUnits>),
+}
+
+impl OutputOrder {
+    fn new(name: &str, preset: Option<encode::Preset>) -> Result<Self> {
+        match preset {
+            Some(encode::Preset::LowLatency) => Ok(Self::Confirmed),
+            // Media Foundation requests low latency but cannot confirm it.
+            // Keep hardware encoding and validate each picture before publication.
+            #[cfg(target_os = "windows")]
+            None if name == "mediafoundation" => Ok(Self::Inspect(Box::default())),
+            _ => anyhow::bail!("{name} cannot confirm low latency without frame reordering"),
+        }
+    }
+
+    fn check(&mut self, packet: &encode::Encoded, size: Size) -> Result<()> {
+        match (self, packet, size) {
+            (Self::Confirmed, _, _) => Ok(()),
+            #[cfg(target_os = "windows")]
+            (Self::Inspect(units), packet, size) => units.check(packet, size).map(|_| ()),
+        }
+    }
+}
+
 struct Video<'a> {
     route: &'a origin::Route,
     catalog: &'a catalog::Producer,
@@ -195,6 +223,14 @@ impl Video<'_> {
                 biased;
                 _ = cancelled.changed() => return Ok(()),
                 result = config.probe() => result?,
+            };
+            // The probe can omit the SPS reorder bound on Windows. OutputOrder
+            // enforces it on the live encoder. Never override a positive bound.
+            #[cfg(target_os = "windows")]
+            let rendition = {
+                let mut rendition = rendition;
+                rendition.reorder.get_or_insert(0);
+                rendition
             };
             ensure!(
                 rendition.reorder == Some(0),
@@ -374,20 +410,18 @@ impl Main<'_> {
             if !demand.wanted() {
                 continue;
             }
-            let sink = match &mut encoder {
-                Some(sink) => sink,
+            let (sink, order) = match &mut encoder {
+                Some(active) => active,
                 None => {
                     let sink = encode::Sink::open(&self.config).await?;
-                    ensure!(
-                        sink.applied().preset == Some(encode::Preset::LowLatency),
-                        "screen encoder cannot confirm low latency without frame reordering"
-                    );
+                    let order = OutputOrder::new(sink.name(), sink.applied().preset)?;
                     tracing::info!(encoder = sink.name(), "opened Nearby main encoder");
-                    encoder.insert(sink)
+                    encoder.insert((sink, order))
                 }
             };
             sink.encode(frame).await?;
             while let Some(packet) = sink.receive()? {
+                order.check(&packet, self.config.size())?;
                 self.writer.publish(&packet)?;
                 self.published = true;
             }

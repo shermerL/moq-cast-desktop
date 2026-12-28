@@ -370,10 +370,7 @@ fn encode_frames(
         return Ok(());
     }
     let mut encoder = encode::Encoder::new(config)?;
-    ensure!(
-        encoder.applied().preset == Some(encode::Preset::LowLatency),
-        "lower encoder cannot confirm low latency without frame reordering"
-    );
+    let mut order = super::OutputOrder::new(encoder.name(), encoder.applied().preset)?;
     tracing::info!(encoder = encoder.name(), "opened Nearby lower encoder");
     if output.blocking_send(Packet::Ready).is_err() {
         return Ok(());
@@ -384,6 +381,7 @@ fn encode_frames(
         }
         encoder.encode(&frame)?;
         while let Some(packet) = encoder.receive()? {
+            order.check(&packet, config.size())?;
             if output.blocking_send(Packet::Frame(packet)).is_err() {
                 return Ok(());
             }

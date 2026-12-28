@@ -19,6 +19,81 @@ const LOW: Size = Size {
 };
 
 #[test]
+fn unconfirmed_low_latency_requires_a_known_output_check() {
+    assert!(OutputOrder::new("other", None).is_err());
+    assert!(OutputOrder::new("mediafoundation", Some(encode::Preset::Balanced)).is_err());
+    assert_eq!(
+        OutputOrder::new("mediafoundation", None).is_ok(),
+        cfg!(target_os = "windows")
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+#[ignore = "requires two simultaneous Media Foundation H.264 hardware encoders"]
+async fn media_foundation_dual_quality_output() {
+    let (origin, _driver) = origin::Producer::new(Default::default());
+    let (route, catalog) = publication(&origin);
+    let screen = route.broadcast().consume();
+    let (mut source, frames, mut opened) = synthetic(MAIN);
+    let (control, mut access) = Control::new(&origin);
+    let (stop, cancelled) = watch::channel(false);
+    let video = Video {
+        route: &route,
+        catalog: &catalog,
+        limit: (1920, 1080),
+        main_backend: encode::Backend::Hardware,
+        lower_backend: encode::Backend::Hardware,
+    };
+    let viewer = async {
+        let (_, mut low) = subscribe(&mut access, &screen).await;
+        let name = access.current.borrow().as_ref().unwrap().main.clone();
+        let mut primary = decoder(&catalog.snapshot().video.renditions[&name], MAIN);
+        assert_eq!(opened.recv().await, Some(true));
+        assert_eq!(opened.recv().await, Some(false));
+        assert_eq!(opened.recv().await, Some(true));
+
+        let mut high = screen.track(&name).unwrap().subscribe(None).await.unwrap();
+        // Keep feeding a pipelined MFT, but allow for cold hardware startup.
+        // Queue overflow is tested separately. Source PTS still model 30 fps.
+        let feed = async {
+            for i in 0..30 {
+                frames
+                    .send(picture(MAIN, 8_000 + i * 33_333, 96))
+                    .await
+                    .unwrap();
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            panic!("hardware streams did not deliver three pictures");
+        };
+        let read = async {
+            let mut secondary = lower_decoder(&mut access).await;
+            let mut original = high.recv_group().await.unwrap().unwrap();
+            let mut smaller = low.recv_group().await.unwrap().unwrap();
+            let mut previous = None;
+            for i in 0..3 {
+                let main = decoded(&mut original, &mut primary, MAIN, i == 0, 96).await;
+                let lower = decoded(&mut smaller, &mut secondary, LOW, i == 0, 96).await;
+                assert_eq!(main, lower);
+                assert!(previous.is_none_or(|pts| main > pts));
+                previous = Some(main);
+                eprintln!("Media Foundation H.264 1080p and 720p decoded at {main} us");
+            }
+        };
+        tokio::select! { () = feed => unreachable!(), () = read => {} }
+        stop.send(true).unwrap();
+        Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(video.run(&mut source, control, cancelled), viewer)
+    })
+    .await
+    .expect("Media Foundation dual output stalled")
+    .unwrap();
+    assert!(!source.active);
+}
+
+#[test]
 fn cleanup_classifies_a_late_source_fault_without_masking_the_primary_error() {
     let cleanup = || Err("stream failed".to_owned());
     let fault = released(Ok(Some(())), cleanup()).unwrap_err();

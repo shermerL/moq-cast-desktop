@@ -1,6 +1,9 @@
 //! Single-publication screen media lifecycle and Windows capture pipeline.
 
 #[cfg(any(target_os = "windows", test))]
+pub(crate) mod avc;
+
+#[cfg(any(target_os = "windows", test))]
 #[path = "../../shared/relay/publication.rs"]
 mod local_video;
 
