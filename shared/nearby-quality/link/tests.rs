@@ -181,6 +181,10 @@ async fn direct_links_isolate_reentry_and_release_the_last_reader_on_a_static_sc
         assert!(second.begin(&select, &output).is_err());
         let one = first.begin(&select, &output).unwrap();
         let mut left = a.watch(path, lower.identity.clone(), &lower.name).await;
+        // subscribe() can return from cached track info before the publisher
+        // sees the subscription. Check each link after it receives the still.
+        send(&mut video, 7);
+        receive(&mut left, 7).await;
         assert!(
             b.media
                 .consume()
@@ -211,11 +215,10 @@ async fn direct_links_isolate_reentry_and_release_the_last_reader_on_a_static_sc
         assert!(!second.subscribed(&two, &output));
         drop(metadata);
         let mut right = b.watch(path, lower.identity.clone(), &lower.name).await;
+        receive(&mut right, 7).await;
         assert!(!second.subscribed(&one, &output));
         assert!(second.subscribed(&two, &output));
-        send(&mut video, 7);
-        receive(&mut left, 7).await;
-        receive(&mut right, 7).await;
+        assert_eq!(readers.borrow().count, 2);
         assert!(first.end(&one));
         assert!(left.recv_group().await.is_err());
         assert!(first.begin(&select, &output).is_err());
@@ -233,7 +236,7 @@ async fn direct_links_isolate_reentry_and_release_the_last_reader_on_a_static_sc
             LowerAction::Retire
         );
         drop(first_output);
-        let (_next_output, next, _still) =
+        let (_next_output, next, mut still) =
             LowerOutput::open(&origin, screen.broadcast(), Default::default()).unwrap();
         assert_ne!(lower.identity, next.identity);
         let mut gate = LowerGate::new((1920, 1080)).unwrap();
@@ -258,6 +261,8 @@ async fn direct_links_isolate_reentry_and_release_the_last_reader_on_a_static_sc
             .begin(&selection(&replacement, &lower), &output)
             .unwrap();
         let mut last = c.watch(path, lower.identity.clone(), &lower.name).await;
+        send(&mut still, 8);
+        receive(&mut last, 8).await;
         assert!(replacement.subscribed(&third, &output));
         assert_eq!(
             gate.update(Some(&offer), Some(&readers.borrow())),
