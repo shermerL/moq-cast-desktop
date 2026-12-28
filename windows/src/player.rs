@@ -59,6 +59,7 @@ fn valid_size(size: egui::Vec2) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlayerAction {
+    Quality(v2::WatchQuality),
     Stop,
     SetVolume { generation: u64, percent: u8 },
 }
@@ -86,7 +87,7 @@ impl FullscreenState {
 pub(crate) struct LivePlayer {
     fullscreen: FullscreenState,
     layout_signature: Option<PlayerLayoutSignature>,
-    chrome: v2::WatchChrome,
+    pub(super) chrome: v2::WatchChrome,
 }
 
 impl LivePlayer {
@@ -182,6 +183,7 @@ impl LivePlayer {
                 snapshot,
             )
             .map(|cmd| match cmd {
+                v2::WatchCommand::Quality(action) => PlayerAction::Quality(action),
                 v2::WatchCommand::Stop => PlayerAction::Stop,
                 v2::WatchCommand::Volume {
                     generation,

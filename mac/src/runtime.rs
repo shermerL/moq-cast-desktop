@@ -1141,6 +1141,7 @@ async fn run(
                         Ok(broadcast) => playback.start(
                             snapshot.media.generation().value(),
                             playback::WatchBroadcast {
+                                nearby: None,
                                 source: WatchSource::Relay,
                                 path: selection.path.clone(),
                                 consumer: broadcast,
@@ -1523,6 +1524,7 @@ fn start_watch(snapshot: &mut AppSnapshot, start: StartWatch<'_>) {
     start.playback.start(
         generation.value(),
         playback::WatchBroadcast {
+            nearby: Some(start.services.receive_origin()),
             source: WatchSource::Nearby,
             path: start.path,
             consumer: broadcast,
@@ -1575,7 +1577,8 @@ fn start_share(
     };
     publication.start(
         start.generation.value(),
-        relay::PublishTarget::nearby(services.publish_origin(), services.publish_allocators()),
+        relay::PublishTarget::nearby(services.publish_origin(), services.publish_allocators())
+            .with_sharing(services.sharing()),
         publication::Destination::Nearby(services.local_peer_id().to_owned()),
         start.selection,
         video,
@@ -2621,6 +2624,8 @@ mod tests {
                     ),
                     quarter_turns: 0,
                     flip: false,
+                    #[cfg(feature = "app")]
+                    nearby: None,
                     presentation_error: None,
                 });
                 let (frames, frame_rx) = watch::channel(Some(frame));

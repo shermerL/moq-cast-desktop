@@ -3,8 +3,10 @@
 
 mod lower;
 
-pub(crate) use lower::Access;
-pub(super) use lower::Control;
+use crate::nearby_quality::link::sharing::Sharing;
+#[cfg(test)]
+use lower::Access;
+use lower::Control;
 
 use std::sync::Arc;
 
@@ -53,11 +55,52 @@ trait Source {
     async fn release(&mut self) -> Result<(), String>;
 }
 
-#[cfg(target_os = "linux")]
-mod screen;
+/// Keep the SDK path for adaptive sharing, other codecs, and a user
+/// ceiling that already fits the smaller rendition.
+pub(crate) fn eligible(video: crate::video_format::ShareVideo, fixed_rate: bool) -> bool {
+    use crate::video_format::{ResolutionLimit, VideoFormat};
+    fixed_rate && video.format == VideoFormat::H264 && video.limit == ResolutionLimit::P1080
+}
 
+mod screen;
 #[cfg(target_os = "linux")]
-pub(super) use screen::run;
+pub(crate) use screen::run;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use screen::run_until;
+
+/// Confirm only the current local screen. No network name or codec supplied
+/// by the viewer is used to choose the source or create an encoder.
+impl lower::Access {
+    async fn follow(mut self, route: &origin::Route, sharing: Sharing) {
+        let mut registration = None;
+        loop {
+            let pending = self.current.borrow_and_update().clone();
+            match pending {
+                Some(candidate) if candidate.share == route.identity() && route.is_announced() => {
+                    if candidate.track.is_none() {
+                        registration = None;
+                        self.confirmed
+                            .send_replace(Some((candidate.share, candidate.offer)));
+                    } else if registration.is_none()
+                        && let Some(output) = self.direct_output()
+                    {
+                        match sharing.register(route, output) {
+                            Ok(guard) => registration = Some(guard),
+                            Err(error) => tracing::warn!(%error, "ignoring inactive Nearby output"),
+                        }
+                    }
+                }
+                _ => {
+                    registration = None;
+                    self.confirmed.send_replace(None);
+                }
+            }
+            if self.current.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+}
 
 /// One mapping per capture open, shared by both encoders. Stream::now is
 /// private to moq-video, so the public timebase anchors on first arrival.
@@ -69,14 +112,9 @@ struct Timeline {
 }
 
 impl Timeline {
-    fn map(&mut self, mut frame: Frame, last: &mut Option<u64>) -> Result<Arc<Frame>> {
+    fn map(&mut self, mut frame: Frame, next_pts: &mut u64) -> Result<Arc<Frame>> {
         let source = u64::try_from(self.base.shift(frame.timestamp)?.as_micros()?)?;
-        let floor = match *last {
-            Some(previous) => previous
-                .checked_add(1)
-                .context("video timestamp exhausted")?,
-            None => 0,
-        };
+        let floor = *next_pts;
         let lead = *self
             .lead
             .get_or_insert_with(|| floor.saturating_sub(source));
@@ -85,7 +123,7 @@ impl Timeline {
             .context("video timestamp overflow")?
             .max(floor);
         frame.timestamp = Timestamp::from_micros(mapped)?;
-        *last = Some(mapped);
+        *next_pts = mapped.checked_add(1).context("video timestamp exhausted")?;
         Ok(Arc::new(frame))
     }
 }
@@ -99,6 +137,22 @@ struct Video<'a> {
 }
 
 impl Video<'_> {
+    async fn share(
+        &self,
+        source: &mut impl Source,
+        sharing: Sharing,
+        cancelled: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let (control, access) = Control::new(sharing.origin());
+        let video = self.run(source, control, cancelled);
+        tokio::pin!(video);
+        tokio::select! {
+            biased;
+            result = &mut video => result,
+            () = access.follow(self.route, sharing) => video.await,
+        }
+    }
+
     async fn run(
         &self,
         source: &mut impl Source,
@@ -133,7 +187,7 @@ impl Video<'_> {
         cancelled: &mut watch::Receiver<bool>,
         workers: &mut Workers,
     ) -> Result<()> {
-        let mut last = None;
+        let mut next_pts = 0;
         loop {
             let mut config = format.main(self.limit)?;
             config.backend = self.main_backend.clone();
@@ -169,7 +223,8 @@ impl Video<'_> {
                 config,
                 catalog: self.catalog,
                 writer,
-                last: &mut last,
+                next_pts: &mut next_pts,
+                published: false,
                 lower: lower_input,
             };
             loop {
@@ -194,7 +249,7 @@ impl Video<'_> {
                 // A cancelled open still owns its close. No viewer update
                 // may interrupt that barrier or start a second capture.
                 match released(captured, source.release().await)? {
-                    Some(End::Reopen) => video.writer.discontinuity()?,
+                    Some(End::Reopen) => video.end_segment()?,
                     Some(End::Changed(changed)) => {
                         format = changed;
                         break;
@@ -228,7 +283,8 @@ struct Main<'a> {
     config: encode::Config,
     catalog: &'a catalog::Producer,
     writer: encode::Publisher,
-    last: &'a mut Option<u64>,
+    next_pts: &'a mut u64,
+    published: bool,
     lower: watch::Receiver<Option<Feed>>,
 }
 
@@ -238,6 +294,22 @@ enum End {
 }
 
 impl Main<'_> {
+    // The main encoder may have stopped while the lower stream kept capture
+    // alive. Closing that capture must not insert another break on the main track.
+    fn end_segment(&mut self) -> Result<()> {
+        if self.published {
+            self.writer.discontinuity()?;
+            self.published = false;
+            // The empty marker takes one tick. Keep both outputs past it even
+            // when the reopened capture clock anchors behind the previous frame.
+            *self.next_pts = self
+                .next_pts
+                .checked_add(1)
+                .context("video timestamp exhausted")?;
+        }
+        Ok(())
+    }
+
     async fn capture(
         &mut self,
         source: &mut impl Source,
@@ -279,7 +351,7 @@ impl Main<'_> {
                     return Ok(End::Reopen);
                 }
                 if encoder.take().is_some() {
-                    self.writer.discontinuity()?;
+                    self.end_segment()?;
                 }
             }
             let frame = tokio::select! {
@@ -295,7 +367,7 @@ impl Main<'_> {
             if format != self.format {
                 return Ok(End::Changed(format));
             }
-            let frame = timeline.map(frame, self.last)?;
+            let frame = timeline.map(frame, self.next_pts)?;
             if let Some(feed) = self.lower.borrow().as_ref() {
                 feed.send(&frame);
             }
@@ -317,6 +389,7 @@ impl Main<'_> {
             sink.encode(frame).await?;
             while let Some(packet) = sink.receive()? {
                 self.writer.publish(&packet)?;
+                self.published = true;
             }
             if self.writer.demand().name() != demand.name() {
                 // The importer already replaced the track on a decoder

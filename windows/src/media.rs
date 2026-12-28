@@ -581,6 +581,8 @@ pub(crate) struct ReadyPublication {
     #[cfg(target_os = "windows")]
     publication: Publication,
     #[cfg(target_os = "windows")]
+    sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
+    #[cfg(target_os = "windows")]
     bandwidth: Option<crate::relay::PublishBandwidth>,
     #[cfg(target_os = "windows")]
     monitor: Option<moq_tokio::connection::Monitor>,
@@ -612,7 +614,7 @@ impl ReadyPublication {
         video: crate::video_format::ShareVideo,
         system_audio: bool,
         audio_updates: tokio::sync::watch::Sender<Option<AudioStatusUpdate>>,
-        ready: Option<impl std::future::Future<Output = ()>>,
+        ready: Option<impl std::future::Future<Output = ()> + Send>,
         stop: tokio::sync::oneshot::Receiver<()>,
     ) -> Result<(), PublicationFailure> {
         #[cfg(target_os = "windows")]
@@ -626,6 +628,11 @@ impl ReadyPublication {
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
             let mut options = self.plan.capture_options(self.source, video);
+            let sharing = self.sharing.filter(|_| {
+                self.monitor.is_none()
+                    && self.plan.policy == VideoEncodingPolicy::Compatible
+                    && crate::nearby_sender::eligible(video, self.bandwidth.is_none())
+            });
             let (video_bandwidth, audio_bandwidth, bridge) = match self.bandwidth {
                 Some(bandwidth) => {
                     let (video, audio, bridge) = bandwidth.into_parts();
@@ -663,12 +670,6 @@ impl ReadyPublication {
                 );
                 classify_publication_failure(self.plan.policy, &error)
             };
-            let (publication, driver) = moq_video::encode::publish_capture(
-                self.publication.route.broadcast().clone(),
-                self.publication.catalog.clone(),
-                options,
-            )
-            .map_err(&video_error)?;
             let broadcast = self.publication.route.broadcast().clone();
             let catalog = self.publication.catalog.clone();
             let ready_catalog = catalog.clone();
@@ -680,21 +681,51 @@ impl ReadyPublication {
                 health: video_health,
             } = tracks;
             let monitor = self.monitor;
-            let video = async {
-                let capture = driver.run_until(async {
-                    let _ = stopped.await;
-                });
-                let capture = payload::video(
-                    video_track,
-                    video_health,
-                    &ready_catalog,
-                    publication,
-                    monitor,
-                    capture,
-                );
-                local_video::run(capture, &ready_catalog, ready)
-                    .await
-                    .map_err(video_error)
+            let video: std::pin::Pin<
+                Box<dyn Future<Output = Result<(), PublicationFailure>> + Send + '_>,
+            > = if let Some(sharing) = sharing {
+                let route = self.publication.route.clone();
+                Box::pin(async move {
+                    let mut primary = video_track;
+                    payload::bind_video(&mut primary, &ready_catalog);
+                    let capture = crate::nearby_sender::run_until(
+                        &route,
+                        &ready_catalog,
+                        options,
+                        sharing,
+                        stopped,
+                    );
+                    local_video::run(capture, &ready_catalog, ready)
+                        .await
+                        .map_err(|error| {
+                            tracing::warn!(%error, "Nearby screen publication ended");
+                            PublicationFailure::Unexpected
+                        })
+                })
+            } else {
+                let (publication, driver) = moq_video::encode::publish_capture(
+                    self.publication.route.broadcast().clone(),
+                    self.publication.catalog.clone(),
+                    options,
+                )
+                .map_err(&video_error)?;
+
+                Box::pin(async move {
+                    let capture = driver.run_until(async {
+                        let _ = stopped.await;
+                    });
+                    let capture = payload::video(
+                        video_track,
+                        video_health,
+                        &ready_catalog,
+                        publication,
+                        monitor,
+                        capture,
+                    );
+                    local_video::run(capture, &ready_catalog, ready)
+                        .await
+                        .map_err(video_error)
+                })
             };
             let audio = async move |stop| {
                 payload::bind_audio(&mut audio_track, &catalog);
@@ -850,6 +881,7 @@ impl Publication {
         self,
         selected: &CaptureSourceChoice,
         policy: VideoEncodingPolicy,
+        sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
         bandwidth: Option<crate::relay::PublishBandwidth>,
         monitor: Option<moq_tokio::connection::Monitor>,
     ) -> Result<ReadyPublication, PublicationFailure> {
@@ -905,6 +937,7 @@ impl Publication {
             })?;
             Ok(ReadyPublication {
                 publication: self,
+                sharing,
                 bandwidth,
                 monitor,
                 source,
@@ -917,7 +950,7 @@ impl Publication {
         {
             let _ = self;
             let _ = selected;
-            let _ = (policy, bandwidth, monitor);
+            let _ = (policy, sharing, bandwidth, monitor);
             Err(PublicationFailure::CaptureUnavailable)
         }
     }

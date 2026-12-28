@@ -23,6 +23,8 @@ pub(crate) struct FrameIdentity {
 }
 
 pub(crate) struct Frame {
+    #[cfg(feature = "app")]
+    pub(crate) nearby: Option<crate::nearby_decode::selection::Source>,
     pub(crate) identity: FrameIdentity,
     pub(crate) display_width: u32,
     pub(crate) display_height: u32,
@@ -116,6 +118,7 @@ pub(crate) struct Owner {
 
 pub(crate) struct WatchBroadcast {
     pub source: WatchSource,
+    pub nearby: Option<moq_net::origin::Consumer>,
     pub path: String,
     pub consumer: moq_net::broadcast::Consumer,
     pub monitor: Option<moq_tokio::connection::Monitor>,
@@ -182,7 +185,8 @@ impl Owner {
                 broadcast.source,
                 &self.stats,
                 broadcast.monitor,
-            ),
+            )
+            .with_nearby(broadcast.nearby),
         )));
     }
 
@@ -698,6 +702,12 @@ async fn run_inner(
     let mut reported_decoder_generation = None;
     let mut video_task = None;
     let media_clock = Arc::new(sync::MediaClock::default());
+    #[cfg(feature = "app")]
+    let choices =
+        crate::nearby_decode::selection::Menu::observe(watch.nearby.as_ref(), &broadcast, {
+            let wake = wake.clone();
+            move || wake()
+        });
     let mut video_scheduler = sync::VideoScheduler::default();
     let mut queue_drops = 0_u64;
     let mut due_skips = 0_u64;
@@ -748,8 +758,21 @@ async fn run_inner(
         payload: stats.audio(),
     });
 
+    let mut original_parked = false;
     let result = async {
         loop {
+            if video_scheduler.lower.lower_visible() && let Some(mut task) = video_task.take() {
+                // Retire this viewer's video only. The lower reader still uses
+                // this scheduler, the broadcast and the original audio clock.
+                if let Err(error) = task.stop().await {
+                    tracing::debug!(%error, "replaced original video reader ended with an error");
+                }
+                while video_rx.try_recv().is_ok() {}
+                video_scheduler.discard_original();
+                stats.clear_decoder();
+                original_parked = true;
+            }
+            let returning = original_parked && !video_scheduler.lower.lower_visible();
             let advance = video_scheduler.advance(media_clock.audio_anchor(), Instant::now());
             if let Some(source) = advance.source_changed {
                 tracing::info!(
@@ -787,6 +810,12 @@ async fn run_inner(
                 if reported_decoder_generation != Some(decoder_generation) {
                     let size = frame.video.size();
                     session.frame_size(size.width, size.height);
+                }
+                #[cfg(feature = "app")]
+                if quarter_turns == 0 && !flip {
+                    frame.nearby = choices.as_ref().and_then(|menu| {
+                        menu.frame(video_scheduler.lower.clock(), frame.video.size())
+                    });
                 }
                 frames.send_replace(Some(Arc::new(frame)));
                 wake();
@@ -833,7 +862,7 @@ async fn run_inner(
                     }
                 }
                 update = async {
-                    if reselect {
+                    if reselect || returning {
                         Ok(Some(latest.clone()))
                     } else {
                         catalog.next().await
@@ -851,7 +880,8 @@ async fn run_inner(
                     available.video.renditions.retain(|name, _| video_tracks::can_open(&excluded_tracks, name));
                     let mut next = Selection::from_catalog(available, Some(&selection))?;
                     if next.video.is_none() && let Some(reason) = video_tracks::incompatible(&latest.video, &excluded_tracks) { anyhow::bail!(reason); }
-                    let changes = media_changes(&selection, &next, video_task.is_some());
+                    let active = video_task.is_some() || (original_parked && !returning);
+                    let changes = media_changes(&selection, &next, active);
                     if !changes.video && !changes.audio {
                         selection = next;
                         continue;
@@ -901,11 +931,15 @@ async fn run_inner(
                         task.max_delay.send_replace(video_max_age);
                     }
                     if changes.video {
+                        original_parked = false;
                         stats.clear_decoder();
-                        frames.send_replace(None);
-                        wake();
-                        if !send_event(&mut cancel, &events, Event::VideoCleared { generation }).await? {
-                            break Ok(PlaybackExit::Interrupted);
+                        if !returning || selection.video != next.video {
+                            video_scheduler.reset();
+                            frames.send_replace(None);
+                            wake();
+                            if !send_event(&mut cancel, &events, Event::VideoCleared { generation }).await? {
+                                break Ok(PlaybackExit::Interrupted);
+                            }
                         }
                         // A withdrawn rendition can still deliver the terminal result of its
                         // existing subscription. Keep it until then, or until a replacement opens.
@@ -924,7 +958,6 @@ async fn run_inner(
                                 tracing::warn!(view_generation = generation, decoder_generation = sequence.decoder_generation, %error, "replaced video reader ended with an error");
                             }
                         }
-                        video_scheduler.reset();
                         queue_drops = 0;
                         due_skips = 0;
                         fallback_reanchors = 0;
@@ -1005,6 +1038,9 @@ async fn run_inner(
                         VideoEventDisposition::Frame(_) if selection.video.is_none() => continue,
                         VideoEventDisposition::Frame(decoded) => {
                             let pts = Duration::try_from(decoded.timestamp)?;
+                            if !video_scheduler.lower.accepts_original(pts) {
+                                continue;
+                            }
                             if let Some(previous) = last_video_pts
                                 && !video_discontinuity_reported
                             {
@@ -1106,6 +1142,7 @@ async fn run_inner(
                         VideoEventDisposition::FailOwner(error) => anyhow::bail!(error),
                     }
                 }
+                _ = video_scheduler.lower.changed() => {}
                 _ = media_clock.changed() => {}
                 _ = wait_for_deadline(advance.deadline) => {}
             }
@@ -1141,6 +1178,23 @@ async fn run_inner(
     result.and_then(|exit| reader.map(|()| exit))
 }
 
+#[cfg(feature = "app")]
+impl crate::nearby_decode::LowerPicture for Frame {
+    fn from_lower(
+        frame: moq_video::Frame,
+        view_generation: u64,
+        decoder_generation: u64,
+        sequence: u64,
+    ) -> anyhow::Result<Self> {
+        let identity = FrameIdentity {
+            view_generation,
+            decoder_generation,
+            sequence,
+        };
+        Self::from_video(frame, identity, None, 0, false)
+    }
+}
+
 impl Frame {
     pub(crate) fn from_video(
         frame: moq_video::Frame,
@@ -1169,6 +1223,8 @@ impl Frame {
             video: frame,
             quarter_turns,
             flip,
+            #[cfg(feature = "app")]
+            nearby: None,
             presentation_error: None,
         })
     }
@@ -1930,6 +1986,7 @@ async fn watch_external_hevc_reference() -> anyhow::Result<()> {
         1,
         WatchBroadcast {
             path: "reference".into(),
+            nearby: None,
             source: WatchSource::Nearby,
             consumer,
             monitor: None,

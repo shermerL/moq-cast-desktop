@@ -335,9 +335,18 @@ pub(crate) async fn drive_bridge<F: Future>(bridge: Option<NearbyBridge>, work: 
 }
 
 impl PublishTarget {
+    pub(crate) fn with_sharing(
+        mut self,
+        sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
+    ) -> Self {
+        self.sharing = sharing.filter(|slot| slot.origin().node() == self.origin.node());
+        self
+    }
+
     pub(crate) fn nearby(origin: moq_net::origin::Producer, peers: NearbyPeers) -> Self {
         Self {
             origin,
+            sharing: None,
             bandwidth: PublishBandwidthSource::Nearby(peers),
             monitor: None,
         }

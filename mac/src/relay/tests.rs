@@ -189,6 +189,7 @@ async fn verify_video(
     playback.start(
         generation,
         crate::playback::WatchBroadcast {
+            nearby: None,
             source: moqcast_diagnostics::media::WatchSource::Relay,
             path: name,
             consumer: received,

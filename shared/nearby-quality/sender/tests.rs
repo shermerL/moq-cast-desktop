@@ -42,7 +42,7 @@ fn cleanup_classifies_a_late_source_fault_without_masking_the_primary_error() {
 
 fn publication(origin: &origin::Producer) -> (origin::Route, catalog::Producer) {
     let route = origin
-        .route("screen", origin::RouteOptions::hidden())
+        .route("moqcast.screen/test", origin::RouteOptions::hidden())
         .unwrap();
     let mut broadcast = route.broadcast().clone();
     let catalog = catalog::Producer::new(
@@ -169,7 +169,7 @@ async fn subscribe(
         .confirmed
         .send(Some((current.share, current.offer.clone())))
         .unwrap();
-    let name = access
+    let lower = access
         .current
         .wait_for(|c| c.as_ref().is_some_and(|c| c.track.is_some()))
         .await
@@ -179,7 +179,15 @@ async fn subscribe(
         .track
         .clone()
         .unwrap();
-    let subscriber = screen.track(&name).unwrap().subscribe(None).await.unwrap();
+    assert!(!lower.broadcast.is_clone(screen));
+    let name = lower.name;
+    let subscriber = lower
+        .broadcast
+        .track(&name)
+        .unwrap()
+        .subscribe(None)
+        .await
+        .unwrap();
     assert!(access.set_readers(Some(current.offer)));
     (name, subscriber)
 }
@@ -198,7 +206,7 @@ async fn metadata_cannot_keep_the_lower_encoder_after_payload_readers_leave() {
     let (origin, _driver) = origin::Producer::new(Default::default());
     let (route, catalog) = publication(&origin);
     let screen = route.broadcast().consume();
-    let (mut control, mut access) = Control::new();
+    let (mut control, mut access) = Control::new(&origin);
     let (feed, mut input) = watch::channel(None);
     let mut workers = Workers::new();
     let mut config = Format::new(MAIN, None).main((1920, 1080)).unwrap();
@@ -214,7 +222,21 @@ async fn metadata_cannot_keep_the_lower_encoder_after_payload_readers_leave() {
     };
     let viewer = async {
         let (name, payload) = subscribe(&mut access, &screen).await;
-        let headers = screen.meta(&name).unwrap().subscribe(None).await.unwrap();
+        let lower = access
+            .current
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .track
+            .clone()
+            .unwrap();
+        let headers = lower
+            .broadcast
+            .meta(&name)
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
         input.wait_for(Option::is_some).await.unwrap();
         let old = access.current.borrow().as_ref().unwrap().offer.clone();
         assert!(!access.set_readers(Some(old.clone())));
@@ -254,22 +276,36 @@ async fn one_source_drives_two_decodable_outputs_and_releases_without_another_fr
         .unwrap();
 }
 
+fn original_audio(
+    broadcast: &broadcast::Producer,
+    catalog: &catalog::Producer,
+) -> moq_mux::container::Producer<moq_mux::container::legacy::Wire, AudioConfig> {
+    let sound = broadcast
+        .create_track("sound.opus", catalog.track_info(1))
+        .unwrap();
+    catalog
+        .audio(
+            sound,
+            moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
+            AudioConfig::new(AudioCodec::Opus, 48_000, 2),
+        )
+        .unwrap()
+}
+
+fn silence(micros: u64) -> moq_mux::container::Frame {
+    moq_mux::container::Frame::new(
+        Timestamp::from_micros(micros).unwrap(),
+        vec![0xf8, 0xff, 0xfe],
+    )
+}
+
 async fn exercise() {
     use moq_mux::catalog::Stream;
 
     let (origin, _driver) = origin::Producer::new(Default::default());
     let (route, catalog) = publication(&origin);
     let broadcast = route.broadcast();
-    let sound = broadcast
-        .create_track("sound.opus", catalog.track_info(1))
-        .unwrap();
-    let mut audio = catalog
-        .audio(
-            sound,
-            moq_mux::container::legacy::Wire(moq_mux::container::Kind::Audio),
-            AudioConfig::new(AudioCodec::Opus, 48_000, 2),
-        )
-        .unwrap();
+    let mut audio = original_audio(broadcast, &catalog);
     let screen = broadcast.consume();
     let mut sound = screen
         .track("sound.opus")
@@ -278,7 +314,7 @@ async fn exercise() {
         .await
         .unwrap();
     let (mut source, frames, mut opened) = synthetic(SOURCE);
-    let (control, mut access) = Control::new();
+    let (control, mut access) = Control::new(&origin);
     let (stop, cancelled) = watch::channel(false);
     // Explicit software on both lanes only for this device-free codec test.
     let video = Video {
@@ -305,12 +341,6 @@ async fn exercise() {
         let mut primary = decoder(&root.video.renditions[&first.main], MAIN);
         // Silent Opus packets through the same publisher, subscription and
         // group across lower-track activation and retirement.
-        let silence = |micros| {
-            moq_mux::container::Frame::new(
-                Timestamp::from_micros(micros).unwrap(),
-                vec![0xf8, 0xff, 0xfe],
-            )
-        };
         audio.write(silence(0).with_keyframe(true)).unwrap();
         let mut audio_group = sound.recv_group().await.unwrap().unwrap();
         let sample = audio_group.read_frame().await.unwrap().unwrap();
@@ -320,7 +350,21 @@ async fn exercise() {
         // shares the first encoder, and joining the main track keeps it open.
         let (name, mut low) = subscribe(&mut access, &screen).await;
         assert_eq!(opened.recv().await, Some(true));
-        let other = screen.track(&name).unwrap().subscribe(None).await.unwrap();
+        let lower = access
+            .current
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .track
+            .clone()
+            .unwrap();
+        let other = lower
+            .broadcast
+            .track(&name)
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
         let mut high = screen
             .track(&first.main)
             .unwrap()
@@ -405,6 +449,28 @@ async fn exercise() {
         assert_eq!(opened.recv().await, Some(true));
         drop(access.current);
         assert_eq!(opened.recv().await, Some(false));
+
+        // Neither lower-only capture published another main picture. Reopening
+        // must still see one break after the last main frame, then a fresh key.
+        let mut resumed = screen
+            .track(&first.main)
+            .unwrap()
+            .subscribe(None)
+            .await
+            .unwrap();
+        assert_eq!(opened.recv().await, Some(true));
+        let mut marker_group = resumed.recv_group().await.unwrap().unwrap();
+        let sample = marker_group.read_frame().await.unwrap().unwrap();
+        let marker = hang::container::Frame::decode(sample.payload).unwrap();
+        assert!(marker.payload.is_empty());
+        assert_eq!(marker.timestamp.as_micros().unwrap(), third + 1);
+
+        frames.send(picture(SOURCE, 0, 64)).await.unwrap();
+        let mut group = resumed.recv_group().await.unwrap().unwrap();
+        let mut fresh = decoder(&root.video.renditions[&first.main], MAIN);
+        assert!(decoded(&mut group, &mut fresh, MAIN, true, 64).await > third + 1);
+        drop((marker_group, group, resumed));
+        assert_eq!(opened.recv().await, Some(false));
         stop.send(true).unwrap();
     };
     let running = video.run(&mut source, control, cancelled);
@@ -424,7 +490,7 @@ async fn failed_lower_open_preserves_main_and_resize_retires_both_old_names() {
     let broadcast = route.broadcast();
     let screen = broadcast.consume();
     let (mut source, frames, mut opened) = synthetic(MAIN);
-    let (control, mut access) = Control::new();
+    let (control, mut access) = Control::new(&origin);
     let (stop, cancelled) = watch::channel(false);
     let video = Video {
         route: &route,
@@ -558,7 +624,7 @@ async fn cancelling_an_open_waits_for_the_parent_close_and_reports_failure() {
         dropped,
         close,
     };
-    let (control, access) = Control::new();
+    let (control, access) = Control::new(&origin);
     let (stop, cancelled) = watch::channel(false);
     let running = video.run(&mut source, control, cancelled);
     tokio::pin!(running);
@@ -586,7 +652,7 @@ async fn a_full_lower_queue_never_stalls_the_main_encoder_or_publishes_late_inpu
     let name = track.name().to_owned();
     let writer = encode::Publisher::new(track, catalog.reserve(), description.clone()).unwrap();
     let (feed, mut input) = watch::channel(None);
-    let (mut control, mut access) = Control::new();
+    let (mut control, mut access) = Control::new(&origin);
     let mut workers = Workers::new();
     let mut lower = Lower {
         broadcast,
@@ -597,13 +663,14 @@ async fn a_full_lower_queue_never_stalls_the_main_encoder_or_publishes_late_inpu
         feed: &feed,
         workers: &mut workers,
     };
-    let mut last = None;
+    let mut next_pts = 0;
     let mut primary = Main {
         format,
         config,
         catalog: &catalog,
         writer,
-        last: &mut last,
+        next_pts: &mut next_pts,
+        published: false,
         lower: input.clone(),
     };
     let (mut source, frames, mut opened) = synthetic(MAIN);
@@ -657,4 +724,355 @@ async fn a_full_lower_queue_never_stalls_the_main_encoder_or_publishes_late_inpu
     .unwrap();
     assert_eq!(opened.try_recv(), Ok(false));
     assert!(workers.is_empty());
+}
+
+struct Picture {
+    decoder: u64,
+    pts: u128,
+    luma: u8,
+}
+
+impl crate::nearby_quality::playback::Picture for Picture {
+    fn view(&self) -> u64 {
+        1
+    }
+    fn decoder(&self) -> u64 {
+        self.decoder
+    }
+    fn pts_us(&self) -> Option<u128> {
+        Some(self.pts)
+    }
+}
+
+impl Picture {
+    fn original(pts: u128, luma: u8) -> Self {
+        Self {
+            decoder: 1,
+            pts,
+            luma,
+        }
+    }
+}
+
+impl crate::nearby_decode::LowerPicture for Picture {
+    fn from_lower(frame: Frame, view: u64, decoder: u64, sequence: u64) -> Result<Self> {
+        assert_eq!(frame.size(), LOW);
+        assert_eq!((view, decoder), (1, 2));
+        assert!(sequence > 0);
+        Ok(Self {
+            decoder,
+            pts: frame.timestamp.as_micros()?,
+            luma: frame.surface.into_i420()?.data()[0],
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn three_direct_viewers_share_one_capture_until_the_last_lower_reader_leaves() {
+    use crate::nearby_quality::link::tests::connect;
+    use crate::nearby_quality::playback::Display;
+
+    moq_tokio::crypto::install_default();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let origin = moq_tokio::origin::spawn();
+        let (route, catalog) = publication(&origin);
+        let mut audio = original_audio(route.broadcast(), &catalog);
+        route.announce().unwrap();
+        let path = route.broadcast().info().path.as_str();
+        let (mut link, low_peer) = connect(&origin, &route, true).await;
+        let (mut other, other_peer) = connect(&origin, &route, false).await;
+        let (_original_link, high_peer) = connect(&origin, &route, false).await;
+        // The single-source test covers downscaling the original from 1440p.
+        // Keep the original at 1080p here and scale only the shared 720p stream.
+        let (mut source, frames, mut opened) = synthetic(MAIN);
+        let (control, mut access) = Control::new(&origin);
+        let (stop, cancelled) = watch::channel(false);
+        let video = Video {
+            route: &route,
+            catalog: &catalog,
+            limit: (1920, 1080),
+            main_backend: encode::Backend::Software,
+            lower_backend: encode::Backend::Software,
+        };
+        let viewers = async {
+            let first = access
+                .current
+                .wait_for(Option::is_some)
+                .await
+                .unwrap()
+                .clone()
+                .unwrap();
+            assert_eq!(opened.recv().await, Some(true));
+            assert_eq!(opened.recv().await, Some(false));
+            assert!(access.direct_output().is_none());
+            access
+                .confirmed
+                .send(Some((first.share.clone(), first.offer.clone())))
+                .unwrap();
+            let lower = access
+                .current
+                .wait_for(|c| c.as_ref().is_some_and(|c| c.track.is_some()))
+                .await
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .track
+                .clone()
+                .unwrap();
+            let output = access.direct_output().unwrap();
+            let left = low_peer.resolve(path, route.identity()).await;
+            let right = other_peer.resolve(path, route.identity()).await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            let mut high = high_peer.watch(path, route.identity(), &first.main).await;
+            let mut primary = decoder(&catalog.snapshot().video.renditions[&first.main], MAIN);
+            assert_eq!(opened.recv().await, Some(true));
+            let mut sound = other_peer
+                .watch(path, route.identity(), "sound.opus")
+                .await;
+            let mut original = other_peer.watch(path, route.identity(), &first.main).await;
+            let mut fallback = decoder(&catalog.snapshot().video.renditions[&first.main], MAIN);
+            let mut display = Display::<Picture, (u128, u8)>::default();
+            display.sync(Some(1));
+            let watch = async {
+                let low = low_peer.choose(&left).await;
+                let remaining = other_peer.choose(&right).await;
+                assert!(opened.is_empty());
+                frames.send(picture(MAIN, 8_000, 48)).await.unwrap();
+                let mut main = high.recv_group().await.unwrap().unwrap();
+                let mut same = original.recv_group().await.unwrap().unwrap();
+                let start = decoded(&mut main, &mut primary, MAIN, true, 48).await;
+                assert_eq!(
+                    decoded(&mut same, &mut fallback, MAIN, true, 48).await,
+                    start
+                );
+                display.committed(&Picture::original(start, 48));
+
+                let mut config = decode::Config::new();
+                config.backend = decode::Backend::Software;
+                let mut first_display = Display::<Picture, ()>::default();
+                first_display.sync(Some(1));
+                first_display.committed(&Picture::original(start, 48));
+                let seen = Arc::new(tokio::sync::Notify::new());
+                let first_reader = first_display.prepare(1, 2, {
+                    let seen = seen.clone();
+                    move || seen.notify_one()
+                }).unwrap();
+                let mut left_clock = crate::nearby_timing::Timeline::default();
+                let first_watch = crate::nearby_decode::Scheduled::new(first_reader, left_clock.clock())
+                    .watch(low, MAIN, &config);
+                let wake = Arc::new(tokio::sync::Notify::new());
+                let reader = display.prepare(1, 2, {
+                    let wake = wake.clone();
+                    move || wake.notify_one()
+                }).unwrap();
+                let mut right_clock = crate::nearby_timing::Timeline::default();
+                let second_watch = crate::nearby_decode::Scheduled::new(reader, right_clock.clock())
+                    .watch(remaining, MAIN, &config);
+                async fn present(clock: &mut crate::nearby_timing::Timeline, expected: u128) {
+                    clock.changed().await;
+                    clock.advance(None, |pts, _| {
+                        assert_eq!(pts.as_micros(), expected);
+                        crate::nearby_timing::Decision::Present
+                    });
+                }
+                // A join alone would also accept a read pinned to this
+                // test thread. The playback owner moves it between workers.
+                fn assert_send<T: Send>(_: &T) {}
+                assert_send(&second_watch);
+                let render = async {
+                    // Matching timestamps are not a switch. Both readers get
+                    // real decoded pictures from the same lower encoder.
+                    present(&mut left_clock, start).await;
+                    seen.notified().await;
+                    present(&mut right_clock, start).await;
+                    wake.notified().await;
+                    display.poll(None, |_, _| panic!("duplicate timestamp"));
+                    assert!(display.output().is_none());
+                    audio.write(silence(0).with_keyframe(true)).unwrap();
+                    let mut audio_group = sound.recv_group().await.unwrap().unwrap();
+                    let sample = audio_group.read_frame().await.unwrap().unwrap();
+                    assert_eq!(sample.timestamp, silence(0).timestamp);
+                    first_display.retire();
+
+                    // Original playback can advance before a newer lower frame is due.
+                    frames.send(picture(MAIN, 28_000, 86)).await.unwrap();
+                    let pts = decoded(&mut same, &mut fallback, MAIN, false, 86).await;
+                    let next = Picture::original(pts, 86);
+                    assert!(display.accepts(&next));
+                    display.committed(&next);
+                    present(&mut right_clock, start + 20_000).await;
+                    wake.notified().await;
+                    display.poll(None, |_, _| panic!("late lower picture"));
+                    assert_eq!(pts, start + 20_000);
+                    assert_eq!(decoded(&mut main, &mut primary, MAIN, false, 86).await, pts);
+
+                    frames.send(picture(MAIN, 54_321, 115)).await.unwrap();
+                    present(&mut right_clock, start + 46_321).await;
+                    wake.notified().await;
+                    display.poll(None, |frame, output| {
+                        assert!(frame.luma.abs_diff(115) <= 4);
+                        *output = Some((frame.pts, frame.luma));
+                        true
+                    });
+                    let shown = *display.output().unwrap();
+                    assert_eq!(shown.0, start + 46_321);
+                    // The handoff wakes the scheduler before the next picture arrives.
+                    right_clock.changed().await;
+                    assert!(right_clock.lower_visible());
+                    let pts = decoded(&mut same, &mut fallback, MAIN, false, 115).await;
+                    assert_eq!(pts, shown.0);
+                    assert!(!display.accepts(&Picture::original(pts, 115)));
+                    assert_eq!(
+                        decoded(&mut main, &mut primary, MAIN, false, 115).await,
+                        pts
+                    );
+
+                    // A renderer failure retires the last lower subscription
+                    // even if the capture goes static immediately afterwards.
+                    frames.send(picture(MAIN, 84_321, 142)).await.unwrap();
+                    present(&mut right_clock, start + 76_321).await;
+                    wake.notified().await;
+                    display.poll(None, |_, _| false);
+                    right_clock.changed().await;
+                    assert!(!right_clock.lower_visible());
+                    assert_eq!(display.output(), Some(&shown));
+                    assert!(!display.accepts(&Picture::original(pts, 115)));
+                    audio_group
+                };
+                let (a, b, sound) = tokio::join!(first_watch, second_watch, render);
+                a.unwrap();
+                b.unwrap();
+                (main, same, sound, start)
+            };
+            let (first_exit, last_exit, (mut main, mut same, mut sound_group, start)) = tokio::join!(
+                link.serve_choice(&output, deadline),
+                other.serve_choice(&output, deadline),
+                watch
+            );
+            first_exit.unwrap();
+            last_exit.unwrap();
+            access
+                .current
+                .wait_for(|c| c.as_ref().is_some_and(|c| c.offer != first.offer))
+                .await
+                .unwrap();
+            assert!(lower.broadcast.is_closed());
+            assert!(opened.is_empty());
+            let pts = decoded(&mut same, &mut fallback, MAIN, false, 142).await;
+            assert_eq!(pts, start + 76_321);
+            let resumed = Picture::original(pts, 142);
+            assert!(display.accepts(&resumed));
+            display.committed(&resumed);
+            assert!(display.output().is_none());
+            assert_eq!(
+                decoded(&mut main, &mut primary, MAIN, false, 142).await,
+                pts
+            );
+            audio.write(silence(20_000)).unwrap();
+            let sample = sound_group.read_frame().await.unwrap().unwrap();
+            let sample = hang::container::Frame::decode(sample.payload).unwrap();
+            assert_eq!(sample.timestamp, silence(20_000).timestamp);
+            assert_eq!(sample.payload, silence(20_000).payload);
+            frames.send(picture(MAIN, 110_000, 170)).await.unwrap();
+            assert_eq!(
+                decoded(&mut main, &mut primary, MAIN, false, 170).await - start,
+                102_000
+            );
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(video.run(&mut source, control, cancelled), viewers);
+        result.unwrap();
+        assert!(!source.active);
+    })
+    .await
+    .expect("direct dual-quality playback stalled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_preconnected_viewer_wakes_and_releases_capture_without_a_second_audio_track() {
+    use crate::nearby_quality::link::tests::{before_share, next_choice};
+
+    moq_tokio::crypto::install_default();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let origin = moq_tokio::origin::spawn();
+        let sharing = Sharing::new(&origin);
+        let (_peer, viewer) = before_share(&sharing, false).await;
+        let (route, catalog) = publication(&origin);
+        let mut audio = original_audio(route.broadcast(), &catalog);
+        route.announce().unwrap();
+        let path = route.broadcast().info().path.as_str();
+        let current = viewer.resolve(path, route.identity()).await;
+        let mut sound = viewer.watch(path, route.identity(), "sound.opus").await;
+        let media = viewer.media.consume();
+        let mut routes = media.routes();
+        let (mut source, frames, mut opened) = synthetic(SOURCE);
+        let (stop, cancelled) = watch::channel(false);
+        let video = Video {
+            route: &route,
+            catalog: &catalog,
+            limit: (1920, 1080),
+            main_backend: encode::Backend::Software,
+            lower_backend: encode::Backend::Software,
+        };
+        let viewers = async {
+            let choice = next_choice(&mut routes, &current).await;
+            assert_eq!(opened.recv().await, Some(true));
+            assert_eq!(opened.recv().await, Some(false));
+            assert!(opened.is_empty());
+            let snapshot = catalog.snapshot();
+            assert_eq!(snapshot.video.renditions.len(), 1);
+            assert_eq!(snapshot.audio.renditions.len(), 1);
+            let (name, config) = snapshot.video.renditions.iter().next().unwrap();
+            let mut primary = decoder(config, MAIN);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let mut viewing = choice.watch(&media, &current, deadline).await.unwrap();
+            assert_eq!(opened.recv().await, Some(true));
+            let mut high = viewer.watch(path, route.identity(), name).await;
+            frames.send(picture(SOURCE, 8_000, 48)).await.unwrap();
+            let mut main = high.recv_group().await.unwrap().unwrap();
+            let pts = decoded(&mut main, &mut primary, MAIN, true, 48).await;
+            let mut low = viewing.video().recv_group().await.unwrap().unwrap();
+            let packet = low.read_frame().await.unwrap().unwrap();
+            let sample = hang::container::Frame::decode(packet.payload).unwrap();
+            assert_eq!(sample.timestamp.as_micros().unwrap(), pts);
+            let config = moq_mux::codec::h264::config(&sample.payload).unwrap();
+            assert_eq!(
+                (config.coded_width, config.coded_height),
+                (Some(LOW.width), Some(LOW.height))
+            );
+            let mut decode = decode::Config::new();
+            decode.backend = decode::Backend::Software;
+            let mut fallback = decode::Decoder::new(&config, &decode).unwrap();
+            fallback
+                .decode(&sample.payload, sample.timestamp, true)
+                .unwrap();
+            let picture = fallback.receive().unwrap().unwrap();
+            assert_eq!(picture.size(), LOW);
+            assert!(picture.surface.into_i420().unwrap().data()[0].abs_diff(48) <= 4);
+            audio.write(silence(0).with_keyframe(true)).unwrap();
+            let mut group = sound.recv_group().await.unwrap().unwrap();
+            assert_eq!(
+                group.read_frame().await.unwrap().unwrap().timestamp,
+                silence(0).timestamp
+            );
+            drop(low);
+            drop(viewing);
+            let _fresh = next_choice(&mut routes, &current).await;
+            assert!(opened.is_empty());
+            drop(main);
+            drop(high);
+            assert_eq!(opened.recv().await, Some(false));
+            audio.write(silence(20_000)).unwrap();
+            assert_eq!(
+                group.read_frame().await.unwrap().unwrap().timestamp,
+                silence(20_000).timestamp
+            );
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(video.share(&mut source, sharing, cancelled), viewers);
+        result.unwrap();
+        assert!(!source.active);
+    })
+    .await
+    .expect("preconnected Nearby playback stalled");
 }

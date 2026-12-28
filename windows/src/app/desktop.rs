@@ -1414,6 +1414,7 @@ mod tests {
                 command_error: None,
                 playback_texture: None,
                 playback_identity: None,
+                lower: Default::default(),
                 playback_timestamp_us: None,
                 playback_high_water_timestamp_us: None,
                 viewport_fullscreen: false,
@@ -1452,6 +1453,9 @@ mod tests {
                     sequence,
                 },
                 timestamp_us: u128::from(sequence),
+                #[cfg(target_os = "windows")]
+                nearby: None,
+                source_timed: true,
                 width: 1,
                 height: 1,
                 display_width: 1,

@@ -7,6 +7,7 @@ use super::super::player::{LivePlayer, PlayerAction, PlayerMode, PlayerPlayback}
 use super::super::{AppSnapshot, Locale, MediaState, UserCommand};
 
 pub(in crate::app) enum WatchAction {
+    Quality(v2::WatchQuality),
     Command(UserCommand),
     Return { stop: bool },
 }
@@ -118,6 +119,7 @@ pub(in crate::app) fn show(
 
 fn player_action(action: PlayerAction, generation: u64) -> WatchAction {
     WatchAction::Command(match action {
+        PlayerAction::Quality(action) => return WatchAction::Quality(action),
         PlayerAction::StopWatching => UserCommand::StopWatching { generation },
         PlayerAction::SetVolume {
             generation,

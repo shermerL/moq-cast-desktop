@@ -61,19 +61,21 @@ pub(super) fn dial(
     peer: &PeerRecord,
     origins: SessionOrigins,
     deadline: tokio::time::Instant,
-) -> Result<moq_tokio::Connecting, DialError> {
+) -> Result<(moq_tokio::Connecting, super::transport::Reconnect), DialError> {
     let fingerprint = peer
         .fingerprint
         .as_ref()
         .ok_or(DialError::MissingFingerprint)?;
     let addrs = targets(peer)?;
 
-    let client = config(fingerprint, deadline)?
-        .init(moq_tokio::quic::Config::default())?
-        .with_reconnect(true)
-        .with_publisher(&origins.publish)
-        .with_subscriber(origins.receive);
-    Ok(client.connect(addrs))
+    Ok(
+        super::transport::Screens::new(&origins.publish, &origins.receive)?.dial(
+            config(fingerprint, deadline)?,
+            addrs,
+            &peer_path(&peer.credential),
+            origins.sharing.as_ref(),
+        )?,
+    )
 }
 
 fn config(
@@ -124,6 +126,7 @@ mod tests {
             origins,
             tokio::time::Instant::now() + super::RECONNECT_BUDGET,
         )
+        .map(|(connection, _)| connection)
     }
     use crate::session::{SessionOrigins, server};
 
@@ -147,6 +150,7 @@ mod tests {
 
     fn origins() -> SessionOrigins {
         SessionOrigins {
+            sharing: None,
             publish: moq_tokio::origin::spawn(),
             receive: moq_tokio::origin::spawn(),
         }

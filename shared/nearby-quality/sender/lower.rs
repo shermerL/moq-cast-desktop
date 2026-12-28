@@ -10,28 +10,42 @@ use moq_video::{Frame, encode};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
-use crate::nearby_quality::{LowerAction, LowerGate, Offer, PayloadReaders};
+use crate::nearby_quality::{
+    LowerAction, LowerGate, LowerOutput, LowerTrack, Offer, PayloadReaders,
+};
 
-/// Local handoff to the owner of Nearby read permissions. Only confirm an
-/// offer after verifying that *all* readers of this broadcast may read it.
-/// An unlisted track is discoverable by name and has no separate ACL.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "no production authorization adapter yet")
-)]
+/// The owner restricts the origin before confirming each offer. The screen
+/// and its optional video have independently authorized paths.
 pub(crate) struct Access {
     pub(crate) current: watch::Receiver<Option<Candidate>>,
     pub(crate) confirmed: watch::Sender<Option<(Identity, Offer)>>,
-    pub(super) payload_readers: watch::Sender<PayloadReaders>,
+    pub(super) payload_readers: Arc<watch::Sender<PayloadReaders>>,
 }
 
 impl Access {
+    /// Bind only a confirmed, materialized track. A replacement can arrive
+    /// before the old connections finish processing their withdrawals.
+    pub(crate) fn direct_output(&self) -> Option<crate::nearby_quality::link::Output> {
+        let current = self.current.borrow();
+        let candidate = current.as_ref()?;
+        let track = candidate.track.as_ref()?;
+        let approval = self.confirmed.borrow();
+        let (share, offer) = approval.as_ref()?;
+        if *share != candidate.share || *offer != candidate.offer || track.broadcast.is_closed() {
+            return None;
+        }
+        self.payload_readers
+            .send_if_modified(|readers| readers.clear_previous(offer));
+        Some(crate::nearby_quality::link::Output::new(
+            track.clone(),
+            offer.clone(),
+            self.payload_readers.clone(),
+        ))
+    }
+
     /// Confirm the first live payload reader and clear on the last exit.
     /// Never count headers, intent or bandwidth.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "no production subscription owner yet")
-    )]
+    #[cfg(test)]
     pub(crate) fn set_readers(&self, offer: Option<Offer>) -> bool {
         self.payload_readers
             .send_if_modified(|readers| readers.set(offer))
@@ -49,24 +63,26 @@ pub(crate) struct Candidate {
     pub(crate) offer: Offer,
     pub(crate) size: (u32, u32),
     /// Only supplied after confirmation. The default catalog never names it.
-    pub(crate) track: Option<String>,
+    pub(crate) track: Option<LowerTrack>,
     /// Published locally only after a real first keyframe.
     pub(crate) config: Option<hang::catalog::VideoConfig>,
 }
 
-pub(in crate::publish) struct Control {
+pub(super) struct Control {
+    origin: moq_net::origin::Producer,
     current: watch::Sender<Option<Candidate>>,
     confirmed: watch::Receiver<Option<(Identity, Offer)>>,
     payload_readers: watch::Receiver<PayloadReaders>,
 }
 
 impl Control {
-    pub(in crate::publish) fn new() -> (Self, Access) {
+    pub(super) fn new(origin: &moq_net::origin::Producer) -> (Self, Access) {
         let (current, offered) = watch::channel(None);
         let (approve, confirmed) = watch::channel(None);
         let (readers, payload_readers) = watch::channel(PayloadReaders::default());
         (
             Self {
+                origin: origin.clone(),
                 current,
                 confirmed,
                 payload_readers,
@@ -74,7 +90,7 @@ impl Control {
             Access {
                 current: offered,
                 confirmed: approve,
-                payload_readers: readers,
+                payload_readers: Arc::new(readers),
             },
         )
     }
@@ -202,6 +218,7 @@ impl Lower<'_> {
                 _ = control.current.closed() => return,
                 _ = control.confirmed.changed() => Ok(()),
                 result = self.serve(
+                    &control.origin,
                     &mut gate,
                     &mut candidate,
                     &control.current,
@@ -218,26 +235,26 @@ impl Lower<'_> {
 
     async fn serve(
         &mut self,
+        origin: &moq_net::origin::Producer,
         gate: &mut LowerGate,
         candidate: &mut Candidate,
         current: &watch::Sender<Option<Candidate>>,
         approved: &watch::Receiver<Option<(Identity, Offer)>>,
         readers: &mut watch::Receiver<PayloadReaders>,
     ) -> Result<()> {
-        let name = self.broadcast.unique_name(".avc3");
-        let request = self
-            .broadcast
-            .reserve_unlisted_track(name.clone())
-            .ok_or(moq_net::Error::Duplicate)?;
-        // Local importer metadata only. This object has no origin, route,
-        // announcement or reader. The media belongs to the original broadcast.
+        // Keep importer metadata private. Only the independently scoped
+        // video route carries media, on the original screen clock.
         let mut local = broadcast::Info::new().produce();
         let catalog = catalog::Producer::new(
             &mut local,
             catalog::Config::default().with_clock(self.clock.clone()),
         )?;
-        let track = request.accept(catalog.track_info(hang::catalog::PRIORITY.video));
-        candidate.track = Some(name);
+        let (_output, lower, track) = LowerOutput::open(
+            origin,
+            self.broadcast,
+            catalog.track_info(hang::catalog::PRIORITY.video),
+        )?;
+        candidate.track = Some(lower);
         current.send_replace(Some(candidate.clone()));
         // Metadata subscriptions can create exactly the same Live aggregate
         // as payload subscriptions, and keep it alive after the last viewer.
@@ -377,11 +394,11 @@ fn encode_frames(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::publish::nearby::{
+    use super::super::{
         Format,
         tests::{MAIN, poll_pending},
     };
+    use super::*;
 
     #[test]
     fn history_and_bounded_reads_are_not_live_viewers() {
@@ -406,12 +423,15 @@ mod tests {
     async fn unrelated_grants_track_lookups_and_metadata_only_reads_do_not_start_an_encoder() {
         let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
         let screen = origin
-            .route("screen", moq_net::origin::RouteOptions::hidden())
+            .route(
+                "moqcast.screen/test",
+                moq_net::origin::RouteOptions::hidden(),
+            )
             .unwrap();
         let other = origin
             .route("other", moq_net::origin::RouteOptions::hidden())
             .unwrap();
-        let (mut control, access) = Control::new();
+        let (mut control, access) = Control::new(&origin);
         let (feed, input) = watch::channel(None);
         let mut workers = Workers::new();
         let mut config = Format::new(MAIN, None).main((1920, 1080)).unwrap();
@@ -443,7 +463,7 @@ mod tests {
                 .send(Some((screen.identity(), candidate.offer.clone())))
                 .unwrap();
             poll_pending(run.as_mut()).await;
-            let name = access
+            let lower = access
                 .current
                 .borrow()
                 .as_ref()
@@ -451,7 +471,8 @@ mod tests {
                 .track
                 .clone()
                 .unwrap();
-            let reader = screen.broadcast().consume();
+            let name = lower.name;
+            let reader = lower.broadcast;
             let lookup = reader.track(&name).unwrap();
             poll_pending(run.as_mut()).await;
             assert!(input.borrow().is_none());

@@ -77,11 +77,11 @@ pub(super) async fn accept(
         request.reject(moq_net::SessionError::Unauthorized);
         return Err(AcceptError::Unauthorized);
     }
-    Ok(request
-        .with_publisher(&origins.publish)
-        .with_subscriber(origins.receive)
-        .ok()
-        .await?)
+    Ok(
+        super::transport::Screens::new(&origins.publish, &origins.receive)?
+            .accept(request, origins.sharing.as_ref())
+            .await?,
+    )
 }
 
 pub(super) async fn run_listener(

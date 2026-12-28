@@ -58,6 +58,7 @@ impl Watch {
         self.player.start(
             generation.value(),
             playback::WatchBroadcast {
+                nearby: None,
                 source: WatchSource::Nearby,
                 path: PATH.into(),
                 consumer: self.directory.broadcast(PATH).unwrap(),
@@ -75,6 +76,7 @@ impl Watch {
         self.player.start(
             generation.value(),
             playback::WatchBroadcast {
+                nearby: None,
                 source: WatchSource::Relay,
                 path: PATH.into(),
                 consumer: broadcast.consume(),

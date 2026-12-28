@@ -1,6 +1,7 @@
 use super::*;
 use crate::publication::screen_options;
 use crate::video_format::{ResolutionLimit, ShareVideo, VideoFormat};
+use anyhow::Context;
 use hang::catalog::{AudioCodec, AudioConfig, PRIORITY, VideoCodec, VideoConfig};
 use moq_net::Timestamp;
 use moq_video::{I420, Surface};
@@ -9,6 +10,8 @@ const MAIN: &str = "main.avc3";
 const AUDIO: &str = "sound.opus";
 
 struct Screen {
+    origin: moq_net::origin::Producer,
+    _driver: moq_net::origin::Driver,
     broadcast: broadcast::Producer,
     catalog: catalog::Producer,
     main: track::Producer,
@@ -17,7 +20,10 @@ struct Screen {
 
 impl Screen {
     fn new(width: u32, height: u32) -> Self {
-        let mut broadcast = broadcast::Info::new().produce();
+        let (origin, driver) = moq_net::origin::Producer::new(Default::default());
+        let mut info = broadcast::Info::new();
+        info.path = moq_net::Path::from_static("moqcast.screen/test");
+        let mut broadcast = info.produce();
         let mut root = hang::Catalog::default();
         let mut config = VideoConfig::new("avc3.640028".parse::<VideoCodec>().unwrap());
         config.coded_width = Some(width);
@@ -40,6 +46,8 @@ impl Screen {
             .create_track(AUDIO, catalog.track_info(PRIORITY.audio))
             .unwrap();
         Self {
+            origin,
+            _driver: driver,
             broadcast,
             catalog,
             main,
@@ -63,10 +71,10 @@ impl Screen {
         let owner = Owner {
             permit,
             readers,
-            reader: self.broadcast.consume(),
             offer: candidate.offer(),
         };
         let grant = ReadGrant {
+            origin: self.origin.clone(),
             broadcast: self.broadcast.consume(),
             offer: candidate.offer(),
             revoked,
@@ -78,7 +86,6 @@ impl Screen {
 struct Owner {
     permit: oneshot::Sender<()>,
     readers: watch::Sender<PayloadReaders>,
-    reader: broadcast::Consumer,
     offer: Offer,
 }
 
@@ -88,8 +95,9 @@ impl Owner {
     }
 
     async fn subscribe(&self, low: &LowerVideo) -> track::Subscriber {
-        let video = self
-            .reader
+        let video = low
+            .lower
+            .broadcast
             .track(low.name())
             .unwrap()
             .subscribe(None)
@@ -170,6 +178,19 @@ fn offer_checks_the_real_screen_options_and_capped_main_output() {
 }
 
 #[tokio::test]
+async fn withdrawing_the_direct_output_does_not_require_capture() {
+    let screen = Screen::new(1920, 1080);
+    let candidate = screen.candidate();
+    let (_owner, grant, _) = screen.grant(&candidate);
+    let (mut low, output) = candidate.bind_direct(grant).unwrap();
+    assert!(!low.needs_capture(false));
+    drop(output);
+    assert_eq!(low.changed().await, None);
+    low.finish().await.unwrap();
+    assert!(!screen.broadcast.consume().is_closed());
+}
+
+#[tokio::test]
 async fn access_is_explicit_and_scoped_to_one_offer() {
     let screen = Screen::new(1920, 1080);
     let (_owner, old, evidence) = screen.grant(&screen.candidate());
@@ -246,7 +267,7 @@ async fn explicit_open_ended_live_subscriptions_own_capture_even_without_main_or
     assert!(low.needs_capture(true));
     assert!(!low.needs_capture(false));
 
-    let track = screen.broadcast.consume().track(low.name()).unwrap();
+    let track = low.lower.broadcast.track(low.name()).unwrap();
     let _info = track.info().await.unwrap();
     let mut viewer = track
         .subscribe(track::Subscription::from(track::Start::Oldest))
@@ -283,7 +304,7 @@ async fn a_header_only_subscription_never_requests_capture() {
     let candidate = screen.candidate();
     let (owner, grant, evidence) = screen.grant(&candidate);
     let mut low = candidate.bind(grant, evidence).unwrap();
-    let reader = screen.broadcast.consume();
+    let reader = &low.lower.broadcast;
     let _headers = reader
         .meta(low.name())
         .unwrap()
@@ -311,8 +332,9 @@ async fn headers_cannot_keep_the_encoder_alive_after_the_last_content_reader_lea
             })
         })
         .unwrap();
-    let headers = owner
-        .reader
+    let headers = low
+        .lower
+        .broadcast
         .meta(low.name())
         .unwrap()
         .subscribe(None)
@@ -337,8 +359,9 @@ async fn rapid_rejoin_cannot_keep_the_old_capture_alive() {
     let candidate = screen.candidate();
     let (owner, grant, evidence) = screen.grant(&candidate);
     let mut low = candidate.bind(grant, evidence).unwrap();
-    let _headers = owner
-        .reader
+    let _headers = low
+        .lower
+        .broadcast
         .meta(low.name())
         .unwrap()
         .subscribe(None)
@@ -365,8 +388,9 @@ async fn content_evidence_must_stay_current_and_connected() {
         let candidate = screen.candidate();
         let (owner, grant, evidence) = screen.grant(&candidate);
         let mut low = candidate.bind(grant, evidence).unwrap();
-        let _reader = owner
-            .reader
+        let _reader = low
+            .lower
+            .broadcast
             .track(low.name())
             .unwrap()
             .subscribe(None)
