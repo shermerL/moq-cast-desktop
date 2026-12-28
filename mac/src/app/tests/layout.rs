@@ -25,6 +25,7 @@ pub(in crate::app) fn app() -> (MoqCastApp, impl FnMut() -> bool) {
         system_lifecycle: None,
         player: player::Player::default(),
         video: None,
+        lower: Default::default(),
         capture_picker: None,
         capture_permission: CapturePermission::Denied,
         picker_kind: capture_picker::Kind::default(),

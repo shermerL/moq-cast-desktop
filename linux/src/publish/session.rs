@@ -13,7 +13,7 @@ use super::source::CaptureSource;
 use tokio::sync::watch;
 
 #[cfg(target_os = "linux")]
-use super::audio;
+use super::{audio, nearby};
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -66,6 +66,8 @@ pub(crate) struct Publication {
     #[cfg(target_os = "linux")]
     route: moq_net::origin::Route,
     #[cfg(target_os = "linux")]
+    sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
+    #[cfg(target_os = "linux")]
     bandwidth: Option<crate::relay::PublishBandwidth>,
     #[cfg(target_os = "linux")]
     monitor: Option<moq_tokio::connection::Monitor>,
@@ -100,6 +102,7 @@ impl Publication {
             route.announce()?;
             Ok(Self {
                 route,
+                sharing: target.sharing.clone(),
                 catalog,
                 bandwidth: target.video_bandwidth(options.video.format),
                 monitor: target.monitor(),
@@ -120,6 +123,13 @@ impl Publication {
             );
             anyhow::bail!("screen sharing is available only on Linux")
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn take_sharing(&mut self) -> Option<crate::nearby_quality::link::sharing::Sharing> {
+        self.sharing.take().filter(|_| {
+            self.monitor.is_none() && nearby::eligible(self.video, self.bandwidth.is_none())
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -170,6 +180,24 @@ impl Publication {
             let mut capture = moq_video::capture::Config::default();
             capture.source = source;
             capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
+            if let Some(sharing) = self.take_sharing() {
+                let mut primary = tracks.video;
+                payload::bind_video(&mut primary, &self.catalog);
+                let video = nearby::run(
+                    &self.route,
+                    &self.catalog,
+                    capture,
+                    moq_video::encode::Backend::Auto,
+                    sharing,
+                    cancelled,
+                );
+                let video = local_video::run(video, &self.catalog, ready);
+                self.run_tracks(video, tracks.audio, None, audio_failed)
+                    .await?;
+                drop(primary);
+                self.catalog.finish()?;
+                return Ok(());
+            }
             let cleanup = moq_video::capture::cleanup::Owner::default();
             capture.cleanup = Some(cleanup.handle());
 
@@ -269,6 +297,45 @@ impl Drop for Publication {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn optional_video_is_explicit_and_limited_to_fixed_rate_nearby_h264() {
+        use crate::relay::{NearbyPeers, PublishBandwidth, PublishTarget};
+        use crate::video_format::{ResolutionLimit, VideoFormat};
+
+        let (origin, _driver) = moq_net::origin::Producer::new(Default::default());
+        let target = PublishTarget::nearby(origin.clone(), NearbyPeers::empty());
+        let mut share = Publication::prepare(
+            &target,
+            "screen",
+            Options {
+                source: CaptureSource::PortalWindow,
+                system_audio: true,
+                video: Default::default(),
+            },
+        )
+        .unwrap();
+        let sharing = crate::nearby_quality::link::sharing::Sharing::new(&origin);
+        assert!(share.take_sharing().is_none());
+        share.sharing = Some(sharing.clone());
+        share.bandwidth = Some(PublishBandwidth::nearby_for_test(NearbyPeers::empty()));
+        assert!(share.take_sharing().is_none());
+        share.bandwidth = None;
+        share.sharing = Some(sharing.clone());
+        share.video.format = VideoFormat::H265;
+        assert!(share.take_sharing().is_none());
+        share.video.format = VideoFormat::H264;
+        share.sharing = Some(sharing.clone());
+        share.video.limit = ResolutionLimit::P720;
+        assert!(share.take_sharing().is_none());
+        share.sharing = Some(sharing);
+        share.video.limit = ResolutionLimit::P1080;
+        assert!(share.take_sharing().is_some());
+        assert!(share.take_sharing().is_none());
+        assert!(share.system_audio);
+        assert_eq!(share.source, CaptureSource::PortalWindow);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

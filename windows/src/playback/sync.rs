@@ -1,5 +1,6 @@
 //! Estimated audio position and bounded video presentation. No device-clock claims.
 
+use crate::nearby_timing::{Decision, Timeline};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -196,6 +197,7 @@ pub(super) struct Stats {
 }
 
 pub(super) struct VideoScheduler<T> {
+    pub(super) lower: Timeline,
     queue: VecDeque<Queued<T>>,
     last_presented: Option<Duration>,
     stats: Stats,
@@ -204,6 +206,7 @@ pub(super) struct VideoScheduler<T> {
 impl<T> Default for VideoScheduler<T> {
     fn default() -> Self {
         Self {
+            lower: Timeline::default(),
             queue: VecDeque::new(),
             last_presented: None,
             stats: Stats::default(),
@@ -217,6 +220,18 @@ pub(super) struct Advance<T> {
     pub(super) audio_master: bool,
     pub(super) delta_us: Option<i128>,
     pub(super) late_drops: u64,
+}
+
+fn video_deadline(
+    pts: Duration,
+    received: Instant,
+    audio: Duration,
+    anchor: AudioAnchor,
+    now: Instant,
+) -> Instant {
+    let limit = (received + MAX_VIDEO_RESIDENCE).min(anchor.expires());
+    let delay = pts.saturating_sub(audio.saturating_add(VIDEO_EARLY_TOLERANCE));
+    now + delay.min(limit.saturating_duration_since(now))
 }
 
 impl<T> VideoScheduler<T> {
@@ -242,7 +257,12 @@ impl<T> VideoScheduler<T> {
         self.stats.peak_queue = self.stats.peak_queue.max(self.queue.len());
     }
 
+    pub(super) fn discard_original(&mut self) {
+        self.queue.clear();
+    }
+
     pub(super) fn reset(&mut self) {
+        self.lower = Timeline::default();
         self.queue.clear();
         self.last_presented = None;
         self.stats.resets += 1;
@@ -286,14 +306,24 @@ impl<T> VideoScheduler<T> {
             self.stats.selected += 1;
         }
         let deadline = self.queue.front().and_then(|next| {
-            audio.zip(anchor).map(|(audio, anchor)| {
-                let limit = (next.inserted + MAX_VIDEO_RESIDENCE).min(anchor.expires());
-                let wait = next
-                    .pts
-                    .saturating_sub(audio.saturating_add(VIDEO_EARLY_TOLERANCE))
-                    .min(limit.saturating_duration_since(now));
-                now + wait
-            })
+            audio
+                .zip(anchor)
+                .map(|(audio, anchor)| video_deadline(next.pts, next.inserted, audio, anchor, now))
+        });
+        let deadline = self.lower.advance(deadline, |pts, received| {
+            if now.saturating_duration_since(received) >= MAX_VIDEO_RESIDENCE {
+                return Decision::Skip;
+            }
+            let Some((audio, anchor)) = audio.zip(anchor) else {
+                return Decision::Present;
+            };
+            if audio.saturating_sub(pts) > VIDEO_LATE_LIMIT {
+                return Decision::Skip;
+            }
+            if pts <= audio.saturating_add(VIDEO_EARLY_TOLERANCE) {
+                return Decision::Present;
+            }
+            Decision::Wait(video_deadline(pts, received, audio, anchor, now))
         });
         Advance {
             frame: due.map(|frame| frame.value),
@@ -315,6 +345,46 @@ mod tests {
 
     fn clock(now: Instant) -> Option<AudioAnchor> {
         AudioAnchor::new(ms(1_100), ms(100), now)
+    }
+
+    #[tokio::test]
+    async fn nearby_waits_on_the_original_clock_without_delaying_primary_video() {
+        let wall = Instant::now();
+        let mut video = VideoScheduler::default();
+        let lower = video.lower.clock();
+        video.push(ms(1_010), 1, wall);
+        let audio = clock(wall);
+        let (sent, mut shown) = tokio::sync::oneshot::channel();
+        let read = lower.schedule(ms(1_040), move || sent.send(()).unwrap());
+        let play = async {
+            video.lower.changed().await;
+            assert_eq!(video.advance(audio, wall).deadline, Some(wall + ms(8)));
+            let first = video.advance(audio, wall + ms(10));
+            assert_eq!(first.frame, Some(1));
+            assert_eq!(first.deadline, Some(wall + ms(38)));
+            assert!(shown.try_recv().is_err());
+            let next = video.advance(audio, wall + ms(40));
+            assert!(next.frame.is_none());
+            assert!(next.deadline.is_none());
+            assert_eq!(shown.try_recv(), Ok(()));
+        };
+        tokio::join!(read, play);
+        video.reset();
+        lower.closed().await;
+    }
+
+    #[tokio::test]
+    async fn late_nearby_picture_does_not_pollute_primary_stats() {
+        let wall = Instant::now();
+        let mut video = VideoScheduler::<()>::default();
+        let lower = video.lower.clock();
+        let read = lower.schedule(ms(899), || panic!("late frame presented"));
+        let play = async {
+            video.lower.changed().await;
+            assert!(video.advance(clock(wall), wall).deadline.is_none());
+            assert_eq!(video.take_stats().late, 0);
+        };
+        tokio::join!(read, play);
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::nearby_quality::{link::sharing::Sharing, transport::Screens};
 use moq_tokio::server::Request;
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -253,7 +254,15 @@ impl Drop for Display {
 
 /// A conventional mesh peer is bidirectional. An invitation only permits
 /// receiving this listener's own screen, never publishing into its origin.
-pub(crate) struct Admitted(Request);
+pub(crate) struct Admitted {
+    request: Request,
+    mesh: Option<Box<MeshAccess>>,
+}
+
+struct MeshAccess {
+    screens: Screens,
+    sharing: Option<Sharing>,
+}
 
 impl Admitted {
     pub(crate) fn new(
@@ -262,25 +271,42 @@ impl Admitted {
         listener: Option<&Listener>,
         publish: &moq_net::origin::Producer,
         receive: &moq_net::origin::Producer,
+        sharing: Option<&Sharing>,
     ) -> Option<Self> {
         if mesh_peer {
-            return Some(Self(
-                request
-                    .with_publisher(publish)
-                    .with_subscriber(receive.clone()),
-            ));
+            let Ok(screens) = Screens::new(publish, receive) else {
+                request.reject(moq_net::SessionError::Unauthorized);
+                return None;
+            };
+            return Some(Self {
+                request,
+                mesh: Some(Box::new(MeshAccess {
+                    screens,
+                    sharing: sharing.cloned(),
+                })),
+            });
         }
         if let Some(prefixes) = listener.and_then(|l| l.redeem(&request))
             && let Ok(screen) = publish.consume().scope("", &prefixes)
         {
-            return Some(Self(request.with_publisher(screen).without_subscriber()));
+            return Some(Self {
+                request: request.with_publisher(screen).without_subscriber(),
+                mesh: None,
+            });
         }
         request.reject(moq_net::SessionError::Unauthorized);
         None
     }
 
     pub(crate) async fn accept(self) -> Result<moq_net::Session, moq_tokio::Error> {
-        self.0.ok().await
+        match self.mesh {
+            Some(mesh) => {
+                mesh.screens
+                    .accept(self.request, mesh.sharing.as_ref())
+                    .await
+            }
+            None => self.request.ok().await,
+        }
     }
 }
 

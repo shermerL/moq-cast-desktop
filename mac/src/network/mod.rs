@@ -1,6 +1,8 @@
 //! Nearby discovery and direct-only MoQ session ownership.
 
 pub(crate) mod discovery;
+#[path = "../../../shared/nearby-quality/redial.rs"]
+mod redial;
 pub(crate) mod security;
 pub(crate) mod session;
 
@@ -118,6 +120,7 @@ pub(crate) struct Services {
     pending: VecDeque<Event>,
     next_ordinal: u64,
     connecting: Option<PendingConnection>,
+    redials: redial::Redials,
 }
 
 impl Services {
@@ -160,6 +163,7 @@ impl Services {
             pending: VecDeque::new(),
             next_ordinal: 0,
             connecting: None,
+            redials: Default::default(),
         })
     }
 
@@ -180,6 +184,7 @@ impl Services {
             let input = tokio::select! {
                 event = self.discovery.recv_with_txt(), if self.discovery_active => Input::Discovery(event),
                 event = self.sessions.recv(), if self.sessions_active => Input::Session(event),
+                (id, generation) = self.redials.next(), if self.discovery_active => Input::Redial(id, generation),
                 event = self.remote.recv(), if self.remote_active => Input::Remote(event),
                 else => return None,
             };
@@ -203,6 +208,14 @@ impl Services {
         self.discovery.id()
     }
 
+    pub(crate) fn receive_origin(&self) -> moq_net::origin::Consumer {
+        self.sessions.receive_origin().consume()
+    }
+
+    pub(crate) fn sharing(&self) -> Option<crate::nearby_quality::link::sharing::Sharing> {
+        self.sessions.sharing()
+    }
+
     pub(crate) fn publish_origin(&self) -> moq_net::origin::Producer {
         self.sessions.publish_origin()
     }
@@ -224,6 +237,22 @@ impl Services {
                     status.capabilities = None;
                 }
                 self.pending.push_back(Event::DiscoveryStopped);
+            }
+            Input::Redial(id, generation) => {
+                if let Some(status) = self.peers.get(&id)
+                    && status.discovered
+                    && status.role == DialRole::Active
+                    && status.session == PeerSession::Disconnected
+                    && status.transport_generation == Some(generation)
+                    && let Some(record) = self.registry.get(&id)
+                    && let Some(previous) = self.sessions.redial_record(&id, generation)
+                    && previous.same_advertisement(record)
+                {
+                    self.connecting = Some(PendingConnection {
+                        record: record.clone(),
+                        status: status.clone(),
+                    });
+                }
             }
             Input::Session(Some(SessionEvent::Transport(update))) => {
                 self.transport(update);
@@ -301,6 +330,7 @@ impl Services {
             // Lost removes the discovery record, but an attributed dial can survive it.
             || (update == PeerUpdate::Added && self.sessions.replaces_listener(&record))
         {
+            self.redials.cancel(&id);
             self.connecting = Some(PendingConnection { record, status });
             return;
         }
@@ -310,6 +340,7 @@ impl Services {
     }
 
     fn lost(&mut self, id: &str) {
+        self.redials.cancel(id);
         if !self.registry.lost(id) {
             return;
         }
@@ -335,6 +366,15 @@ impl Services {
                 };
                 if status.transport_generation != Some(update.state.generation()) {
                     return;
+                }
+                let generation = update.state.generation();
+                if self.discovery_active
+                    && status.discovered
+                    && status.role == DialRole::Active
+                    && status.session == PeerSession::Connected
+                    && self.sessions.redial_record(&id, generation).is_some()
+                {
+                    self.redials.schedule(&id, generation);
                 }
                 status.bandwidth = update.bandwidth;
                 status.session = map_phase(update.state.phase());
@@ -371,6 +411,7 @@ impl Services {
 }
 
 enum Input {
+    Redial(String, u64),
     Discovery(Option<(mdns::Event, mdns::TxtSnapshot)>),
     Session(Option<SessionEvent>),
     Remote(Option<remote::Update>),

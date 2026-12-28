@@ -32,6 +32,9 @@ use crate::{
     },
 };
 
+#[path = "../../shared/nearby-quality/redial.rs"]
+mod redial;
+
 const COMMAND_CAPACITY: usize = 32;
 const MEDIA_EVENT_CAPACITY: usize = 4;
 const VIEW_EVENT_CAPACITY: usize = 8;
@@ -497,6 +500,7 @@ impl ViewOwner {
         source: WatchSource,
         path: String,
         broadcast: moq_net::broadcast::Consumer,
+        nearby: Option<moq_net::origin::Consumer>,
         monitor: Option<moq_tokio::connection::Monitor>,
         events: mpsc::Sender<ViewEvent>,
         frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
@@ -512,7 +516,8 @@ impl ViewOwner {
                 source,
                 &self.stats,
                 monitor,
-            ),
+            )
+            .with_nearby(nearby),
             path,
             broadcast,
             events,
@@ -785,6 +790,7 @@ struct LanServices {
     generation: u64,
     discovery: mdns::Discovery,
     registry: PeerRegistry,
+    redials: redial::Redials,
     sessions: SessionFoundation,
     remote: RemoteDirectory,
 }
@@ -926,6 +932,11 @@ impl ServiceOwner {
 }
 
 enum RuntimeInput {
+    Redial {
+        generation: u64,
+        id: String,
+        connection: u64,
+    },
     Relay(relay::Update),
     Started {
         generation: u64,
@@ -976,6 +987,7 @@ async fn run(
                 command = commands.recv() => RuntimeInput::Command(command),
                 update = relay.next(&mut snapshot.relay) => RuntimeInput::Relay(update),
                 event = services.discovery.recv_with_txt() => RuntimeInput::Discovery { generation, event },
+                (id, connection) = services.redials.next() => RuntimeInput::Redial { generation, id, connection },
                 update = services.sessions.recv() => RuntimeInput::Session { generation, update },
                 update = services.remote.recv() => RuntimeInput::Remote { generation, update },
                 event = media_recv.recv() => RuntimeInput::Media(event),
@@ -1088,6 +1100,7 @@ async fn run(
                             let _ = snapshots.send(snapshot.clone());
                             continue;
                         }
+                        services.redials.cancel(&raw_id);
                         if should_dial {
                             auto_connect(&peer, &mut snapshot, &mut services.sessions).await;
                         } else if let Some(update) = services.sessions.disconnect(&raw_id).await {
@@ -1095,6 +1108,7 @@ async fn run(
                         }
                     }
                     mdns::Event::Lost(raw_id) => {
+                        services.redials.cancel(&raw_id);
                         snapshot.apply_registry(services.registry.lost(&raw_id));
                         tracing::debug!(
                             generation,
@@ -1105,6 +1119,25 @@ async fn run(
                         );
                     }
                     _ => {}
+                }
+            }
+            RuntimeInput::Redial {
+                generation,
+                id,
+                connection,
+            } => {
+                if !service_owner.lifecycle.accepts(generation) {
+                    continue;
+                }
+                let services = service_owner.services.as_mut().expect("active discovery");
+                let key = sanitize_identity(&id);
+                if let Some(record) = services.sessions.redial_record(&id, connection).cloned()
+                    && snapshot.peers.get(&key).is_some_and(|peer| {
+                        peer.transport.generation == connection
+                            && peer.transport.phase == TransportPhaseView::Disconnected
+                    })
+                {
+                    connect_record(&id, &record, &mut snapshot, &mut services.sessions).await;
                 }
             }
             RuntimeInput::Session { generation, update } => {
@@ -1132,6 +1165,24 @@ async fn run(
                     let _ = snapshots.send(snapshot.clone());
                     continue;
                 };
+                let services = service_owner.services.as_mut().expect("active discovery");
+                if let SessionSubject::Peer(id) = &update.subject
+                    && services
+                        .sessions
+                        .redial_record(id, update.state.generation())
+                        .is_some()
+                    && snapshot
+                        .peers
+                        .get(&sanitize_identity(id))
+                        .is_some_and(|peer| {
+                            peer.present
+                                && peer.should_dial
+                                && peer.transport.phase == TransportPhaseView::Connected
+                                && peer.transport.generation == update.state.generation()
+                        })
+                {
+                    services.redials.schedule(id, update.state.generation());
+                }
                 apply_session_update(&mut snapshot, update);
             }
             RuntimeInput::Media(event) => match event {
@@ -1271,6 +1322,7 @@ async fn start_services(
         generation,
         discovery,
         registry,
+        redials: Default::default(),
         sessions,
         remote,
     })
@@ -1529,7 +1581,8 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                     &relay::PublishTarget::nearby(
                         active.sessions.publish_origin().clone(),
                         active.sessions.publish_allocators(),
-                    ),
+                    )
+                    .with_sharing(active.sessions.sharing()),
                     PublicationRequest {
                         path,
                         system_audio,
@@ -1572,7 +1625,7 @@ async fn handle_command(command: RuntimeCommand, context: RuntimeContext<'_>) ->
                 return false;
             }
             if let Some(active) = services.services.as_ref() {
-                start_view(path, snapshot, &active.remote, view, view_events, playback);
+                start_view(path, snapshot, active, view, view_events, playback);
             } else {
                 snapshot.last_error = Some("Start LAN discovery before watching.");
             }
@@ -1652,6 +1705,7 @@ async fn handle_relay_update(
                         WatchSource::Relay,
                         s.path.clone(),
                         broadcast,
+                        None,
                         relay.monitor(),
                         view_events.clone(),
                         playback.clone(),
@@ -1855,6 +1909,7 @@ async fn start_publication(
         .configure(
             &selected,
             policy,
+            target.sharing.clone(),
             target.video_bandwidth(video.format),
             target.monitor(),
         )
@@ -1905,7 +1960,7 @@ async fn start_publication(
 fn start_view(
     path: String,
     snapshot: &mut RuntimeSnapshot,
-    remote: &RemoteDirectory,
+    active: &LanServices,
     view: &mut ViewOwner,
     events: &mpsc::Sender<ViewEvent>,
     playback: &watch::Sender<Option<Arc<PlaybackFrame>>>,
@@ -1930,7 +1985,7 @@ fn start_view(
         snapshot.last_error = Some("The selected remote screen is no longer available.");
         return;
     }
-    let Some(broadcast) = remote.broadcast(&path) else {
+    let Some(broadcast) = active.remote.broadcast(&path) else {
         snapshot.last_error = Some("The selected remote screen is no longer available.");
         return;
     };
@@ -1951,6 +2006,7 @@ fn start_view(
         WatchSource::Nearby,
         path,
         broadcast,
+        Some(active.sessions.receive_origin().consume()),
         None,
         events.clone(),
         playback.clone(),
@@ -1962,15 +2018,24 @@ async fn auto_connect(
     snapshot: &mut RuntimeSnapshot,
     sessions: &mut SessionFoundation,
 ) {
-    let key = sanitize_identity(&peer.id);
     let record = crate::session::PeerRecord::from(peer);
     if let Some(update) = sessions.retire_replaced(&peer.id, &record).await {
         apply_session_update(snapshot, update);
     }
+    connect_record(&peer.id, &record, snapshot, sessions).await;
+}
+
+async fn connect_record(
+    id: &str,
+    record: &crate::session::PeerRecord,
+    snapshot: &mut RuntimeSnapshot,
+    sessions: &mut SessionFoundation,
+) {
+    let key = sanitize_identity(id);
     let Some(generation) = snapshot.begin_auto_connect(&key) else {
         return;
     };
-    match sessions.connect_record(&peer.id, &record).await {
+    match sessions.connect_record(id, record).await {
         Ok(update) => apply_session_update(snapshot, update),
         Err(_) => snapshot.apply_transport(
             &key,
@@ -2550,6 +2615,9 @@ mod tests {
                 sequence: 1,
             },
             timestamp_us: 0,
+            #[cfg(target_os = "windows")]
+            nearby: None,
+            source_timed: false,
             width: 1,
             height: 1,
             display_width: 1,

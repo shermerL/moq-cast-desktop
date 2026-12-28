@@ -506,6 +506,7 @@ impl PublishResources {
 }
 
 struct Origins {
+    sharing: Option<crate::nearby_quality::link::sharing::Sharing>,
     publish: moq_net::origin::Producer,
     receive: moq_net::origin::Producer,
     drivers: JoinSet<()>,
@@ -525,6 +526,7 @@ impl Origins {
         });
         let announcements = watch_announcements(receive.clone(), events);
         Self {
+            sharing: crate::nearby_quality::link::sharing::Sharing::enabled(&publish),
             publish,
             receive,
             drivers,
@@ -1157,7 +1159,13 @@ impl Supervisor {
         let dial = if tokio::time::Instant::now() >= deadline {
             Err("peer connection setup budget exhausted".to_owned())
         } else {
-            peer::dial(&record, &publish_origin, receive_origin).map_err(|error| error.to_string())
+            peer::dial_with_sharing(
+                &record,
+                &publish_origin,
+                receive_origin,
+                origins.sharing.as_ref(),
+            )
+            .map_err(|error| error.to_string())
         };
         peer_resources.connecting = dial.as_ref().ok().cloned().map(|connection| PendingDial {
             connection,
@@ -1225,7 +1233,8 @@ impl Supervisor {
                     relay::PublishTarget::nearby(
                         origins.publish.clone(),
                         self.mesh.allocators.subscribe(),
-                    ),
+                    )
+                    .with_sharing(origins.sharing.clone()),
                     crate::screen_path::for_peer(peer),
                 )
             });
@@ -1360,7 +1369,12 @@ impl Supervisor {
         monitor: Option<moq_tokio::connection::Monitor>,
     ) -> LoopAction {
         let generation = self.state.view_generation;
-        let session = WatchSession::with_monitor(generation, source, &self.stats, monitor);
+        let session = WatchSession::with_monitor(generation, source, &self.stats, monitor)
+            .with_nearby(
+                self.origins
+                    .as_ref()
+                    .map(|origins| origins.receive.consume()),
+            );
         let Some(broadcast) = broadcast else {
             session.media.finish(true);
             self.state
@@ -1553,6 +1567,7 @@ impl Supervisor {
             services.invites.as_ref(),
             &origins.publish,
             &origins.receive,
+            origins.sharing.as_ref(),
         ) else {
             tracing::warn!(stage = "auth", "rejecting unauthorized inbound peer");
             return LoopAction::Unchanged;

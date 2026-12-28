@@ -1,6 +1,24 @@
 //! Native UI shell and user-facing state.
 mod command;
 mod desktop;
+#[cfg(any(target_os = "linux", test))]
+use crate::nearby_quality::playback as nearby_playback;
+#[cfg(not(any(target_os = "linux", test)))]
+#[path = "../../../shared/nearby-playback.rs"]
+pub(crate) mod nearby_playback;
+
+impl nearby_playback::Picture for crate::runtime::PlaybackFrame {
+    fn view(&self) -> u64 {
+        self.identity.view_generation
+    }
+    fn decoder(&self) -> u64 {
+        self.identity.decoder_generation
+    }
+    fn pts_us(&self) -> Option<u128> {
+        self.timestamp_us
+    }
+}
+
 mod device;
 mod diagnostics;
 #[cfg(target_os = "linux")]
@@ -75,6 +93,10 @@ pub struct MoqCastApp {
     command_error: Option<String>,
     playback_texture: Option<egui::TextureHandle>,
     playback_identity: Option<PlaybackFrameIdentity>,
+    lower: nearby_playback::Display<
+        crate::runtime::PlaybackFrame,
+        (egui::TextureHandle, PlaybackFrameIdentity),
+    >,
     player: player::LivePlayer,
 }
 impl MoqCastApp {
@@ -136,6 +158,7 @@ impl MoqCastApp {
             command_error: None,
             playback_texture: None,
             playback_identity: None,
+            lower: Default::default(),
             player: player::LivePlayer::default(),
         })
     }
@@ -181,8 +204,32 @@ impl MoqCastApp {
                 .stats
                 .report_render_state(snapshot.view_generation, render_state);
         }
+        self.lower
+            .sync((accepts_frames && frame.is_some()).then_some(snapshot.view_generation));
+        self.lower.poll(frame, |frame, output| {
+            let pixels = frame
+                .width
+                .checked_mul(frame.height)
+                .and_then(|n| n.checked_mul(4));
+            if pixels != Some(frame.rgba.len()) || frame.rgba.is_empty() {
+                return false;
+            }
+            let image =
+                egui::ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba);
+            if let Some((texture, identity)) = output {
+                texture.set(image, egui::TextureOptions::LINEAR);
+                *identity = frame.identity;
+            } else {
+                *output = Some((
+                    context.load_texture("nearby-lower", image, egui::TextureOptions::LINEAR),
+                    frame.identity,
+                ));
+            }
+            true
+        });
         if accepts_frames
             && let Some(frame) = frame
+            && self.lower.accepts(frame)
             && frame
                 .identity
                 .is_new_for(snapshot.view_generation, self.playback_identity)
@@ -199,6 +246,7 @@ impl MoqCastApp {
                 ));
             }
             self.playback_identity = Some(frame.identity);
+            self.lower.committed(frame);
             self.runtime.stats.accepted(
                 frame.identity.view_generation,
                 frame.identity.decoder_generation,
@@ -217,12 +265,32 @@ impl MoqCastApp {
     }
 
     fn watch(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
+        #[cfg(target_os = "linux")]
+        let picture = self.runtime.playback_frame();
+        #[cfg(target_os = "linux")]
+        let choices = picture
+            .as_ref()
+            .filter(|f| f.identity.view_generation == snapshot.view_generation)
+            .and_then(|f| f.nearby.as_ref());
+        #[cfg(target_os = "linux")]
+        self.player.chrome.set_quality(
+            snapshot.view_generation,
+            crate::nearby_controls::action(choices, &self.lower, snapshot.view_generation),
+        );
         match pages::watch::show(
             ui,
             self.locale,
             snapshot,
-            playback_frame_sample(self.playback_identity),
-            self.playback_texture.as_ref(),
+            playback_frame_sample(
+                self.lower
+                    .output()
+                    .map(|(_, id)| *id)
+                    .or(self.playback_identity),
+            ),
+            self.lower
+                .output()
+                .map(|(texture, _)| texture)
+                .or(self.playback_texture.as_ref()),
             &self.runtime.stats,
             &mut self.player,
         ) {
@@ -232,6 +300,21 @@ impl MoqCastApp {
                 self.send(UserCommand::Relay(crate::relay::Command::Stop(
                     snapshot.route.clone(),
                 )))
+            }
+            Some(pages::watch::WatchAction::Quality(requested)) => {
+                #[cfg(target_os = "linux")]
+                {
+                    let context = ui.ctx().clone();
+                    crate::nearby_controls::apply(
+                        choices,
+                        &mut self.lower,
+                        snapshot.view_generation,
+                        requested,
+                        move || context.request_repaint(),
+                    );
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = requested;
             }
             Some(pages::watch::WatchAction::Command(command)) => self.send(command),
             Some(pages::watch::WatchAction::Return { stop }) => {

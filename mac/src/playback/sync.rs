@@ -1,5 +1,6 @@
 //! Media clock ownership and bounded raw-video scheduling.
 
+use crate::nearby_timing::{Decision, Timeline};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -159,6 +160,7 @@ pub(super) enum ClockSource {
 }
 
 pub(super) struct VideoScheduler<T> {
+    pub(super) lower: Timeline,
     queue: VecDeque<Scheduled<T>>,
     fallback: Option<Clock>,
     source: Option<ClockSource>,
@@ -181,6 +183,7 @@ pub(super) struct VideoPush<T> {
 impl<T> Default for VideoScheduler<T> {
     fn default() -> Self {
         Self {
+            lower: Timeline::default(),
             queue: VecDeque::with_capacity(MAX_VIDEO_FRAMES),
             fallback: None,
             source: None,
@@ -246,7 +249,12 @@ impl<T> VideoScheduler<T> {
         true
     }
 
+    pub(super) fn discard_original(&mut self) {
+        self.queue.clear();
+    }
+
     pub(super) fn reset(&mut self) {
+        self.lower = Timeline::default();
         self.queue.clear();
         self.fallback = None;
         self.source = None;
@@ -295,6 +303,24 @@ impl<T> VideoScheduler<T> {
             }
             _ => None,
         };
+        let lower_visible = self.lower.lower_visible();
+        let deadline = self.lower.advance(deadline, |pts, _| {
+            let Some(now) = now else {
+                // If audio disappears while the original reader is parked,
+                // only a lower picture can restart the video-only clock.
+                if lower_visible {
+                    self.fallback = Some(Clock::new(pts, wall));
+                    return Decision::Present;
+                }
+                return Decision::Skip;
+            };
+            if pts <= now.saturating_add(VIDEO_EARLY_TOLERANCE) {
+                Decision::Present
+            } else {
+                wall.checked_add(pts - now)
+                    .map_or(Decision::Skip, Decision::Wait)
+            }
+        });
         VideoAdvance {
             due,
             deadline,
@@ -310,6 +336,33 @@ mod tests {
 
     fn at(micros: u64) -> Duration {
         Duration::from_micros(micros)
+    }
+
+    #[tokio::test]
+    async fn nearby_waits_on_the_original_clock_without_delaying_primary_video() {
+        let ms = Duration::from_millis;
+        let wall = Instant::now();
+        let mut video = VideoScheduler::default();
+        let lower = video.lower.clock();
+        assert!(video.push(ms(1_010), 1, wall, AV_FALLBACK_CEILING).accepted);
+        let audio = Some(Clock::new(ms(1_000), wall));
+        let (sent, mut shown) = tokio::sync::oneshot::channel();
+        let read = lower.schedule(ms(1_040), move || sent.send(()).unwrap());
+        let play = async {
+            video.lower.changed().await;
+            assert_eq!(video.advance(audio, wall).deadline, Some(wall + ms(10)));
+            let first = video.advance(audio, wall + ms(10));
+            assert_eq!(first.due, Some(1));
+            assert_eq!(first.deadline, Some(wall + ms(40)));
+            assert!(shown.try_recv().is_err());
+            let next = video.advance(audio, wall + ms(40));
+            assert!(next.due.is_none());
+            assert!(next.deadline.is_none());
+            assert_eq!(shown.try_recv(), Ok(()));
+        };
+        tokio::join!(read, play);
+        video.reset();
+        lower.closed().await;
     }
 
     #[test]

@@ -84,7 +84,14 @@ fn admit(
     origins: &SessionOrigins,
 ) -> Option<crate::nearby_invite::Admitted> {
     let mesh = authorized(request.path(), credential);
-    crate::nearby_invite::Admitted::new(request, mesh, invites, &origins.publish, &origins.receive)
+    crate::nearby_invite::Admitted::new(
+        request,
+        mesh,
+        invites,
+        &origins.publish,
+        &origins.receive,
+        origins.sharing.as_ref(),
+    )
 }
 
 async fn accept_admitted(

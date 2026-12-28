@@ -107,6 +107,7 @@ impl PlayerMode<'_> {
 }
 
 pub(super) enum PlayerAction {
+    Quality(v2::WatchQuality),
     StopWatching,
     SetVolume { generation: u64, percent: u8 },
 }
@@ -115,7 +116,7 @@ pub(super) enum PlayerAction {
 pub(super) struct LivePlayer {
     pub(super) developer_mode: bool,
     fullscreen: FullscreenState,
-    chrome: v2::WatchChrome,
+    pub(super) chrome: v2::WatchChrome,
 }
 
 impl LivePlayer {
@@ -198,6 +199,7 @@ impl LivePlayer {
                 snapshot,
             )
             .map(|cmd| match cmd {
+                v2::WatchCommand::Quality(action) => PlayerAction::Quality(action),
                 v2::WatchCommand::Stop => PlayerAction::StopWatching,
                 v2::WatchCommand::Volume {
                     generation,

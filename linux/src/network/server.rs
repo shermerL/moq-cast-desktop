@@ -30,9 +30,10 @@ pub(crate) fn admit(
     invites: Option<&crate::nearby_invite::Listener>,
     publish: &moq_net::origin::Producer,
     receive: &moq_net::origin::Producer,
+    sharing: Option<&crate::nearby_quality::link::sharing::Sharing>,
 ) -> Option<crate::nearby_invite::Admitted> {
     let mesh = authorized(request.path(), credential);
-    crate::nearby_invite::Admitted::new(request, mesh, invites, publish, receive)
+    crate::nearby_invite::Admitted::new(request, mesh, invites, publish, receive, sharing)
 }
 
 #[cfg(test)]
@@ -42,7 +43,14 @@ pub(crate) async fn accept(
     publish_origin: &moq_net::origin::Producer,
     receive_origin: moq_net::origin::Producer,
 ) -> Result<moq_net::Session, AcceptError> {
-    let request = admit(request, credential, None, publish_origin, &receive_origin)
-        .ok_or(AcceptError::Unauthorized)?;
+    let request = admit(
+        request,
+        credential,
+        None,
+        publish_origin,
+        &receive_origin,
+        None,
+    )
+    .ok_or(AcceptError::Unauthorized)?;
     Ok(request.accept().await?)
 }

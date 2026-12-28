@@ -3260,4 +3260,4 @@ pub fn connection_estimates(
 }
 
 mod watch;
-pub use watch::{WatchChrome, WatchCommand, WatchPhase};
+pub use watch::{WatchChrome, WatchCommand, WatchPhase, WatchQuality};

@@ -18,6 +18,7 @@ pub(crate) enum WatchStop {
 }
 
 pub(crate) struct WatchSession {
+    pub(crate) nearby: Option<moq_net::origin::Consumer>,
     pub(crate) source: media::WatchSource,
     pub(crate) media: media::Session,
     pub(crate) stats: moqcast_playback_stats::WatchSession,
@@ -85,10 +86,18 @@ impl WatchSession {
             }
         });
         Self {
+            nearby: None,
             source,
             media,
             stats: session,
         }
+    }
+
+    pub(crate) fn with_nearby(mut self, origin: Option<moq_net::origin::Consumer>) -> Self {
+        if matches!(self.source, media::WatchSource::Nearby) && crate::nearby_ingress::enabled() {
+            self.nearby = origin;
+        }
+        self
     }
 
     /// Close both records before waiting to deliver the terminal UI event.
