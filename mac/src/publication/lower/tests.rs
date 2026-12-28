@@ -109,7 +109,14 @@ impl Owner {
 }
 
 fn options() -> encode::Capture {
-    screen_options(&capture::Source::Window("1".into()), ShareVideo::default())
+    screen_options(
+        &capture::Source::Window("1".into()),
+        (3840, 2160),
+        ShareVideo {
+            limit: ResolutionLimit::P1080,
+            ..Default::default()
+        },
+    )
 }
 
 fn mapped(size: Size, micros: u64) -> Arc<Frame> {
@@ -160,6 +167,7 @@ fn offer_checks_the_real_screen_options_and_capped_main_output() {
     );
     settings = screen_options(
         &settings.capture.source,
+        (3840, 2160),
         ShareVideo {
             limit: ResolutionLimit::P720,
             ..Default::default()
@@ -169,9 +177,10 @@ fn offer_checks_the_real_screen_options_and_capped_main_output() {
     assert_eq!(lower_size(&settings, source, (1920, 1080)), None);
     settings = screen_options(
         &settings.capture.source,
+        (3840, 2160),
         ShareVideo {
             format: VideoFormat::H265,
-            ..Default::default()
+            limit: ResolutionLimit::P1080,
         },
     );
     assert_eq!(lower_size(&settings, source, (1920, 1080)), None);

@@ -38,9 +38,12 @@ impl Drop for Registration {
 }
 
 impl Sharing {
+    pub(crate) fn requested() -> bool {
+        std::env::var_os("MOQCAST_NEARBY_DUAL_SEND").as_deref() == Some(std::ffi::OsStr::new("1"))
+    }
+
     pub(crate) fn enabled(origin: &origin::Producer) -> Option<Self> {
-        (std::env::var_os("MOQCAST_NEARBY_DUAL_SEND").as_deref() == Some(std::ffi::OsStr::new("1")))
-            .then(|| Self::new(origin))
+        Self::requested().then(|| Self::new(origin))
     }
 
     #[cfg(test)]

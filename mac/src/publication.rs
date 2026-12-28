@@ -8,6 +8,9 @@
 )]
 mod lower;
 
+#[cfg(feature = "app")]
+mod original;
+
 #[path = "../../shared/diagnostics/publication_payload.rs"]
 mod payload;
 use moqcast_diagnostics::media::PublicationTracks;
@@ -175,7 +178,9 @@ impl Owner {
             SourceKind::Window => Source::Window,
         };
         let session = Session::publish(generation, source, false);
-        session.set_send_limit(video.limit.bounds());
+        if let Some(limit) = video.limit.bounds() {
+            session.set_send_limit(limit);
+        }
         let span = session.capture_span();
         let tracks = session.publication_tracks();
         self.observation = Some(session);
@@ -384,14 +389,13 @@ impl Publication {
             }
             None => (None, None, None),
         };
-        let mut options = screen_options(&self.source, self.video);
+        let mut options = screen_options(&self.source, self.source_size, self.video);
         if let Some(video_bandwidth) = video_bandwidth {
             options.bandwidth = video_bandwidth.allocator;
             options.track_observer = video_bandwidth
                 .track_observer
                 .map(moq_video::encode::TrackObserver::new);
         }
-        let (width, height) = self.video.limit.bounds();
 
         let video_broadcast = self.route.broadcast().clone();
         let video_catalog = self.catalog.clone();
@@ -400,8 +404,10 @@ impl Publication {
         let video: Running = Box::pin(async move {
             tracing::info!(
                 codec = format.label(),
-                max_width = width,
-                max_height = height,
+                capture_width = options.capture.width,
+                capture_height = options.capture.height,
+                max_width = options.max_size.map(|size| size.width),
+                max_height = options.max_size.map(|size| size.height),
                 "screen publication requested"
             );
             if let Some((route, sharing)) = sharing {
@@ -543,18 +549,23 @@ impl Publication {
 
 fn screen_options(
     source: &moq_video::capture::Source,
+    source_size: (u32, u32),
     video: crate::video_format::ShareVideo,
 ) -> moq_video::encode::Capture {
     let mut capture = moq_video::capture::Config::default();
     capture.source = source.clone();
     capture.framerate = Some(moq_video::FrameRate::new(30, 1).expect("valid frame rate"));
     capture.cursor = moq_video::capture::Cursor::Drawn;
+    if video.limit == crate::video_format::ResolutionLimit::Original {
+        // Without explicit dimensions the macOS backend captures points.
+        capture.width = Some(source_size.0);
+        capture.height = Some(source_size.1);
+    }
 
     let mut options = moq_video::encode::Capture::default();
     options.capture = capture;
     options.on_demand = true;
-    let (width, height) = video.limit.bounds();
-    options.max_size = Some(moq_video::Size::new(width, height));
+    options.max_size = video.limit.bounds().map(Into::into);
     options.codec = match video.format {
         crate::video_format::VideoFormat::H264 => moq_video::encode::Codec::H264,
         crate::video_format::VideoFormat::H265 => moq_video::encode::Codec::H265,
@@ -772,6 +783,12 @@ async fn prepare(
 ) -> Result<Publication, Failure> {
     let source_kind = selection.kind();
     let supports_system_audio = selection.supports_system_audio();
+    #[cfg(feature = "app")]
+    let (source, source_size) = match video.limit {
+        crate::video_format::ResolutionLimit::Original => original::resolve(selection).await?,
+        _ => resolve(selection).await?,
+    };
+    #[cfg(not(feature = "app"))]
     let (source, source_size) = resolve(selection).await?;
     let audio = audio_plan(system_audio, supports_system_audio, &source);
     let path = destination.path()?;
@@ -993,6 +1010,44 @@ mod tests {
     }
 
     #[test]
+    fn single_track_capture_uses_source_pixels_only_at_original_size() {
+        use crate::video_format::{ResolutionLimit, ShareVideo};
+        use moq_video::capture::{DisplaySelection, Source};
+        use moq_video::{FrameRate, Size};
+
+        for source in [
+            Source::Window("17".into()),
+            Source::Display(DisplaySelection::new("0")),
+        ] {
+            for (limit, expected) in [
+                (ResolutionLimit::Original, None),
+                (ResolutionLimit::P1080, Some(Size::new(1920, 1080))),
+                (ResolutionLimit::P720, Some(Size::new(1280, 720))),
+            ] {
+                let video = ShareVideo {
+                    limit,
+                    ..Default::default()
+                };
+                let options = screen_options(&source, (2560, 1600), video);
+                assert_eq!(options.capture.source, source);
+                assert_eq!(
+                    options.capture.framerate,
+                    Some(FrameRate::new(30, 1).unwrap())
+                );
+                assert!(options.on_demand && options.renditions.is_empty());
+                assert_eq!(options.max_size, expected);
+                let original = limit == ResolutionLimit::Original;
+                assert_eq!(options.capture.width, original.then_some(2560));
+                assert_eq!(options.capture.height, original.then_some(1600));
+                assert_eq!(
+                    crate::nearby_sender::eligible(video, true),
+                    limit == ResolutionLimit::P1080
+                );
+            }
+        }
+    }
+
+    #[test]
     fn local_publication_path_is_canonical() {
         assert_eq!(
             canonical_path("local-peer").expect("canonical path"),
@@ -1123,6 +1178,9 @@ mod tests {
             });
             assert_eq!(visible, developer, "{label}");
         }
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Original")
+        }));
         let size = format!("{width} × 96");
         assert!(
             output.shapes.iter().any(|shape| {

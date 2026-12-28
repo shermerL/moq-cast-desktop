@@ -2026,7 +2026,14 @@ fn changing_the_send_limit_invalidates_the_old_share_request() {
         ctx.enable_accesskit();
         moqcast_ui::v2::install(&ctx);
         let size = egui::vec2(1040.0, 700.0);
-        for choice in ["1080p", "720p"] {
+        let dual = page == Page::ScreenShare
+            && crate::relay::PublishTarget::dual_requested(app.format.selected());
+        let clicks: &[&str] = if dual {
+            &["1080p", "720p"]
+        } else {
+            &["Original", "1080p", "1080p", "720p"]
+        };
+        for &choice in clicks {
             render(&ctx, &mut app, &s, size, vec![]);
             let out = render(&ctx, &mut app, &s, size, vec![]);
             let rect = painted(&out, choice);
@@ -2051,7 +2058,7 @@ fn changing_the_send_limit_invalidates_the_old_share_request() {
             }
         }
         assert_eq!(
-            app.format.video().limit,
+            app.format.video(page == Page::ScreenShare).limit,
             crate::video_format::ResolutionLimit::P720
         );
         app.request_media(original, &s);

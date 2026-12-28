@@ -84,10 +84,29 @@ impl FormatDraft {
         self.session.unwrap_or(self.default)
     }
 
-    pub(crate) fn video(&self) -> ShareVideo {
+    fn resolutions(&self, nearby: bool) -> &'static [ResolutionLimit] {
+        use ResolutionLimit::*;
+        if cfg!(target_os = "macos")
+            && !(nearby && crate::relay::PublishTarget::dual_requested(self.selected()))
+        {
+            &[Original, P1080, P720]
+        } else {
+            &[P1080, P720]
+        }
+    }
+
+    fn selected_limit(&self, choices: &[ResolutionLimit]) -> ResolutionLimit {
+        if choices.contains(&self.limit) {
+            self.limit
+        } else {
+            choices[0]
+        }
+    }
+
+    pub(crate) fn video(&self, nearby: bool) -> ShareVideo {
         ShareVideo {
             format: self.selected(),
-            limit: self.limit,
+            limit: self.selected_limit(self.resolutions(nearby)),
         }
     }
 
@@ -182,7 +201,7 @@ impl FormatDraft {
         }
     }
 
-    fn resolution_picker(&mut self, ui: &mut egui::Ui, chinese: bool) {
+    fn resolution_picker(&mut self, ui: &mut egui::Ui, chinese: bool, nearby: bool) {
         use moqcast_ui::v2::{Palette, select_with_width, settings_row};
         let p = Palette::for_ui(ui);
         let title = if chinese {
@@ -190,15 +209,18 @@ impl FormatDraft {
         } else {
             "Max resolution"
         };
-        let before = self.limit;
+        let choices = self.resolutions(nearby);
+        let before = self.selected_limit(choices);
+        let mut selected = before;
         settings_row(ui, title, |ui| {
             let picker = select_with_width(
                 ui,
-                egui::ComboBox::from_id_salt("share-resolution").selected_text(self.limit.label()),
+                egui::ComboBox::from_id_salt("share-resolution")
+                    .selected_text(selected.label(chinese)),
                 108.0,
                 |ui| {
-                    for limit in [ResolutionLimit::P1080, ResolutionLimit::P720] {
-                        ui.selectable_value(&mut self.limit, limit, limit.label());
+                    for &limit in choices {
+                        ui.selectable_value(&mut selected, limit, limit.label(chinese));
                     }
                 },
             )
@@ -206,23 +228,27 @@ impl FormatDraft {
             picker.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), title)
             });
-            let hint = if chinese {
-                "保持画面比例，小窗口不放大。"
-            } else {
-                "Keep the aspect ratio without upscaling smaller windows."
+            let hint = match (selected, chinese) {
+                (ResolutionLimit::Original, true) => "按屏幕或窗口的实际像素发送。",
+                (ResolutionLimit::Original, false) => {
+                    "Use the display or window’s pixel dimensions."
+                }
+                (_, true) => "保持画面比例，小窗口不放大。",
+                (_, false) => "Keep the aspect ratio without upscaling smaller windows.",
             };
             picker.on_hover_text(hint);
-            let fps = match (self.limit, chinese) {
-                (ResolutionLimit::P1080, _) => "30 fps",
-                (ResolutionLimit::P720, true) => "仅本场 · 30 fps",
-                (ResolutionLimit::P720, false) => "This share · 30 fps",
+            let fps = match (selected == choices[0], chinese) {
+                (true, _) => "30 fps",
+                (false, true) => "仅本场 · 30 fps",
+                (false, false) => "This share · 30 fps",
             };
             ui.label(egui::RichText::new(fps).size(13.0).color(p.muted));
             if ui.available_width() >= if chinese { 180.0 } else { 350.0 } {
                 ui.label(egui::RichText::new(hint).size(12.5).color(p.muted));
             }
         });
-        if self.limit != before {
+        if selected != before {
+            self.limit = selected;
             self.submitted = None;
         }
     }
@@ -248,6 +274,7 @@ impl FormatDraft {
             can_retry,
             recovery: self.recovery(chinese, receipt, compatible_mode),
         };
+        let nearby = matches!(audience, ShareAudience::Nearby(_));
         let action = match audience {
             ShareAudience::Nearby(hint) => {
                 share_format_picker_with_hint(ui, &view, hint.as_deref())
@@ -255,7 +282,7 @@ impl FormatDraft {
             ShareAudience::Relay => share_format_picker(ui, &view),
         };
         if compatible_mode {
-            self.resolution_picker(ui, chinese);
+            self.resolution_picker(ui, chinese, nearby);
         } else {
             let title = if chinese {
                 "原生分辨率"
@@ -478,7 +505,13 @@ pub(crate) fn sharing(ui: &mut egui::Ui, chinese: bool, include_role: bool, deve
             Some("software") => text("软件编码", "Software encoding"),
             _ => missing,
         };
-        let limit = record.send_limit.map(|(_, h)| format!("{h}p"));
+        let limit = match record.send_limit {
+            Some((_, h)) => Some(format!("{h}p")),
+            None if cfg!(target_os = "macos") => {
+                Some(ResolutionLimit::Original.label(chinese).to_owned())
+            }
+            None => None,
+        };
         let size = record.published_size.map(|(w, h)| format!("{w} × {h}"));
         egui::Grid::new("publication-observations")
             .num_columns(2)
@@ -771,22 +804,38 @@ mod format_recovery_tests {
     }
 
     #[test]
+    fn single_track_resolution_choices_match_the_platform() {
+        use ResolutionLimit::*;
+        let draft = FormatDraft::default();
+        if cfg!(target_os = "macos") {
+            assert_eq!(draft.resolutions(false), &[Original, P1080, P720]);
+            assert_eq!(draft.video(false).limit, Original);
+            assert_eq!(Original.label(true), "原始尺寸");
+            assert_eq!(Original.label(false), "Original");
+        } else {
+            assert_eq!(draft.resolutions(false), &[P1080, P720]);
+            assert_eq!(draft.video(false).limit, P1080);
+        }
+        assert_eq!(draft.selected_limit(&[P1080, P720]), P1080);
+    }
+
+    #[test]
     fn resolution_is_local_to_the_share_and_survives_retry() {
         let mut draft = FormatDraft::default();
-        assert_eq!(draft.video().limit.bounds(), (1920, 1080));
+        assert_eq!(draft.video(false).limit, ResolutionLimit::default());
         draft.limit = ResolutionLimit::P720;
         draft.reconcile(true, false, None);
         draft.submitted(None);
         draft.reconcile(true, true, None);
         draft.reconcile(true, false, Some((1, Busy)));
-        assert_eq!(draft.video().limit.bounds(), (1280, 720));
+        assert_eq!(draft.video(false).limit.bounds(), Some((1280, 720)));
         draft.submitted(Some((1, Busy)));
         draft.reconcile(true, true, None);
         draft.reconcile(true, false, None);
-        assert_eq!(draft.video(), ShareVideo::default());
+        assert_eq!(draft.video(false), ShareVideo::default());
         draft.limit = ResolutionLimit::P720;
         draft.reconcile(false, false, None);
-        assert_eq!(draft.video(), ShareVideo::default());
+        assert_eq!(draft.video(false), ShareVideo::default());
         assert!(!draft.needs_save());
     }
 

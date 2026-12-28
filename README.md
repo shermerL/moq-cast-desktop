@@ -71,7 +71,7 @@ On Linux with X11 and multiple monitors, stop sharing before connecting, disconn
 
 ## Quick start
 
-New installations share H.264 by default. In Settings you can save a different default, or choose a format just for the current share. Choose a 720p or 1080p limit for each share. Larger images scale down to fit. Native landscape QHD on Windows still requires hardware encoding. The player selects its decoder automatically. When sharing or watching, MoQCast tries hardware first, then an available software backend for the same format. You can start a session with a fresh installation.
+New installations share H.264 by default. In Settings you can save a different default, or choose a format just for the current share. Single-track sharing on macOS defaults to the original pixel size of the display or window. You can choose a 1080p or 720p limit for each share. Larger images scale down to fit. Native landscape QHD on Windows still requires hardware encoding. The player selects its decoder automatically. When sharing or watching, MoQCast tries hardware first, then an available software backend for the same format. You can start a session with a fresh installation.
 
 ### Nearby
 

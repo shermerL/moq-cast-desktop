@@ -40,21 +40,26 @@ impl VideoFormat {
 /// The encoder bounds apply to the whole share, including on-demand reopens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ResolutionLimit {
-    #[default]
+    #[cfg_attr(target_os = "macos", default)]
+    Original,
+    #[cfg_attr(not(target_os = "macos"), default)]
     P1080,
     P720,
 }
 
 impl ResolutionLimit {
-    pub fn bounds(self) -> (u32, u32) {
+    pub fn bounds(self) -> Option<(u32, u32)> {
         match self {
-            Self::P1080 => (1920, 1080),
-            Self::P720 => (1280, 720),
+            Self::Original => None,
+            Self::P1080 => Some((1920, 1080)),
+            Self::P720 => Some((1280, 720)),
         }
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self, chinese: bool) -> &'static str {
         match self {
+            Self::Original if chinese => "原始尺寸",
+            Self::Original => "Original",
             Self::P1080 => "1080p",
             Self::P720 => "720p",
         }
