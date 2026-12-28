@@ -610,6 +610,35 @@ impl Selection {
     }
 }
 
+// Media Foundation may use a pending or previous timestamp for an unmatched
+// output sample. Compare original and lower pictures on OpenH264's source clock.
+#[cfg(target_os = "windows")]
+const SWITCH_DECODER: &str = "openh264";
+
+#[cfg(target_os = "windows")]
+fn video_options(
+    max_age: std::time::Duration,
+    selectable: bool,
+    config: &hang::catalog::VideoConfig,
+) -> moq_video::decode::Options {
+    let mut options = video_tracks::live_options(max_age);
+    // Nearby's catalog exposes only the selected original. Leave automatic
+    // decoder selection intact for Relay and non-switchable screens.
+    if selectable
+        && matches!(config.codec, hang::catalog::VideoCodec::H264(_))
+        && config.reorder == Some(0)
+        && !config.interlaced
+        && config
+            .coded_width
+            .zip(config.coded_height)
+            .and_then(crate::nearby_quality::lower_size)
+            .is_some()
+    {
+        options.decoder.backend = moq_video::decode::Backend::Named(SWITCH_DECODER.to_owned());
+    }
+    options
+}
+
 #[cfg(target_os = "windows")]
 struct PendingFrame {
     decoded: moq_video::Frame,
@@ -684,6 +713,7 @@ pub(crate) async fn run(
         };
         let mut audio_selection = audio::Selection::from_catalog(&current_catalog.audio);
         let (max_age, _) = watch::channel(video_max_age(audio_selection.playable()));
+        let choices = crate::nearby_decode::selection::Menu::observe(watch.nearby.as_ref(), &broadcast, || {});
         // A Latest join can wait indefinitely for a first group. Keep the opening
         // future in the owner so catalog changes, withdrawal and stop still win.
         let open_decoder = |selection: &Selection, video: &hang::catalog::Video, excluded: &video_tracks::Exclusions| {
@@ -691,7 +721,7 @@ pub(crate) async fn run(
             let preferred = selection.name.clone();
             let video = video.clone();
             let mut excluded = excluded.clone();
-            let options = video_tracks::live_options(*max_age.borrow());
+            let options = video_options(*max_age.borrow(), choices.is_some(), &selection.config);
             Box::pin(async move {
                 let opened = video_tracks::open(&video, &preferred, &mut excluded, broadcast, session, options).await?;
                 let opened = opened.map(|(name, decoder)| (name.to_owned(), video.renditions[name].clone(), decoder));
@@ -709,7 +739,6 @@ pub(crate) async fn run(
             volume.clone(),
             watch.stats.audio(),
         );
-        let choices = crate::nearby_decode::selection::Menu::observe(watch.nearby.as_ref(), &broadcast, || {});
         let mut scheduler = sync::VideoScheduler::<PendingFrame>::default();
         let mut audio_sync_allowed = audio_selection.playable();
         let mut clock_source = None;
@@ -768,9 +797,7 @@ pub(crate) async fn run(
                         let size = pending.decoded.size();
                         session.frame_size(size.width, size.height);
                     }
-                    // Media Foundation may substitute the oldest pending or last
-                    // timestamp when an output sample cannot be matched.
-                    let source_timed = decoder_name == "openh264";
+                    let source_timed = decoder_name == SWITCH_DECODER;
                     let original_size = pending.decoded.size();
                     let mut frame = tokio::task::spawn_blocking(move || {
                         PlaybackFrame::from_video(
@@ -1156,6 +1183,8 @@ pub(crate) async fn run(
 
 #[cfg(target_os = "windows")]
 impl crate::nearby_decode::LowerPicture for PlaybackFrame {
+    const SOURCE_DECODER: Option<&'static str> = Some(SWITCH_DECODER);
+
     fn from_lower(
         frame: moq_video::Frame,
         view_generation: u64,
@@ -1957,6 +1986,51 @@ mod catalog_tests {
 
     fn config() -> VideoConfig {
         VideoConfig::new("avc1.640028".parse::<hang::catalog::VideoCodec>().unwrap())
+    }
+
+    #[tokio::test]
+    async fn switchable_avc_uses_the_same_source_decoder_at_both_sizes() {
+        use crate::nearby_decode::LowerPicture;
+        use moq_video::decode::{Backend, Sink};
+
+        let mut video = config();
+        video.coded_width = Some(1920);
+        video.coded_height = Some(1080);
+        video.reorder = Some(0);
+        let options = super::video_options(Duration::from_millis(33), true, &video);
+        assert_eq!(options.decoder.backend, Backend::Named("openh264".into()));
+        let original = Sink::open(&video, &options.decoder).await.unwrap();
+        video.coded_width = Some(1280);
+        video.coded_height = Some(720);
+        let lower_config = super::PlaybackFrame::lower_config();
+        assert_eq!(lower_config.backend, options.decoder.backend);
+        let lower = Sink::open(&video, &lower_config).await.unwrap();
+        assert_eq!(original.name(), "openh264");
+        assert_eq!(lower.name(), original.name());
+    }
+
+    #[test]
+    fn other_watches_keep_automatic_decoder_selection() {
+        use moq_video::decode::Backend;
+        let backend = |selectable, video: &VideoConfig| {
+            super::video_options(Duration::from_millis(33), selectable, video)
+                .decoder
+                .backend
+        };
+        let mut video = config();
+        video.coded_width = Some(1920);
+        video.coded_height = Some(1080);
+        video.reorder = Some(0);
+        assert_eq!(backend(false, &video), Backend::Auto);
+        video.reorder = Some(1);
+        assert_eq!(backend(true, &video), Backend::Auto);
+        video.reorder = Some(0);
+        video.codec = "hev1.1.6.L93.B0".parse().unwrap();
+        assert_eq!(backend(true, &video), Backend::Auto);
+        video.codec = config().codec;
+        video.coded_width = Some(1280);
+        video.coded_height = Some(720);
+        assert_eq!(backend(true, &video), Backend::Auto);
     }
 
     #[test]

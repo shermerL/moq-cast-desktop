@@ -16,6 +16,17 @@ use std::sync::Arc;
 /// The lower track always carries an upright screen image. Only the
 /// platform's existing frame conversion and texture ownership differ.
 pub(crate) trait LowerPicture: Picture + Sized {
+    /// Some platforms need a specific decoder to preserve source timestamps.
+    const SOURCE_DECODER: Option<&'static str> = None;
+
+    fn lower_config() -> decode::Config {
+        let mut config = decode::Config::new();
+        if let Some(name) = Self::SOURCE_DECODER {
+            config.backend = decode::Backend::Named(name.to_owned());
+        }
+        config
+    }
+
     fn from_lower(
         frame: Frame,
         view_generation: u64,
@@ -93,7 +104,12 @@ impl<F: LowerPicture + Send + Sync + 'static> Scheduled<F> {
                         "unexpected lower AVC configuration"
                     );
                     if sink.is_none() {
-                        sink = Some(decode::Sink::open(&video, config).await?);
+                        let decoder = decode::Sink::open(&video, config).await?;
+                        ensure!(
+                            F::SOURCE_DECODER.is_none_or(|name| name == decoder.name()),
+                            "lower decoder cannot confirm the source clock"
+                        );
+                        sink = Some(decoder);
                     }
                 }
                 let decoder = sink.as_mut().expect("opened at group start");

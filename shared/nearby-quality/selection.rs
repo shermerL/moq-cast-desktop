@@ -4,7 +4,7 @@ use super::{LowerPicture, Scheduled};
 use crate::nearby_quality::{link::choice::Choice, lower_size, playback::Display};
 use crate::nearby_timing::Clock;
 use moq_net::{broadcast, origin};
-use moq_video::{Size, decode};
+use moq_video::Size;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -244,7 +244,7 @@ impl Source {
                     return Ok(());
                 };
                 Scheduled::new(reader, clock.clone())
-                    .watch(viewing, size, &decode::Config::new())
+                    .watch(viewing, size, &F::lower_config())
                     .await
             };
             tokio::select! {
