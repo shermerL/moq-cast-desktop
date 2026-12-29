@@ -441,7 +441,25 @@ pub fn settings_dialog<R>(
 ) -> egui::ModalResponse<R> {
     let viewport = ctx.content_rect();
     let frame = Palette::new(ctx.global_style().visuals.dark_mode).dialog();
-    egui::Modal::new(egui::Id::new("v2-settings"))
+    let id = egui::Id::new("v2-settings");
+    let mut area = egui::Modal::default_area(id);
+    let opening = ctx.data(|d| d.get_temp::<(Vec2, f32)>(id));
+    // Center on open or resize. Let rows expand downwards while there is room.
+    let anchor = opening.filter(|(size, _)| {
+        *size == viewport.size() && ctx.memory(|m| m.areas().visible_last_frame(&area.layer()))
+    });
+    if let Some((_, opening_height)) = anchor
+        && let Some(rect) = ctx.memory(|m| m.area_rect(id))
+    {
+        let top = (viewport.height() - opening_height) * 0.5;
+        let available = viewport.height() - rect.height() - 18.0;
+        area = area.anchor(
+            egui::Align2::CENTER_TOP,
+            egui::vec2(0.0, top.min(available).max(0.0)),
+        );
+    }
+    let response = egui::Modal::new(id)
+        .area(area)
         .frame(frame)
         .show(ctx, |ui| {
             ui.set_width((viewport.width() - 96.0).clamp(240.0, 480.0));
@@ -449,7 +467,11 @@ pub fn settings_dialog<R>(
             ui.set_max_height((viewport.height() - 36.0 - frame.total_margin().sum().y).max(0.0));
             ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
             add_contents(ui)
-        })
+        });
+    if anchor.is_none() {
+        ctx.data_mut(|d| d.insert_temp(id, (viewport.size(), response.response.rect.height())));
+    }
+    response
 }
 
 /// Renders a dialog title and a right-aligned close button without stopping work.
@@ -2554,6 +2576,47 @@ mod responsive_settings_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn settings_expand_in_place_and_recenter_when_reopened_or_resized() {
+        let ctx = Context::default();
+        install(&ctx);
+        let draw = |height, rows| {
+            let mut rect = egui::Rect::NOTHING;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(760.0, height),
+                        )),
+                        ..Default::default()
+                    },
+                    |_| {
+                        if rows > 0 {
+                            rect = settings_dialog(&ctx, |ui| {
+                                dialog_header(ui, "Settings", "Close");
+                                ui.add_space(56.0 * rows as f32);
+                            })
+                            .response
+                            .rect;
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            rect
+        };
+
+        let initial = draw(700.0, 4);
+        let expanded = draw(700.0, 5);
+        assert!(expanded.height() > initial.height());
+        assert_eq!(expanded.top(), initial.top());
+        assert_eq!(draw(700.0, 4), initial);
+        assert!((draw(520.0, 4).center().y - 260.0).abs() < 1.0);
+        draw(520.0, 0);
+        assert!((draw(520.0, 5).center().y - 260.0).abs() < 1.0);
     }
 
     #[test]
