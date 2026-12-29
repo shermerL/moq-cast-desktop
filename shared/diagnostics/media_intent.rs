@@ -51,7 +51,7 @@ impl MoqCastApp {
             destination,
             source,
             audio,
-            video: self.format.video(),
+            video: self.format.video(self.page == Page::ScreenShare),
         })
     }
 

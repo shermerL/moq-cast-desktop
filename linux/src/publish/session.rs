@@ -228,12 +228,11 @@ impl Publication {
                     .track_observer
                     .map(moq_video::encode::TrackObserver::new);
             }
-            let (width, height) = self.video.limit.bounds();
-            options.max_size = Some(moq_video::Size::new(width, height));
+            options.max_size = self.video.limit.bounds().map(Into::into);
             tracing::info!(
                 codec = self.video.format.label(),
-                max_width = width,
-                max_height = height,
+                max_width = options.max_size.map(|size| size.width),
+                max_height = options.max_size.map(|size| size.height),
                 "screen publication requested"
             );
             let result = async {

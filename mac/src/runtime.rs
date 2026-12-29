@@ -473,7 +473,11 @@ impl AppSnapshot {
         match result {
             Ok(()) => self.clear_media(MediaPhase::Idle, None),
             Err(error) => {
-                if let Some(kind) = error.encoder {
+                // Once a rendition is live, a codec error is a stream failure, not a startup hint.
+                if let Some(kind) = error.encoder
+                    && (kind != crate::video_format::EncoderFailure::OriginalSize
+                        || self.media.phase() == MediaPhase::PreparingShare)
+                {
                     self.media.apply(generation, MediaPhase::Idle);
                     self.clear_media_fields(Some(error.message().to_owned()));
                     self.failed_encoder = Some((generation.value(), kind));
@@ -3261,8 +3265,10 @@ mod tests {
         assert!(snapshot.select_share_source(display_selection()));
         assert!(snapshot.set_share_system_audio(true));
         let original = snapshot.begin_share().unwrap();
-        let mut error = publication::Failure::pipeline("temporary encoder contention");
-        error.encoder = Some(EncoderFailure::Busy);
+        let error = publication::Failure::video(
+            crate::video_format::ShareVideo::default(),
+            moq_video::Error::EncoderBusy("temporary encoder contention".into()),
+        );
         assert!(snapshot.publication_ended(original.generation, Err(error.clone())));
         assert_eq!(snapshot.media.phase(), MediaPhase::Idle);
         assert_eq!(
@@ -3274,6 +3280,41 @@ mod tests {
         assert!(retry.system_audio);
         assert!(!snapshot.publication_ended(original.generation, Err(error)));
         assert_eq!(snapshot.failed_encoder, None);
+    }
+
+    #[test]
+    fn original_size_failure_preserves_the_source_only_for_a_startup_retry() {
+        use crate::video_format::{EncoderFailure, ShareVideo};
+        for cause in [
+            moq_video::Error::NoEncoder("hardware refused the source".into()),
+            moq_video::Error::Codec("software initialization failed".into()),
+        ] {
+            let mut snapshot = AppSnapshot::default();
+            assert!(snapshot.select_share_source(display_selection()));
+            assert!(snapshot.set_share_system_audio(true));
+            let first = snapshot.begin_share().unwrap();
+            let error = publication::Failure::video(ShareVideo::default(), cause);
+            assert!(snapshot.publication_ended(first.generation, Err(error.clone())));
+            assert_eq!(snapshot.media.phase(), MediaPhase::Idle);
+            assert_eq!(snapshot.media_owner, None);
+            assert_eq!(
+                snapshot.failed_encoder,
+                Some((first.generation.value(), EncoderFailure::OriginalSize))
+            );
+
+            let retry = snapshot.begin_share().unwrap();
+            assert_eq!(retry.selection, first.selection);
+            assert!(retry.system_audio);
+            assert!(!snapshot.publication_ended(first.generation, Err(error.clone())));
+            assert!(snapshot.publication_announced(
+                retry.generation,
+                "moqcast.screen/retry".into(),
+                publication::AudioStatus::Included,
+            ));
+            assert!(snapshot.publication_ended(retry.generation, Err(error)));
+            assert_eq!(snapshot.media.phase(), MediaPhase::Failed);
+            assert_eq!(snapshot.failed_encoder, None);
+        }
     }
 
     #[test]

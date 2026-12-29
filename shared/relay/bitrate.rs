@@ -352,6 +352,17 @@ impl PublishTarget {
         }
     }
 
+    fn nearby_rate_control() -> Option<std::ffi::OsString> {
+        std::env::var_os("MOQCAST_NEARBY_ADAPTIVE_BITRATE")
+    }
+
+    /// Only the fixed-rate Nearby H.264 sender can offer a second track.
+    pub(crate) fn dual_requested(format: VideoFormat) -> bool {
+        format == VideoFormat::H264
+            && crate::nearby_quality::link::sharing::Sharing::requested()
+            && Self::nearby_rate_control().as_deref() != Some("1".as_ref())
+    }
+
     pub(crate) fn video_bandwidth(&self, format: VideoFormat) -> Option<PublishBandwidth> {
         match &self.bandwidth {
             PublishBandwidthSource::Relay(uplink) => {
@@ -361,7 +372,7 @@ impl PublishTarget {
                 bandwidth
             }
             PublishBandwidthSource::Nearby(peers) => {
-                let enabled = std::env::var_os("MOQCAST_NEARBY_ADAPTIVE_BITRATE");
+                let enabled = Self::nearby_rate_control();
                 let bandwidth = adaptive_nearby(peers, format, enabled.as_deref());
                 tracing::info!(adaptive = bandwidth.is_some(), "nearby video rate control");
                 bandwidth

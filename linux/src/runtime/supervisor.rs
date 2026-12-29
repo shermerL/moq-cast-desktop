@@ -1258,7 +1258,9 @@ impl Supervisor {
             Source::Display
         };
         let session = Session::publish(generation, category, false);
-        session.set_send_limit(video.limit.bounds());
+        if let Some(limit) = video.limit.bounds() {
+            session.set_send_limit(limit);
+        }
         let dimensions = match &source {
             CaptureSource::Display { width, height, .. } => Some((*width, *height)),
             _ => None,

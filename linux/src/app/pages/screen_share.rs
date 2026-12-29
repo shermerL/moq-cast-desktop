@@ -500,7 +500,7 @@ fn show_inner(
                         connection: snapshot.relay.lifecycle.generation(),
                         prefix,
                         system_audio: *audio,
-                        video: format.video(),
+                        video: format.video(relay.is_none()),
                         source: snapshot
                             .sources
                             .selected(selected.as_ref())
@@ -508,7 +508,7 @@ fn show_inner(
                     },
                     _ => UserCommand::StartScreenShare {
                         system_audio: *audio,
-                        video: format.video(),
+                        video: format.video(relay.is_none()),
                         source: snapshot
                             .sources
                             .selected(selected.as_ref())

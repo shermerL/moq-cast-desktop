@@ -47,7 +47,7 @@ impl VideoEncodingPolicy {
         limit: crate::video_format::ResolutionLimit,
     ) -> Option<(u32, u32)> {
         match self {
-            Self::Compatible => Some(limit.bounds()),
+            Self::Compatible => limit.bounds(),
             Self::NativeQhdHardware => None,
         }
     }

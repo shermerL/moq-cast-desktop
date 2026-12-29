@@ -34,7 +34,7 @@ fn windows_options_preserve_main_policy_and_limit() {
             match policy {
                 VideoEncodingPolicy::Compatible => {
                     assert_eq!(options.backend, encode::Backend::Auto);
-                    assert_eq!(options.max_size, Some(limit.bounds().into()));
+                    assert_eq!(options.max_size, limit.bounds().map(Into::into));
                 }
                 VideoEncodingPolicy::NativeQhdHardware => {
                     assert_eq!(options.backend, encode::Backend::Hardware);
