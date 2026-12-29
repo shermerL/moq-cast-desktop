@@ -7,6 +7,8 @@
     expect(dead_code, reason = "no mapped-frame hook in the capture driver")
 )]
 mod lower;
+#[cfg(all(feature = "app", target_arch = "aarch64"))]
+mod slides;
 
 #[path = "../../shared/diagnostics/publication_payload.rs"]
 mod payload;
@@ -108,18 +110,17 @@ pub(crate) enum Event {
     },
 }
 
-type Operation = Pin<Box<dyn Future<Output = Result<ActivePublication, Failure>>>>;
+type Operation = Pin<Box<dyn Future<Output = Result<Option<ActivePublication>, Failure>>>>;
 type Running = Pin<Box<dyn Future<Output = Result<(), Failure>>>>;
 type AudioRunning = Pin<Box<dyn Future<Output = Result<(), String>>>>;
 
 struct ActivePublication {
     path: String,
     audio: AudioStatus,
-    source_size: (u32, u32),
-    format: crate::video_format::VideoFormat,
+    video: Option<(crate::video_format::VideoFormat, (u32, u32))>,
     operation: Running,
     stop: tokio::sync::oneshot::Sender<()>,
-    audio_events: tokio::sync::mpsc::UnboundedReceiver<String>,
+    audio_events: Option<tokio::sync::mpsc::UnboundedReceiver<String>>,
 }
 
 #[derive(Default)]
@@ -184,8 +185,23 @@ impl Owner {
             operation: Box::pin(async move {
                 let publication =
                     prepare(target, destination, selection, video, system_audio).await?;
-                publication.start_video(span, tracks).await
+                publication.start_video(span, tracks).await.map(Some)
             }),
+        };
+    }
+
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    pub(crate) fn start_slides(
+        &mut self,
+        generation: u64,
+        origin: moq_net::origin::Producer,
+        peer: String,
+        pages: tokio::sync::watch::Receiver<crate::app::SlideSnapshot>,
+    ) {
+        self.stop();
+        self.stage = Stage::Preparing {
+            generation,
+            operation: Box::pin(slides::prepare(origin, peer, pages)),
         };
     }
 
@@ -233,18 +249,24 @@ impl Owner {
                 } => {
                     let generation = *generation;
                     match operation.as_mut().await {
-                        Ok(publication) => {
-                            if let Some(session) = &self.observation {
-                                session.format(
-                                    publication.format.label(),
-                                    Some(publication.source_size),
-                                );
+                        Ok(None) => {
+                            self.stage = Stage::Idle;
+                            return Event::Ended {
+                                generation,
+                                result: Ok(()),
+                            };
+                        }
+                        Ok(Some(publication)) => {
+                            if let (Some(session), Some((format, size))) =
+                                (&self.observation, publication.video)
+                            {
+                                session.format(format.label(), Some(size));
                             }
                             self.stage = Stage::Running {
                                 generation,
                                 operation: publication.operation,
                                 stop: publication.stop,
-                                audio_events: Some(publication.audio_events),
+                                audio_events: publication.audio_events,
                             };
                             return Event::Announced {
                                 generation,
@@ -354,12 +376,11 @@ impl Publication {
         }
         Ok(ActivePublication {
             path,
-            source_size,
-            format,
+            video: Some((format, source_size)),
             audio,
             operation,
             stop,
-            audio_events,
+            audio_events: Some(audio_events),
         })
     }
 

@@ -56,6 +56,13 @@ mod bandwidth;
 #[path = "../../shared/watch-session.rs"]
 mod watch_session;
 
+#[cfg(target_os = "windows")]
+#[path = "../../shared/slide-reader.rs"]
+mod slide_reader;
+
+#[path = "../../shared/slide-watch.rs"]
+mod slide_watch;
+
 mod app;
 mod audio;
 mod build_info;

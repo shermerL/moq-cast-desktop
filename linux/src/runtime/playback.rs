@@ -17,14 +17,14 @@ use tokio::task::JoinHandle;
 use crate::app::{RemoteAudioSnapshot, RemoteVideoSnapshot};
 
 use super::playback_sync as sync;
-use super::{PlaybackFrame, PlaybackFrameIdentity};
+use super::{PlaybackFrame, PlaybackFrameIdentity, PlaybackOutput, Slide};
 
 const AUDIO_EVENT_CAPACITY: usize = 8;
 const VIDEO_EVENT_CAPACITY: usize = 1;
 
 /// Events emitted by one playback owner to the runtime supervisor.
 pub(super) enum Event {
-    /// The first renderable video frame is available.
+    /// A renderable video frame or presentation page is available.
     Started { ack: oneshot::Sender<()> },
     /// Remote audio progressed without changing the video lifecycle.
     Audio(RemoteAudioSnapshot),
@@ -350,6 +350,48 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
     }
 }
 
+async fn confirm_start(events: &mpsc::Sender<Event>) -> anyhow::Result<()> {
+    let (ack, ready) = oneshot::channel();
+    events
+        .send(Event::Started { ack })
+        .await
+        .map_err(|_| anyhow::anyhow!("playback event receiver closed"))?;
+    ready
+        .await
+        .map_err(|_| anyhow::anyhow!("playback start acknowledgement closed"))
+}
+
+async fn watch_slides(
+    session: &moqcast_diagnostics::media::Session,
+    broadcast: &moq_net::broadcast::Consumer,
+    events: &mpsc::Sender<Event>,
+    slides: &watch::Sender<Option<Slide>>,
+) -> anyhow::Result<()> {
+    let mut reader = crate::slide_reader::Reader::open(broadcast).await?;
+    let mut started = false;
+    while let Some(page) = reader.next().await? {
+        let [width, height] = page.size;
+        slides.send_replace(Some(Slide {
+            view_generation: session.generation(),
+            page,
+        }));
+        if !started {
+            session.frame_size(width as u32, height as u32);
+            events
+                .send(Event::Audio(RemoteAudioSnapshot {
+                    phase: crate::app::RemoteAudioPhase::NoAudio,
+                    ..Default::default()
+                }))
+                .await
+                .map_err(|_| anyhow::anyhow!("playback event receiver closed"))?;
+            confirm_start(events).await?;
+            started = true;
+        }
+    }
+    anyhow::ensure!(started, "remote presentation ended before the first page");
+    Ok(())
+}
+
 /// Consume one screen broadcast until its catalog ends or the watch stops.
 pub(super) async fn run(
     watch: &WatchSession,
@@ -357,7 +399,7 @@ pub(super) async fn run(
     broadcast: moq_net::broadcast::Consumer,
     mut cancel: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<Event>,
-    frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
+    output: PlaybackOutput,
     volume: watch::Receiver<u8>,
 ) -> anyhow::Result<Option<WatchStop>> {
     let session = &watch.media;
@@ -377,6 +419,20 @@ pub(super) async fn run(
         result = catalog.next() => result?
             .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended"))?,
     };
+    if matches!(
+        watch.source,
+        moqcast_diagnostics::media::WatchSource::Nearby
+    ) && crate::slide_reader::is_presentation(&first)
+    {
+        // The page track owns the entire presentation, including its end.
+        drop(catalog);
+        return tokio::select! {
+            biased;
+            reason = wait_for_cancel(&mut cancel) => reason.map(Some),
+            result = watch_slides(session, &broadcast, &events, &output.slides) => result.map(|()| None),
+        };
+    }
+    let frames = output.frames;
     let mut latest = first;
     let mut excluded_tracks = video_tracks::Exclusions::new();
     let mut reselect = false;
@@ -491,14 +547,7 @@ pub(super) async fn run(
                         codec: selection.video.as_ref().map(|video| video.config.codec.to_string()),
                         decoder: decoder_name.take(),
                     })).await.map_err(|_| anyhow::anyhow!("playback event receiver closed"))?;
-                    let (ack, ready) = oneshot::channel();
-                    events
-                        .send(Event::Started { ack })
-                        .await
-                        .map_err(|_| anyhow::anyhow!("playback event receiver closed"))?;
-                    ready
-                        .await
-                        .map_err(|_| anyhow::anyhow!("playback start acknowledgement closed"))?;
+                    confirm_start(&events).await?;
                 }
             }
             tokio::select! {
@@ -772,7 +821,8 @@ mod tests {
         stats.set_sampling(3, true);
         let (cancel, cancelled) = watch::channel(None);
         let (events, mut received) = mpsc::channel(8);
-        let (frames, latest) = watch::channel(None);
+        let output = PlaybackOutput::default();
+        let latest = output.frames.subscribe();
         let (_volume, volume) = watch::channel(100);
         let owner = tokio::spawn(async move {
             run(
@@ -781,7 +831,7 @@ mod tests {
                 subscriber,
                 cancelled,
                 events,
-                frames,
+                output,
                 volume,
             )
             .await
@@ -888,7 +938,8 @@ mod tests {
         );
         let (cancel, cancelled) = watch::channel(None);
         let (events, mut received) = mpsc::channel(16);
-        let (frames, latest) = watch::channel(None);
+        let output = PlaybackOutput::default();
+        let latest = output.frames.subscribe();
         let (_volume, muted) = watch::channel(0);
         let playback = run(
             &session,
@@ -896,7 +947,7 @@ mod tests {
             broadcast.consume(),
             cancelled,
             events,
-            frames,
+            output,
             muted,
         );
         let exercise = async {
@@ -1217,13 +1268,14 @@ async fn unavailable_decoder_reports_external_hevc() -> anyhow::Result<()> {
         &Default::default(),
     );
     let (events, _inbox) = mpsc::channel(8);
-    let (frames, decoded) = watch::channel(None);
+    let output = PlaybackOutput::default();
+    let decoded = output.frames.subscribe();
     let (_cancel, stopped) = watch::channel(None);
     let (_volume, volume) = watch::channel(100);
     tokio::time::timeout(Duration::from_secs(12), async {
         tokio::select! {
             error = feed => error,
-            result = run(&session, "reference".into(), consumer, stopped, events, frames, volume) => {
+            result = run(&session, "reference".into(), consumer, stopped, events, output, volume) => {
                 let reason = result.expect_err("expected CPU-only HEVC failure").to_string();
                 anyhow::ensure!(reason.starts_with("No playable local video rendition (") || reason.to_ascii_lowercase().contains("decoder"), "{reason}");
                 anyhow::ensure!(decoded.borrow().is_none());

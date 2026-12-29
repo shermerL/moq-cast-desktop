@@ -30,6 +30,26 @@ fn startup_commands() -> (mpsc::Sender<UserCommand>, mpsc::Receiver<UserCommand>
     (commands, receiver)
 }
 
+struct Slide {
+    view_generation: u64,
+    page: Arc<crate::slide_watch::Page>,
+}
+
+/// The supervisor clears both channels after joining the previous playback owner.
+/// Only the current page or video frame is retained, even if the UI is hidden.
+#[derive(Clone, Default)]
+struct PlaybackOutput {
+    frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
+    slides: watch::Sender<Option<Slide>>,
+}
+
+impl PlaybackOutput {
+    fn clear(&self) {
+        self.frames.send_replace(None);
+        self.slides.send_replace(None);
+    }
+}
+
 /// The latest decoded remote screen frame in tightly packed RGBA.
 #[derive(Clone)]
 pub(crate) struct PlaybackFrame {
@@ -127,6 +147,7 @@ pub struct RuntimeHandle {
     commands: mpsc::Sender<UserCommand>,
     snapshot: watch::Receiver<Arc<AppSnapshot>>,
     playback: watch::Receiver<Option<Arc<PlaybackFrame>>>,
+    slides: watch::Receiver<Option<Slide>>,
     pub(crate) stats: PlaybackStats,
     owner: Option<thread::JoinHandle<()>>,
 }
@@ -136,12 +157,13 @@ impl RuntimeHandle {
     pub(crate) fn isolated_for_ui_test() -> (Self, mpsc::Receiver<UserCommand>) {
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
         let (_, snapshot) = watch::channel(Arc::new(AppSnapshot::default()));
-        let (_, playback) = watch::channel(None);
+        let output = PlaybackOutput::default();
         (
             Self {
                 commands,
                 snapshot,
-                playback,
+                playback: output.frames.subscribe(),
+                slides: output.slides.subscribe(),
                 stats: PlaybackStats::default(),
                 owner: None,
             },
@@ -159,7 +181,9 @@ impl RuntimeHandle {
             .map_err(RuntimeStartError::AsyncRuntime)?;
         let (commands, command_rx) = startup_commands();
         let (snapshot_tx, snapshot) = watch::channel(Arc::new(AppSnapshot::default()));
-        let (playback_tx, playback) = watch::channel(None);
+        let playback_tx = PlaybackOutput::default();
+        let playback = playback_tx.frames.subscribe();
+        let slides = playback_tx.slides.subscribe();
         let stats = PlaybackStats::default();
         let owner_stats = stats.clone();
         let owner = thread::Builder::new()
@@ -178,6 +202,7 @@ impl RuntimeHandle {
             commands,
             snapshot,
             playback,
+            slides,
             stats,
             owner: Some(owner),
         })
@@ -203,6 +228,18 @@ impl RuntimeHandle {
         self.playback.borrow().clone()
     }
 
+    pub(crate) fn slide(&self, snapshot: &AppSnapshot) -> Option<Arc<crate::slide_watch::Page>> {
+        if snapshot.lan_stopping
+            || snapshot.route.is_relay()
+            || !matches!(snapshot.media, crate::app::MediaState::Viewing { .. })
+        {
+            return None;
+        }
+        let latest = self.slides.borrow();
+        let slide = latest.as_ref()?;
+        (slide.view_generation == snapshot.view_generation).then(|| slide.page.clone())
+    }
+
     fn shutdown(&mut self) {
         if let Some(owner) = self.owner.take() {
             let _ = self.commands.blocking_send(UserCommand::Shutdown);
@@ -222,6 +259,56 @@ impl Drop for RuntimeHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_latest_page_of_the_confirmed_nearby_view_is_visible() {
+        let (mut runtime, _commands) = RuntimeHandle::isolated_for_ui_test();
+        let output = PlaybackOutput::default();
+        runtime.slides = output.slides.subscribe();
+        let mut snapshot = AppSnapshot {
+            view_generation: 7,
+            ..Default::default()
+        };
+        snapshot.prepare_view("screen");
+        let first = crate::slide_watch::Page::fixture();
+        output.slides.send_replace(Some(Slide {
+            view_generation: 7,
+            page: first.clone(),
+        }));
+        assert!(runtime.slide(&snapshot).is_none());
+        snapshot.finish_view().unwrap();
+        assert!(Arc::ptr_eq(&runtime.slide(&snapshot).unwrap(), &first));
+
+        let next = crate::slide_watch::Page::fixture();
+        output.slides.send_replace(Some(Slide {
+            view_generation: 7,
+            page: next.clone(),
+        }));
+        assert_eq!(Arc::strong_count(&first), 1);
+        assert!(Arc::ptr_eq(&runtime.slide(&snapshot).unwrap(), &next));
+        assert!(output.frames.borrow().is_none());
+
+        snapshot.view_generation = 8;
+        assert!(runtime.slide(&snapshot).is_none());
+        snapshot.view_generation = 7;
+        snapshot.route = crate::relay::MediaRoute::Watching(
+            crate::relay::Selection {
+                generation: Default::default(),
+                path: "screen".into(),
+                revision: 1,
+            },
+            7,
+        );
+        assert!(runtime.slide(&snapshot).is_none());
+        snapshot.route = crate::relay::MediaRoute::Nearby;
+        snapshot.lan_stopping = true;
+        assert!(runtime.slide(&snapshot).is_none());
+        snapshot.lan_stopping = false;
+        snapshot.begin_stop_view().unwrap();
+        assert!(runtime.slide(&snapshot).is_none());
+        output.clear();
+        assert_eq!(Arc::strong_count(&next), 1);
+    }
 
     #[test]
     fn startup_enqueues_nearby_once_before_user_commands() {

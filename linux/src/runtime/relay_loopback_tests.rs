@@ -1,5 +1,6 @@
 //! Opt-in native capture test. Run inside a disposable Xvfb display with xsetroot.
 use super::*;
+use crate::runtime::PlaybackFrame;
 use crate::{
     app::SourceCatalog,
     relay::{Command, Config, Phase, PublishPrefix, Selection},
@@ -17,7 +18,8 @@ impl Desktop {
     fn start() -> Self {
         let (tx, rx) = mpsc::channel(16);
         let (snapshots, snapshot) = watch::channel(Arc::new(AppSnapshot::default()));
-        let (playback, frames) = watch::channel(None);
+        let playback = PlaybackOutput::default();
+        let frames = playback.frames.subscribe();
         let task = tokio::spawn(Supervisor::new(playback, Default::default()).run(rx, snapshots));
         Self {
             tx,
@@ -341,8 +343,8 @@ async fn terminal_watch_retains_the_slot_but_releases_playback_before_return() {
 }
 
 async fn watch_owner_recovery() {
-    let frames = watch::channel(None).0;
-    let mut owner = Supervisor::new(frames.clone(), Default::default());
+    let mut owner = Supervisor::new(Default::default(), Default::default());
+    let frames = owner.playback_tx.frames.clone();
     let (address, pin, server) = relay::test_server::listen().await;
     let config = Config::parse(&format!("https://{address}/"), &pin).unwrap();
     owner.relay_command(Command::Connect(config.clone())).await;

@@ -48,7 +48,7 @@ async fn present(owner: &mut Supervisor, video: &mut Producer, previous_decoder:
     loop {
         let event = owner.operation_rx.recv().await.unwrap();
         owner.handle_operation_event(event).await;
-        if let Some(frame) = &*owner.playback_tx.borrow()
+        if let Some(frame) = &*owner.playback_tx.frames.borrow()
             && frame.identity.decoder_generation > previous_decoder
             && matches!(owner.state.media, MediaState::Viewing { .. })
         {
@@ -63,8 +63,7 @@ async fn present(owner: &mut Supervisor, video: &mut Producer, previous_decoder:
 async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_watch() {
     for already_announced in [true, false] {
         tokio::time::timeout(Duration::from_secs(12), async {
-            let (frames, _receiver) = watch::channel(None);
-            let mut owner = Supervisor::new(frames, Default::default());
+            let mut owner = Supervisor::new(Default::default(), Default::default());
 
             let mut broadcast = moq_net::broadcast::Info::new().produce();
             let mut catalog =
@@ -111,7 +110,7 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
             let _finished_a = a.finish().await.unwrap();
             if !already_announced {
                 // Wait for the active reader to consume track EOF and clear its frame.
-                while owner.playback_tx.borrow().is_some()
+                while owner.playback_tx.frames.borrow().is_some()
                     || matches!(owner.state.media, MediaState::Viewing { .. })
                 {
                     let event = owner.operation_rx.recv().await.unwrap();
@@ -130,7 +129,7 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
                 let event = owner.operation_rx.recv().await.unwrap();
                 owner.handle_operation_event(event).await;
             }
-            assert!(owner.playback_tx.borrow().is_none());
+            assert!(owner.playback_tx.frames.borrow().is_none());
             owner.relay_command(relay::Command::Stop(route)).await;
             assert_eq!(owner.state.media, MediaState::Idle);
         })
@@ -140,9 +139,91 @@ async fn relay_video_eof_uses_an_existing_or_later_replacement_within_the_same_w
 }
 
 #[tokio::test]
+async fn nearby_slide_watch_can_stop_before_the_first_page_and_end_without_catalog_eof() {
+    use crate::slide_reader::{TRACK, encode};
+    use hang::catalog::{BinaryConfig, Mode};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for stop_early in [true, false] {
+            let mut owner = Supervisor::new(Default::default(), Default::default());
+            owner.state.start_discovery();
+            owner.state.local_peer_id = Some("local".into());
+            let mut info = moq_net::broadcast::Info::new();
+            info.identity = Some(moq_net::Identity::random());
+            let mut broadcast = info.produce();
+            let mut catalog =
+                moq_mux::catalog::Producer::<()>::new(&mut broadcast, Default::default()).unwrap();
+            let track = broadcast.create_track(TRACK, None).unwrap();
+            let mut demand = track.demand();
+            catalog
+                .mutate(
+                    |entry| {
+                        entry
+                            .binary
+                            .insert(TRACK, BinaryConfig::new(Mode::Snapshot))
+                            .unwrap();
+                    },
+                    None,
+                )
+                .unwrap();
+            set_announced(&mut owner, &broadcast, true).await;
+            owner
+                .handle_command(UserCommand::StartWatching {
+                    revision: owner.state.remote_screens[SCREEN].revision,
+                    path: SCREEN.into(),
+                })
+                .await;
+            let generation = owner.state.view_generation;
+            while !demand.wanted_changed().await.unwrap() {}
+            assert!(matches!(
+                owner.state.media,
+                MediaState::PreparingView { .. }
+            ));
+            if !stop_early {
+                let page = crate::slide_watch::Page::fixture();
+                track
+                    .append_group(moq_net::frame::Frame::new(
+                        moq_net::Timestamp::unscaled(0),
+                        encode(&page).unwrap(),
+                    ))
+                    .unwrap()
+                    .finish()
+                    .unwrap();
+                while !matches!(owner.state.media, MediaState::Viewing { .. }) {
+                    let event = owner.operation_rx.recv().await.unwrap();
+                    owner.handle_operation_event(event).await;
+                }
+                {
+                    let latest = owner.playback_tx.slides.borrow();
+                    let slide = latest.as_ref().unwrap();
+                    assert_eq!(slide.view_generation, generation);
+                    assert_eq!(slide.page, page);
+                }
+                assert!(owner.playback_tx.frames.borrow().is_none());
+                assert!(owner.state.remote_video.decoder.is_none());
+
+                let _finished = track.finish().unwrap();
+                let ended = owner.operation_rx.recv().await.unwrap();
+                owner.handle_operation_event(ended).await;
+                assert!(matches!(owner.state.media, MediaState::EndedView { .. }));
+                assert!(owner.playback_tx.slides.borrow().is_none());
+            }
+            owner
+                .handle_command(UserCommand::StopWatching { generation })
+                .await;
+            assert_eq!(owner.state.media, MediaState::Idle);
+            assert!(owner.view.task.is_none());
+            assert!(owner.playback_tx.slides.borrow().is_none());
+        }
+    })
+    .await
+    .expect("slide playback did not terminate");
+}
+
+#[tokio::test]
 async fn nearby_follows_the_same_catalog_id_while_an_h264_live_join_is_pending() {
     tokio::time::timeout(Duration::from_secs(10), async {
-        let mut owner = Supervisor::new(watch::channel(None).0, Default::default());
+        let mut owner = Supervisor::new(Default::default(), Default::default());
         owner.state.start_discovery();
         owner.state.local_peer_id = Some("local".into());
         let mut info = moq_net::broadcast::Info::new();
@@ -183,7 +264,7 @@ async fn nearby_follows_the_same_catalog_id_while_an_h264_live_join_is_pending()
         assert!(!idle.wanted_changed().await.unwrap());
         remap("a");
         while !idle.wanted_changed().await.unwrap() {}
-        assert!(owner.playback_tx.borrow().is_none());
+        assert!(owner.playback_tx.frames.borrow().is_none());
         remap("c");
         assert!(present(&mut owner, &mut next, decoder).await > decoder);
         assert!(!idle.wanted_changed().await.unwrap());
@@ -246,7 +327,7 @@ async fn exercise_view_endings() {
         )
         .with_stderr(false),
     );
-    let mut owner = Supervisor::new(watch::channel(None).0, Default::default());
+    let mut owner = Supervisor::new(Default::default(), Default::default());
     owner.state.start_discovery();
     owner.state.local_peer_id = Some("local".into());
     let mut previous = None;
@@ -336,7 +417,7 @@ async fn exercise_view_endings() {
                             let event = owner.operation_rx.recv().await.unwrap();
                             owner.handle_operation_event(event).await;
                         }
-                        assert!(owner.playback_tx.borrow().is_none());
+                        assert!(owner.playback_tx.frames.borrow().is_none());
                     }
                     catalog.finish().unwrap();
                 }
@@ -376,7 +457,7 @@ async fn exercise_view_endings() {
                 }
             }
             assert_eq!(owner.state.view_generation, generation);
-            assert!(owner.playback_tx.borrow().is_none());
+            assert!(owner.playback_tx.frames.borrow().is_none());
             assert!(owner.view.task.is_none() && owner.view.volume.is_none());
             diagnostics
                 .handle()
@@ -400,7 +481,7 @@ async fn exercise_view_endings() {
 
 #[tokio::test]
 async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
-    let mut owner = Supervisor::new(watch::channel(None).0, Default::default());
+    let mut owner = Supervisor::new(Default::default(), Default::default());
     owner.state.start_discovery();
     owner.state.local_peer_id = Some("local".into());
     let source = || {
@@ -471,7 +552,7 @@ async fn nearby_replacement_and_late_withdrawal_respect_the_selected_epoch() {
 
 #[tokio::test]
 async fn withdrawal_during_teardown_preserves_the_already_selected_catalog_eof() {
-    let mut owner = Supervisor::new(watch::channel(None).0, Default::default());
+    let mut owner = Supervisor::new(Default::default(), Default::default());
     owner.state.prepare_view(SCREEN);
     owner.state.finish_view().unwrap();
     let (cancel, mut late) = watch::channel(None);

@@ -91,11 +91,13 @@ impl MoqCastApp {
                     .inner_margin(egui::Margin::symmetric(metrics.inset, 0)),
             )
             .show(root, |ui| {
-                if matches!(self.page, Page::Nearby | Page::Relay) {
-                    let pages = [
-                        (Page::Nearby, self.text("附近设备", "Nearby")),
-                        (Page::Relay, "Relay"),
-                    ];
+                let pages = [
+                    (Page::Nearby, self.text("附近设备", "Nearby")),
+                    #[cfg(target_arch = "aarch64")]
+                    (Page::Slides, self.text("演示", "Slides")),
+                    (Page::Relay, "Relay"),
+                ];
+                if pages.iter().any(|(page, _)| *page == self.page) {
                     let settings = self.text("设置", "Settings");
                     if moqcast_ui::v2::home_header(ui, &mut self.page, &pages, settings) {
                         self.settings_open = !self.settings_open;
@@ -269,6 +271,34 @@ impl MoqCastApp {
                             self.s2_watch_empty(ui, snapshot);
                         }
                         Page::Relay => self.relay_page(ui, snapshot),
+                        #[cfg(target_arch = "aarch64")]
+                        Page::Slides => {
+                            if snapshot.media_owner == Some(MediaOwner::Share)
+                                && !snapshot.presenting
+                                && has_active_media(snapshot)
+                            {
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(self.text(
+                                        "请先停止屏幕共享，再预览 PDF。",
+                                        "Stop screen sharing before previewing a PDF.",
+                                    ));
+                                });
+                            } else {
+                                let blocked = self.settings_open
+                                    || self.confirm_turn_off_nearby
+                                    || self.detail_peer.is_some();
+                                ui.add_enabled_ui(!blocked, |ui| {
+                                    self.slides.nearby(
+                                        ui,
+                                        self.locale,
+                                        snapshot,
+                                        &self.runtime,
+                                        &mut self.command_error,
+                                    );
+                                });
+                                self.slides.show(ui, self.locale, blocked);
+                            }
+                        }
                         Page::Nearby => {}
                     }
                 }

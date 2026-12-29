@@ -31,6 +31,10 @@ type IntentSnapshot = AppSnapshot;
 use crate::runtime::Generation as RelayGeneration;
 mod player;
 mod relay;
+#[cfg(target_arch = "aarch64")]
+mod slides;
+#[cfg(target_arch = "aarch64")]
+pub(crate) use slides::SlideSnapshot;
 mod system_lifecycle;
 mod video;
 mod view;
@@ -54,6 +58,8 @@ const STORAGE_DEVELOPER_MODE: &str = "moqcast.macos.developer-mode";
 enum Page {
     #[default]
     Nearby,
+    #[cfg(target_arch = "aarch64")]
+    Slides,
     Relay,
     ScreenShare,
     RelayShare,
@@ -111,6 +117,10 @@ impl Locale {
 
 pub(crate) struct MoqCastApp {
     page: Page,
+    #[cfg(target_arch = "aarch64")]
+    slides: slides::Presenter,
+    #[cfg(target_arch = "aarch64")]
+    slide_view: crate::slide_watch::View,
     format: media_diagnostics::FormatDraft,
     relay_ui: relay::Ui,
     locale: Locale,
@@ -179,6 +189,10 @@ impl MoqCastApp {
         };
         Ok(Self {
             page: Page::Nearby,
+            #[cfg(target_arch = "aarch64")]
+            slides: Default::default(),
+            #[cfg(target_arch = "aarch64")]
+            slide_view: Default::default(),
             format: media_diagnostics::FormatDraft::load(context),
             relay_ui: relay::Ui::from_storage(context.storage),
             locale,
@@ -353,6 +367,31 @@ impl MoqCastApp {
 
     fn watch_player(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
         self.s2_command_notice(ui);
+        #[cfg(target_arch = "aarch64")]
+        if let Some(pages) = &snapshot.slides
+            && snapshot.media.phase() == MediaPhase::Watching
+        {
+            use crate::slide_watch::Action;
+            let fullscreen = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+            if fullscreen && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            let page = pages.0.borrow().clone();
+            match self
+                .slide_view
+                .show(ui, &page, self.locale == Locale::Chinese)
+            {
+                Action::Stop => {
+                    self.command_error = !self.runtime.stop_watching(snapshot.media.generation())
+                }
+                Action::Fullscreen => ui
+                    .ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fullscreen)),
+                Action::None => {}
+            }
+            return;
+        }
         let picture = self.runtime.playback_frame();
         let choices = picture
             .as_ref()
@@ -502,6 +541,10 @@ impl eframe::App for MoqCastApp {
             DiscoveryPhase::Stopped | DiscoveryPhase::Failed
         ) {
             self.confirm_turn_off_nearby = false;
+        }
+        #[cfg(target_arch = "aarch64")]
+        if snapshot.slides.is_none() || snapshot.media.phase() != MediaPhase::Watching {
+            self.slide_view.release();
         }
         self.update_playback_texture(ui.ctx(), &snapshot);
         let player_active = self.page == Page::Watch && Self::player_active(&snapshot);

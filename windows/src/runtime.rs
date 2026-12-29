@@ -2055,6 +2055,13 @@ fn apply_view_event(
     event: ViewEvent,
 ) {
     match event {
+        ViewEvent::SlidesReady {
+            generation,
+            path,
+            pages,
+        } => {
+            snapshot.view.slides_ready(generation, &path, pages);
+        }
         ViewEvent::WaitingForVideo { generation } => {
             if snapshot.view.generation == generation && snapshot.view.phase == ViewPhase::Viewing {
                 snapshot.view.phase = ViewPhase::Preparing;

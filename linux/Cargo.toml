@@ -46,6 +46,7 @@ moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808
 moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
 moq-video = { path = "vendor/moq-video", default-features = false, features = ["capture", "nvidia", "openh264", "pipewire"] }
 pipewire = "0.10"
+png = "=0.18.1"
 
 [dev-dependencies]
 kio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["runtime"] }

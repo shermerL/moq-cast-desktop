@@ -1491,6 +1491,7 @@ mod tests {
                 playback_high_water_timestamp_us: None,
                 viewport_fullscreen: false,
                 player: LivePlayer::default(),
+                slide_view: Default::default(),
             },
             commands,
         )

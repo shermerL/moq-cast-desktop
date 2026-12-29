@@ -265,6 +265,19 @@ impl MoqCastApp {
     }
 
     fn watch(&mut self, ui: &mut egui::Ui, snapshot: &AppSnapshot) {
+        let slide = self.runtime.slide(snapshot);
+        self.player
+            .sync_slides(slide.as_ref().map(|_| snapshot.view_generation));
+        if let Some(page) = slide {
+            if let Some(player::PlayerAction::StopWatching) =
+                self.player.show_slide(ui, self.locale, &page)
+            {
+                self.send(UserCommand::StopWatching {
+                    generation: snapshot.view_generation,
+                });
+            }
+            return;
+        }
         #[cfg(target_os = "linux")]
         let picture = self.runtime.playback_frame();
         #[cfg(target_os = "linux")]
@@ -369,6 +382,9 @@ impl eframe::App for MoqCastApp {
                     | MediaState::PreparingView { .. }
                     | MediaState::StoppingView { .. }
             );
+        if !player_visible {
+            self.player.sync_slides(None);
+        }
         let fullscreen =
             self.player.reconcile_fullscreen(&context, player_visible) && player_visible;
         if fullscreen {

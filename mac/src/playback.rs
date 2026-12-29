@@ -34,7 +34,25 @@ pub(crate) struct Frame {
     pub(crate) presentation_error: Option<watch::Sender<Option<String>>>,
 }
 
+#[cfg(all(feature = "app", target_arch = "aarch64"))]
+#[derive(Clone, Debug)]
+pub(crate) struct SlidePages(pub(crate) watch::Receiver<Arc<crate::slide_watch::Page>>);
+
+#[cfg(all(feature = "app", target_arch = "aarch64"))]
+impl PartialEq for SlidePages {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+#[cfg(all(feature = "app", target_arch = "aarch64"))]
+impl Eq for SlidePages {}
+
 pub(crate) enum Event {
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    SlidesReady {
+        generation: u64,
+        pages: SlidePages,
+    },
     Started {
         generation: u64,
         decoder: String,
@@ -669,6 +687,25 @@ async fn run_inner(
         result = catalog.next() => result?
             .ok_or_else(|| anyhow::anyhow!("remote screen catalog ended before the first playable video frame"))?,
     };
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    if matches!(watch.source, WatchSource::Nearby) && crate::slide_reader::is_presentation(&first) {
+        return tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel) => Ok(PlaybackExit::Interrupted),
+            result = async {
+                let mut reader = crate::slide_reader::Reader::open(&broadcast).await?;
+                let first = reader.next().await?.ok_or_else(|| anyhow::anyhow!("Presentation ended before the first page"))?;
+                let (latest,pages) = watch::channel(first);
+                events.send(Event::SlidesReady {generation, pages:SlidePages(pages)})
+                    .await.map_err(|_|anyhow::anyhow!("Playback receiver closed"))?;
+                while let Some(page)=reader.next().await? {
+                    latest.send_replace(page);
+                    wake();
+                }
+                Ok(PlaybackExit::CatalogEnded)
+            } => result,
+        };
+    }
     let mut latest = first;
     let mut excluded_tracks = video_tracks::Exclusions::new();
     let mut reselect = false;

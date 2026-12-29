@@ -22,6 +22,20 @@ app = [
     "moq-video/render",
     "dep:moqcast-ui",
     "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
+    "objc2-core-foundation/objc2",
+    "objc2-foundation/NSData",
+    "objc2-foundation/NSRange",
+    "objc2-foundation/objc2-core-foundation",
+    "objc2-core-graphics/CGAffineTransform",
+    "objc2-core-graphics/CGBitmapContext",
+    "objc2-core-graphics/CGColorSpace",
+    "objc2-core-graphics/CGContext",
+    "objc2-core-graphics/CGDataProvider",
+    "objc2-core-graphics/CGImage",
+    "objc2-core-graphics/CGPDFDocument",
+    "objc2-core-graphics/CGPDFPage",
+    "dep:png",
     "dep:rfd",
     "publish",
 ]
@@ -61,6 +75,7 @@ anyhow = "1"
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu"], optional = true }
 moqcast-diagnostics = { path = "../shared/diagnostics", optional = true }
 moqcast-ui = { path = "../shared/ui", optional = true }
+png = { version = "=0.18.1", optional = true }
 rfd = { version = "0.17.2", optional = true }
 thiserror = "2"
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "sync", "time"] }
@@ -78,6 +93,7 @@ moq-tokio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b
 moq-video = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["openh264"], optional = true }
 objc2 = { version = "0.6.4", optional = true }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWorkspace"], optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFData", "CFCGTypes"], optional = true }
 objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["CGDirectDisplay", "CGWindow"], optional = true }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSArray", "NSError", "NSNotification", "NSOperation", "NSString", "block2"], optional = true }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["SCContentSharingPicker", "SCShareableContent", "SCStream"], optional = true }

@@ -9,6 +9,10 @@ pub(in crate::app) fn app() -> (MoqCastApp, impl FnMut() -> bool) {
     ));
     let app = MoqCastApp {
         page: Page::Nearby,
+        #[cfg(target_arch = "aarch64")]
+        slides: Default::default(),
+        #[cfg(target_arch = "aarch64")]
+        slide_view: Default::default(),
         format: Default::default(),
         relay_ui: relay::Ui::default(),
         locale: Locale::English,
@@ -2101,4 +2105,41 @@ fn sharing_a_valid_source_dispatches_immediately_in_either_mode() {
             );
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn slides_are_local_and_hidden_during_screen_sharing() {
+    let (mut app, mut commands) = app();
+    let ctx = egui::Context::default();
+    moqcast_ui::v2::install(&ctx);
+    let size = egui::vec2(680., 520.);
+    let mut state = snapshot(0);
+    let header = render(&ctx, &mut app, &state, size, vec![]);
+    let pos = painted(&header, "Slides").center();
+    for pressed in [true, false] {
+        render(
+            &ctx,
+            &mut app,
+            &state,
+            size,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert_eq!(app.page, Page::Slides);
+    let preview = render(&ctx, &mut app, &state, size, vec![]);
+    assert!(painted(&preview, "Open PDF").is_positive());
+    state.media_owner = Some(MediaOwner::Share);
+    state.media.begin(MediaPhase::Sharing);
+    let sharing = render(&ctx, &mut app, &state, size, vec![]);
+    assert!(painted(&sharing, "Stop screen sharing before previewing a PDF.").is_positive());
+    assert!(!commands());
 }

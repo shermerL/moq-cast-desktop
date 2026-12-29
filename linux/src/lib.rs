@@ -44,6 +44,13 @@ mod relay;
 #[path = "../../shared/connection-bandwidth.rs"]
 mod bandwidth;
 
+#[cfg(target_os = "linux")]
+#[path = "../../shared/slide-reader.rs"]
+mod slide_reader;
+
+#[path = "../../shared/slide-watch.rs"]
+mod slide_watch;
+
 #[path = "../../shared/watch-session.rs"]
 mod watch_session;
 

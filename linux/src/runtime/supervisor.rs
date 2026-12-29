@@ -22,7 +22,7 @@ use crate::publish::session::{Failure as PublishFailure, Options as PublishOptio
 use crate::publish::source::{self, CaptureSource, SourceCatalog};
 use crate::relay::{self, MediaRoute};
 
-use super::PlaybackFrame;
+use super::PlaybackOutput;
 
 const EVENT_CAPACITY: usize = 64;
 const DISCOVERY_RETRY_LIMIT: u8 = 5;
@@ -562,7 +562,7 @@ struct Supervisor {
     publish: PublishResources,
     view: ViewResources,
     source_refresh: Option<JoinHandle<()>>,
-    playback_tx: watch::Sender<Option<Arc<PlaybackFrame>>>,
+    playback_tx: PlaybackOutput,
     stats: PlaybackStats,
     service_tx: mpsc::Sender<service::Event>,
     service_rx: mpsc::Receiver<service::Event>,
@@ -571,7 +571,7 @@ struct Supervisor {
 }
 
 impl Supervisor {
-    fn new(playback_tx: watch::Sender<Option<Arc<PlaybackFrame>>>, stats: PlaybackStats) -> Self {
+    fn new(playback_tx: PlaybackOutput, stats: PlaybackStats) -> Self {
         let (service_tx, service_rx) = mpsc::channel(EVENT_CAPACITY);
         let (operation_tx, operation_rx) = mpsc::channel(EVENT_CAPACITY);
         Self {
@@ -980,7 +980,7 @@ impl Supervisor {
         self.state.inbound_session_count = 0;
         self.state.local_peer_id = None;
         if !relay_active {
-            self.playback_tx.send_replace(None);
+            self.playback_tx.clear();
             self.state.media = MediaState::Idle;
             self.state.remote_audio = RemoteAudioSnapshot::default();
             self.state.remote_video = RemoteVideoSnapshot::default();
@@ -1385,13 +1385,13 @@ impl Supervisor {
 
         self.state.view_generation = generation;
         let events = self.operation_tx.clone();
-        let frames = self.playback_tx.clone();
+        let output = self.playback_tx.clone();
         let (cancel, cancelled) = watch::channel(None);
         let (volume, volume_rx) = watch::channel(DEFAULT_PLAYER_VOLUME_PERCENT);
         self.view.cancel = Some(cancel);
         self.view.volume = Some(volume);
         self.view.task = Some(tokio::spawn(run_view(
-            session, path, broadcast, cancelled, events, frames, volume_rx,
+            session, path, broadcast, cancelled, events, output, volume_rx,
         )));
         LoopAction::Changed
     }
@@ -1399,7 +1399,7 @@ impl Supervisor {
     async fn withdrawn_view(&mut self) {
         self.relay.cancel_request();
         let result = self.view.stop_as(WatchStop::Withdrawn).await;
-        self.playback_tx.send_replace(None);
+        self.playback_tx.clear();
         match result {
             Ok(stop) => self
                 .state
@@ -1424,7 +1424,7 @@ impl Supervisor {
             return LoopAction::Changed;
         }
         let result = self.view.stop_as(reason).await;
-        self.playback_tx.send_replace(None);
+        self.playback_tx.clear();
         self.state
             .finish_stop_view()
             .expect("remote playback was stopping");
@@ -1835,7 +1835,7 @@ impl Supervisor {
                 }
                 self.view.volume = None;
                 self.view.cancel = None;
-                self.playback_tx.send_replace(None);
+                self.playback_tx.clear();
                 match result {
                     Ok(()) => self
                         .state
@@ -2134,7 +2134,7 @@ fn reset_outbound_for(update: PeerUpdate, active: bool) -> bool {
 pub(super) async fn run(
     commands: mpsc::Receiver<UserCommand>,
     snapshots: watch::Sender<Arc<AppSnapshot>>,
-    playback: watch::Sender<Option<Arc<PlaybackFrame>>>,
+    playback: PlaybackOutput,
     stats: PlaybackStats,
 ) {
     Supervisor::new(playback, stats)
@@ -2225,7 +2225,7 @@ async fn run_view(
     broadcast: moq_net::broadcast::Consumer,
     mut cancelled: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<OperationEvent>,
-    frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
+    output: PlaybackOutput,
     volume: watch::Receiver<u8>,
 ) -> Result<Option<WatchStop>, String> {
     let generation = session.media.generation();
@@ -2238,7 +2238,7 @@ async fn run_view(
             broadcast,
             cancelled.clone(),
             playback_tx,
-            frames,
+            output,
             volume,
         );
         tokio::pin!(playback);
@@ -2351,7 +2351,7 @@ async fn run_view(
     _broadcast: moq_net::broadcast::Consumer,
     _cancelled: watch::Receiver<Option<WatchStop>>,
     events: mpsc::Sender<OperationEvent>,
-    _frames: watch::Sender<Option<Arc<PlaybackFrame>>>,
+    _output: PlaybackOutput,
     _volume: watch::Receiver<u8>,
 ) -> Result<Option<WatchStop>, String> {
     let generation = session.stats.generation();
@@ -2409,8 +2409,7 @@ mod tests {
     };
 
     fn supervisor() -> Supervisor {
-        let (frames, _) = watch::channel(None);
-        let mut supervisor = Supervisor::new(frames, Default::default());
+        let mut supervisor = Supervisor::new(Default::default(), Default::default());
         supervisor.origins = Some(super::Origins::new(supervisor.operation_tx.clone()));
         supervisor
     }
@@ -2634,8 +2633,7 @@ mod tests {
 
     #[tokio::test]
     async fn removed_inbound_preserves_retired_cleanup_errors() {
-        let (frames, _) = watch::channel(None);
-        let mut supervisor = Supervisor::new(frames, Default::default());
+        let mut supervisor = Supervisor::new(Default::default(), Default::default());
         let task = tokio::spawn(async {
             panic!("retired inbound panic");
         });
@@ -2661,8 +2659,7 @@ mod tests {
         };
         moq_tokio::crypto::install_default();
         for late in [false, true] {
-            let (frames, _) = watch::channel(None);
-            let mut supervisor = Supervisor::new(frames, Default::default());
+            let mut supervisor = Supervisor::new(Default::default(), Default::default());
             let (addr, pin, server) = crate::relay::test_server::listen().await;
             let mut config = moq_tokio::connect::Config::default();
             config.tls.fingerprint = vec![pin];
@@ -2706,8 +2703,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_reports_retired_task_failures() {
-        let (frames, _) = watch::channel(None);
-        let mut supervisor = Supervisor::new(frames, Default::default());
+        let mut supervisor = Supervisor::new(Default::default(), Default::default());
         let task = tokio::spawn(async {
             panic!("retired dial panic");
         });
@@ -2762,8 +2758,7 @@ mod tests {
             }
         }
         for discovery in [true, false] {
-            let (frames, _) = watch::channel(None);
-            let mut supervisor = Supervisor::new(frames, Default::default());
+            let mut supervisor = Supervisor::new(Default::default(), Default::default());
             let released = Arc::new(AtomicBool::new(false));
             let guard = Released(released.clone());
             let (ready, started) = tokio::sync::oneshot::channel();
@@ -3053,8 +3048,7 @@ mod tests {
 
     #[tokio::test]
     async fn source_refresh_is_rejected_while_media_is_active() {
-        let (playback, _) = watch::channel(None);
-        let mut supervisor = Supervisor::new(playback, Default::default());
+        let mut supervisor = Supervisor::new(Default::default(), Default::default());
         supervisor.state.media = MediaState::Publishing;
         assert!(matches!(
             supervisor.refresh_sources(),
@@ -3073,8 +3067,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_source_refresh_cannot_leave_a_stale_catalog_usable() {
-        let (playback, _) = watch::channel(None);
-        let mut supervisor = Supervisor::new(playback, Default::default());
+        let mut supervisor = Supervisor::new(Default::default(), Default::default());
         supervisor.state.sources = super::SourceCatalog::Loading;
         supervisor
             .handle_operation_event(OperationEvent::CaptureSourcesLoaded(Err(

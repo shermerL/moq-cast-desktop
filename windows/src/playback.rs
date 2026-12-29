@@ -1,4 +1,4 @@
-//! Remote screen playback lifecycle and decoded-frame delivery.
+//! Remote screen playback lifecycle and delivery of video frames or static pages.
 
 #[cfg(target_os = "windows")]
 #[path = "../../shared/video-tracks.rs"]
@@ -15,6 +15,7 @@ mod sync;
 use std::future::Future;
 use std::sync::Arc;
 
+use crate::slide_watch::Page;
 use crate::watch_session::WatchStop;
 use tokio::sync::{mpsc, watch};
 
@@ -67,11 +68,31 @@ pub(crate) struct ViewAudioSnapshot {
     pub(crate) last_error: Option<String>,
 }
 
+// Only the first page changes the runtime snapshot. Flips replace the current
+// page without putting decoded images into the playback event queue.
+#[derive(Clone, Debug)]
+pub(crate) struct SlidePages(watch::Receiver<Arc<Page>>);
+
+impl SlidePages {
+    pub(crate) fn current(&self) -> Arc<Page> {
+        self.0.borrow().clone()
+    }
+}
+
+impl PartialEq for SlidePages {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+}
+
+impl Eq for SlidePages {}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ViewSnapshot {
     pub(crate) generation: u64,
     pub(crate) phase: ViewPhase,
     pub(crate) path: Option<String>,
+    pub(crate) slides: Option<SlidePages>,
     pub(crate) decoder: Option<String>,
     pub(crate) video_codec: Option<String>,
     pub(crate) width: Option<u32>,
@@ -98,6 +119,18 @@ impl ViewSnapshot {
         };
         self.last_error = None;
         Some(self.generation)
+    }
+
+    pub(crate) fn slides_ready(&mut self, generation: u64, path: &str, pages: SlidePages) {
+        if generation != self.generation
+            || self.path.as_deref() != Some(path)
+            || self.phase != ViewPhase::Preparing
+        {
+            return;
+        }
+        self.phase = ViewPhase::Viewing;
+        self.slides = Some(pages);
+        self.audio.phase = ViewAudioPhase::NotPublished;
     }
 
     pub(crate) fn decoder_ready(
@@ -144,6 +177,7 @@ impl ViewSnapshot {
             return None;
         }
         self.phase = ViewPhase::Stopping;
+        self.slides = None;
         Some(self.generation)
     }
 
@@ -178,6 +212,7 @@ impl ViewSnapshot {
 
     fn reset(&mut self, phase: ViewPhase, error: Option<String>) {
         self.phase = phase;
+        self.slides = None;
         if phase == ViewPhase::Idle {
             self.path = None;
         }
@@ -214,6 +249,11 @@ pub(crate) struct PlaybackFrame {
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) enum ViewEvent {
+    SlidesReady {
+        generation: u64,
+        path: String,
+        pages: SlidePages,
+    },
     WaitingForVideo {
         generation: u64,
     },
@@ -673,6 +713,33 @@ async fn send_unless_cancelled<T: Send>(
 }
 
 #[cfg(target_os = "windows")]
+async fn read_slides(
+    broadcast: &moq_net::broadcast::Consumer,
+    generation: u64,
+    path: String,
+    events: &mpsc::Sender<ViewEvent>,
+) -> anyhow::Result<()> {
+    let mut reader = crate::slide_reader::Reader::open(broadcast).await?;
+    let first = reader
+        .next()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("remote presentation ended before the first page"))?;
+    let (pages, current) = watch::channel(first);
+    events
+        .send(ViewEvent::SlidesReady {
+            generation,
+            path,
+            pages: SlidePages(current),
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("playback event receiver closed unexpectedly"))?;
+    while let Some(page) = reader.next().await? {
+        pages.send_replace(page);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) async fn run(
     watch: crate::watch_session::WatchSession,
     path: String,
@@ -702,6 +769,15 @@ pub(crate) async fn run(
         };
         let mut excluded_tracks = video_tracks::Exclusions::new();
         let mut selection = loop {
+            if matches!(watch.source, moqcast_diagnostics::media::WatchSource::Nearby)
+                && crate::slide_reader::is_presentation(&current_catalog)
+            {
+                return tokio::select! {
+                    biased;
+                    reason = wait_for_cancel(&mut cancel) => reason.map(Some),
+                    result = read_slides(&broadcast, generation, path, &events) => result.map(|()| None),
+                };
+            }
             if let Some(selected) = Selection::from_catalog(&current_catalog, &excluded_tracks, false, None)? {
                 break selected;
             }
@@ -1613,6 +1689,43 @@ mod tests {
             .expect("terminal notification remained blocked");
 
         assert_eq!(sent.unwrap(), Some(WatchStop::User));
+    }
+
+    #[test]
+    fn slide_view_tracks_only_the_latest_page_of_the_current_watch() {
+        let mut view = ViewSnapshot::default();
+        let path = "moqcast.screen/peer-a";
+        let generation = view.begin(path).unwrap();
+        let (pages, current) = watch::channel(Page::fixture());
+        let slides = SlidePages(current);
+        view.slides_ready(generation, "moqcast.screen/peer-b", slides.clone());
+        view.slides_ready(generation + 1, path, slides.clone());
+        assert_eq!(view.phase, ViewPhase::Preparing);
+        assert!(view.slides.is_none());
+
+        view.slides_ready(generation, path, slides.clone());
+        assert_eq!(view.phase, ViewPhase::Viewing);
+        assert_eq!(view.audio.phase, ViewAudioPhase::NotPublished);
+        assert!(view.decoder.is_none() && view.video_codec.is_none());
+        let snapshot = view.clone();
+        let skipped = Page::fixture();
+        pages.send_replace(skipped.clone());
+        let last = Page::fixture();
+        pages.send_replace(last.clone());
+        assert_eq!(Arc::strong_count(&skipped), 1);
+        assert!(Arc::ptr_eq(&snapshot.slides.unwrap().current(), &last));
+
+        assert_eq!(view.begin_stop(), Some(generation));
+        view.slides_ready(generation, path, slides.clone());
+        assert!(view.slides.is_none());
+        assert!(view.stopped(generation));
+        let next = view.begin(path).unwrap();
+        view.slides_ready(generation, path, slides);
+        assert!(view.slides.is_none());
+        let (_, current) = watch::channel(Page::fixture());
+        view.slides_ready(next, path, SlidePages(current));
+        assert!(view.ended(next, Ok(())));
+        assert!(view.slides.is_none());
     }
 
     #[test]

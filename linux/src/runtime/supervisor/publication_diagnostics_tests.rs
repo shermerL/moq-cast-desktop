@@ -58,7 +58,7 @@ async fn exercise_publication_completion() {
         ("completed.zip", false, None),
         ("publication-error.zip", false, Some("capture failed")),
     ] {
-        let mut supervisor = Supervisor::new(watch::channel(None).0, Default::default());
+        let mut supervisor = Supervisor::new(Default::default(), Default::default());
         supervisor.state.media = MediaState::Publishing;
         let generation = supervisor.publish.advance();
         let (cancel, mut cancelled) = watch::channel(false);
@@ -142,7 +142,7 @@ async fn exercise_watch_reopen() {
         .with_stderr(false),
     );
     let stats = PlaybackStats::default();
-    let mut supervisor = Supervisor::new(watch::channel(None).0, stats.clone());
+    let mut supervisor = Supervisor::new(Default::default(), stats.clone());
     supervisor.state.start_discovery();
     supervisor.state.local_peer_id = Some("local".into());
     let path = "moqcast.screen/peer";

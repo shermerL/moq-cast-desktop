@@ -3208,6 +3208,7 @@ dependencies = [
  "moqcast-lan-state",
  "moqcast-playback-stats",
  "moqcast-ui",
+ "png",
  "rfd",
  "rind",
  "rubato",

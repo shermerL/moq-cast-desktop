@@ -60,6 +60,12 @@ mod watch_session;
 mod app;
 #[cfg(any(feature = "app", test))]
 mod build_info;
+#[cfg(all(feature = "app", target_arch = "aarch64"))]
+#[path = "../../shared/slide-reader.rs"]
+mod slide_reader;
+#[cfg(all(feature = "app", target_arch = "aarch64"))]
+#[path = "../../shared/slide-watch.rs"]
+mod slide_watch;
 #[cfg(feature = "watch")]
 #[path = "../../shared/video-format.rs"]
 mod video_format;

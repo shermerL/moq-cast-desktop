@@ -140,6 +140,10 @@ pub(crate) struct AppSnapshot {
     pub(crate) media_peer: Option<String>,
     pub(crate) media_path: Option<String>,
     pub(crate) media_owner: Option<MediaOwner>,
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    pub(crate) presenting: bool,
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    pub(crate) slides: Option<playback::SlidePages>,
     pub(crate) share_selection: Option<ShareSelection>,
     pub(crate) failed_encoder: Option<crate::video_format::FailedEncoder>,
     pub(crate) share_system_audio: bool,
@@ -174,6 +178,10 @@ impl Default for AppSnapshot {
             media_peer: None,
             media_path: None,
             media_owner: None,
+            #[cfg(all(feature = "app", target_arch = "aarch64"))]
+            presenting: false,
+            #[cfg(all(feature = "app", target_arch = "aarch64"))]
+            slides: None,
             share_selection: None,
             failed_encoder: None,
             share_system_audio: false,
@@ -295,6 +303,10 @@ impl AppSnapshot {
             Err(_) => MediaPhase::Failed,
         };
         self.media.apply(generation, phase);
+        #[cfg(all(feature = "app", target_arch = "aarch64"))]
+        {
+            self.slides = None;
+        }
         self.media_decoder = None;
         self.media_video_codec = None;
         self.media_width = None;
@@ -387,6 +399,15 @@ impl AppSnapshot {
             return None;
         }
         let selection = self.share_selection.clone()?;
+        let generation = self.begin_publication(self.share_system_audio);
+        Some(ShareStart {
+            generation,
+            selection,
+            system_audio: self.share_system_audio,
+        })
+    }
+
+    fn begin_publication(&mut self, system_audio: bool) -> Generation {
         let generation = self.media.begin(MediaPhase::PreparingShare);
         self.failed_encoder = None;
         self.media_owner = Some(MediaOwner::Share);
@@ -398,17 +419,13 @@ impl AppSnapshot {
         self.media_width = None;
         self.media_height = None;
         self.media_error = None;
-        self.share_audio = if self.share_system_audio {
+        self.share_audio = if system_audio {
             ShareAudioPhase::Preparing
         } else {
             ShareAudioPhase::Off
         };
         self.share_audio_error = None;
-        Some(ShareStart {
-            generation,
-            selection,
-            system_audio: self.share_system_audio,
-        })
+        generation
     }
 
     fn publication_announced(
@@ -518,6 +535,11 @@ impl AppSnapshot {
     }
 
     fn clear_media_fields(&mut self, error: Option<String>) {
+        #[cfg(all(feature = "app", target_arch = "aarch64"))]
+        {
+            self.presenting = false;
+            self.slides = None;
+        }
         self.media_owner = None;
         self.media_peer = None;
         self.media_path = None;
@@ -542,7 +564,6 @@ struct ShareStart {
     system_audio: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RuntimeCommand {
     ConnectRelay(relay::Config),
     DisconnectRelay(Generation),
@@ -559,6 +580,8 @@ pub(crate) enum RuntimeCommand {
     StopWatching(Generation),
     SelectShareSource(ShareSelection),
     SetShareSystemAudio(bool),
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    StartSlides(watch::Receiver<crate::app::SlideSnapshot>),
     StartSharing(crate::video_format::ShareVideo),
     StartRelayShare {
         connection: Generation,
@@ -755,6 +778,13 @@ impl RuntimeOwner {
             .is_ok()
     }
 
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    pub(crate) fn start_slides(&self, pages: watch::Receiver<crate::app::SlideSnapshot>) -> bool {
+        self.commands
+            .try_send(RuntimeCommand::StartSlides(pages))
+            .is_ok()
+    }
+
     pub(crate) fn start_sharing(&self, video: crate::video_format::ShareVideo) -> bool {
         self.commands
             .try_send(RuntimeCommand::StartSharing(video))
@@ -912,7 +942,7 @@ async fn run(
             RuntimeInput::Command(Some(
                 command @ (RuntimeCommand::StopNetwork | RuntimeCommand::RestartNetwork),
             )) => {
-                nearby_enabled = command == RuntimeCommand::RestartNetwork;
+                nearby_enabled = matches!(command, RuntimeCommand::RestartNetwork);
                 drop(starting.take());
                 snapshot.nearby_stopping = true;
                 publish_snapshot(&snapshot_tx, &snapshot, &wake);
@@ -1223,6 +1253,22 @@ async fn run(
             }
             RuntimeInput::Command(Some(RuntimeCommand::SetShareSystemAudio(enabled))) => {
                 snapshot.set_share_system_audio(enabled);
+            }
+            #[cfg(all(feature = "app", target_arch = "aarch64"))]
+            RuntimeInput::Command(Some(RuntimeCommand::StartSlides(pages))) => {
+                if let Some(services) = &services
+                    && snapshot.access().publish()
+                    && pages.has_changed().is_ok()
+                {
+                    let generation = snapshot.begin_publication(false);
+                    snapshot.presenting = true;
+                    publication.start_slides(
+                        generation.value(),
+                        services.publish_origin(),
+                        services.local_peer_id().to_owned(),
+                        pages,
+                    );
+                }
             }
             RuntimeInput::Command(Some(RuntimeCommand::StartSharing(video))) => {
                 if let Some(services) = &services {
@@ -1661,6 +1707,18 @@ fn apply_playback_event(
     event: PlaybackEvent,
 ) {
     match event {
+        #[cfg(all(feature = "app", target_arch = "aarch64"))]
+        PlaybackEvent::SlidesReady { generation, pages } => {
+            if snapshot.media_owner == Some(MediaOwner::Watch)
+                && snapshot.media_source == MediaSource::Nearby
+                && snapshot.media.phase() == MediaPhase::PreparingWatch
+                && snapshot
+                    .media
+                    .apply(Generation(generation), MediaPhase::Watching)
+            {
+                snapshot.slides = Some(pages);
+            }
+        }
         PlaybackEvent::Started {
             generation,
             decoder,
@@ -3060,6 +3118,28 @@ mod tests {
             },
         );
         assert!(!snapshot.can_watch("passive-peer", &path));
+    }
+
+    #[cfg(all(feature = "app", target_arch = "aarch64"))]
+    #[test]
+    fn slide_channel_is_scoped_to_one_nearby_view() {
+        let mut state = AppSnapshot::default();
+        let (frames, _) = watch::channel(None);
+        let first = state.begin_watch("peer", "moqcast.screen/peer").unwrap();
+        let stopping = state.begin_stop_watch().unwrap();
+        assert!(state.finish_stop_media(stopping));
+        let second = state.begin_watch("peer", "moqcast.screen/peer").unwrap();
+        let ready = |g: Generation| PlaybackEvent::SlidesReady {
+            generation: g.value(),
+            pages: playback::SlidePages(watch::channel(crate::slide_watch::Page::fixture()).1),
+        };
+        apply_playback_event(&mut state, &frames, ready(first));
+        assert!(state.slides.is_none());
+        apply_playback_event(&mut state, &frames, ready(second));
+        assert_eq!(state.media.phase(), MediaPhase::Watching);
+        assert!(state.slides.is_some());
+        assert!(state.playback_ended(second, Ok(WatchEnd::CatalogEnded)));
+        assert!(state.slides.is_none());
     }
 
     #[test]

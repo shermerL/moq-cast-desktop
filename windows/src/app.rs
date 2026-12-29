@@ -143,6 +143,7 @@ pub(crate) struct MoqCastApp {
     playback_high_water_timestamp_us: Option<u128>,
     viewport_fullscreen: bool,
     player: LivePlayer,
+    slide_view: crate::slide_watch::View,
 }
 
 impl MoqCastApp {
@@ -214,6 +215,7 @@ impl MoqCastApp {
             playback_high_water_timestamp_us: None,
             viewport_fullscreen: false,
             player: LivePlayer::default(),
+            slide_view: Default::default(),
         }
     }
 
@@ -250,6 +252,32 @@ impl MoqCastApp {
     }
 
     fn show_player(&mut self, ui: &mut egui::Ui) {
+        if let Some(slides) = &self.snapshot.view.slides {
+            use crate::slide_watch::Action;
+            if self.viewport_fullscreen
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            let page = slides.current();
+            match self
+                .slide_view
+                .show(ui, &page, self.locale == Locale::Chinese)
+            {
+                Action::Stop => {
+                    self.send(RuntimeCommand::StopWatching(self.snapshot.view.generation));
+                }
+                Action::Fullscreen => {
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                            !self.viewport_fullscreen,
+                        ));
+                }
+                Action::None => {}
+            }
+            return;
+        }
         #[cfg(target_os = "windows")]
         let picture = self.runtime.playback_frame();
         #[cfg(target_os = "windows")]
@@ -506,6 +534,9 @@ impl eframe::App for MoqCastApp {
                 inbound_sessions = next.inbound_sessions,
                 "Nearby UI snapshot changed"
             );
+        }
+        if self.snapshot.view.slides != next.view.slides {
+            self.slide_view.release();
         }
         self.snapshot = next;
         match self.snapshot.discovery {

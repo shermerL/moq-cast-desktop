@@ -116,10 +116,42 @@ pub(super) enum PlayerAction {
 pub(super) struct LivePlayer {
     pub(super) developer_mode: bool,
     fullscreen: FullscreenState,
+    slides: crate::slide_watch::View,
+    slide_generation: Option<u64>,
     pub(super) chrome: v2::WatchChrome,
 }
 
 impl LivePlayer {
+    pub(super) fn sync_slides(&mut self, generation: Option<u64>) {
+        if generation != self.slide_generation {
+            self.slides.release();
+            self.slide_generation = generation;
+        }
+    }
+
+    pub(super) fn show_slide(
+        &mut self,
+        ui: &mut egui::Ui,
+        locale: Locale,
+        page: &crate::slide_watch::Page,
+    ) -> Option<PlayerAction> {
+        use crate::slide_watch::Action;
+        let fullscreen = self.fullscreen.active();
+        let escape = fullscreen
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        match self.slides.show(ui, page, locale == Locale::Chinese) {
+            Action::Stop => return Some(PlayerAction::StopWatching),
+            Action::Fullscreen => ui
+                .ctx()
+                .send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen)),
+            Action::None if escape => ui
+                .ctx()
+                .send_viewport_cmd(ViewportCommand::Fullscreen(false)),
+            Action::None => {}
+        }
+        None
+    }
+
     pub(super) fn reconcile_fullscreen(&mut self, context: &egui::Context, viewing: bool) -> bool {
         let actual = context.input(|i| i.viewport().fullscreen.unwrap_or(false));
         if !actual || !viewing {
@@ -437,6 +469,52 @@ mod tests {
         state.sync(false);
         assert!(!state.active());
     }
+    #[test]
+    fn slide_fullscreen_exits_on_escape_and_releases_the_image_between_views() {
+        let ctx = egui::Context::default();
+        let mut player = LivePlayer::default();
+        let page = crate::slide_watch::Page::fixture();
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .fullscreen = Some(true);
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let output = ctx.run_ui(input, |ui| {
+            assert!(player.reconcile_fullscreen(ui.ctx(), true));
+            player.sync_slides(Some(7));
+            assert!(player.show_slide(ui, Locale::English, &page).is_none());
+        });
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::Fullscreen(false)))
+        );
+        let texture = output
+            .textures_delta
+            .set
+            .iter()
+            .find_map(|(&id, changes)| {
+                changes
+                    .iter()
+                    .any(|delta| delta.image.size() == page.size)
+                    .then_some(id)
+            })
+            .expect("the slide texture was uploaded");
+        output.drop_without_applying_deltas();
+        let cleared = ctx.run_ui(Default::default(), |_| player.sync_slides(None));
+        assert!(cleared.textures_delta.free.contains(&texture));
+        cleared.drop_without_applying_deltas();
+    }
+
     #[test]
     fn fullscreen_without_frames_stays_visible_then_live_hides_and_wakes() {
         let ctx = egui::Context::default();
