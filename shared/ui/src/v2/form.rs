@@ -158,8 +158,11 @@ fn segment_label(
     )
 }
 
-fn segment_width(galley: &egui::Galley) -> f32 {
-    (galley.size().x + 22.0).max(58.0)
+fn segment_width(ui: &Ui, label: &str) -> f32 {
+    // Keep the group centered when the selected label changes weight.
+    let normal = segment_label(ui, label, false, Color32::WHITE);
+    let active = segment_label(ui, label, true, Color32::WHITE);
+    (normal.size().x.max(active.size().x) + 22.0).max(58.0)
 }
 
 /// Home navigation between transports, with the same brand and settings as other pages.
@@ -183,9 +186,7 @@ pub fn home_header<T: Copy + Eq>(
         + 2.0 * tabs.len().saturating_sub(1) as f32
         + tabs
             .iter()
-            .map(|(value, label)| {
-                segment_width(&segment_label(ui, label, value == current, Color32::WHITE))
-            })
+            .map(|(_, label)| segment_width(ui, label))
             .sum::<f32>();
     let rect = egui::Rect::from_center_size(row.center(), egui::vec2(width, 40.0));
     ui.scope_builder(
@@ -214,7 +215,24 @@ pub fn segmented<T: Copy + Eq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
             ui.spacing_mut().interact_size.y = 32.0;
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 0.0);
             ui.horizontal(|ui| {
+                let sense = if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                // Resolve the click before painting any option, including earlier siblings.
+                let mut slots = Vec::with_capacity(options.len());
                 for &(option, label) in options {
+                    let width = segment_width(ui, label);
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), sense);
+                    if enabled && response.clicked() && *value != option {
+                        *value = option;
+                        changed = true;
+                    }
+                    slots.push((option, label, rect, response));
+                }
+
+                for (option, label, rect, response) in slots {
                     let selected = *value == option;
                     let text_color = if !enabled {
                         p.muted.gamma_multiply(0.6)
@@ -224,13 +242,6 @@ pub fn segmented<T: Copy + Eq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
                         p.muted
                     };
                     let galley = segment_label(ui, label, selected, text_color);
-                    let width = segment_width(&galley);
-                    let sense = if enabled {
-                        egui::Sense::click()
-                    } else {
-                        egui::Sense::hover()
-                    };
-                    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 32.0), sense);
                     let hovered = enabled && response.hovered();
                     if selected {
                         ui.painter().rect(
@@ -269,14 +280,8 @@ pub fn segmented<T: Copy + Eq>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]
                             label,
                         )
                     });
-                    let response = if enabled {
-                        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                    } else {
-                        response
-                    };
-                    if enabled && response.clicked() && !selected {
-                        *value = option;
-                        changed = true;
+                    if enabled {
+                        response.on_hover_cursor(egui::CursorIcon::PointingHand);
                     }
                 }
             });
@@ -751,6 +756,70 @@ mod tests {
                 assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text == "Invalid URL")));
                 output.textures_delta.clear();
             }
+        }
+    }
+
+    #[test]
+    fn home_tabs_paint_the_new_selection_on_release_without_moving_labels() {
+        let ctx = egui::Context::default();
+        crate::install_ui_font(&ctx, std::borrow::Cow::Borrowed(crate::NOTO_SANS_SC));
+        super::super::install(&ctx);
+        ctx.set_theme(egui::Theme::Light);
+        let tabs = [(0, "Nearby"), (1, "Relay")];
+        let draw = |current: &mut usize, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(720.0, 52.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                home_header(ui, current, &tabs, "Settings");
+            });
+            output.textures_delta.clear();
+            let centers = tabs.map(|(_, label)| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .expect("tab label")
+            });
+            let surface = Palette::new(false).surface;
+            for (index, center) in centers.iter().enumerate() {
+                let highlighted = output.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Rect(r)
+                        if r.fill == surface && r.rect.contains(*center) && r.rect.height() == 32.0)
+                });
+                assert_eq!(highlighted, index == *current, "tab {}", tabs[index].1);
+            }
+            centers
+        };
+
+        let mut current = 1;
+        let centers = draw(&mut current, vec![]);
+        for target in [0, 1] {
+            let pos = centers[target];
+            for pressed in [true, false] {
+                let events = vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ];
+                assert_eq!(draw(&mut current, events), centers);
+            }
+            assert_eq!(current, target);
+            assert_eq!(draw(&mut current, vec![]), centers);
         }
     }
 
