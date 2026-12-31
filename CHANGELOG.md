@@ -15,7 +15,7 @@ MoQCast Desktop v0.9.7 新增附近设备扫码邀请、视频格式兼容提示
 - **扫码邀请。** 在「附近」生成一次性二维码，同一局域网内的设备扫码并确认后即可加入。二维码有效期为 60 秒，每个二维码仅可使用一次。
 - **原始分辨率共享。** Mac 共享屏幕和窗口时默认使用原始分辨率，保留更多画面细节，也可选择 1080p 或 720p 上限。编码器无法启动时，将保留已选共享来源，方便调整视频格式或分辨率后重试。
 - **视频格式兼容提示。** 开始共享前，可以查看附近设备对所选视频格式的支持情况，帮助选择合适的编码格式。
-- **音视频码率统计。** 播放信息分别显示视频和音频的实际接收码率，便于了解当前传输情况。
+- **音视频码率统计。** 在『播放统计』中点击『开始采样』，即可分别查看视频和音频的实际接收码率。
 - **媒体健康诊断。** 开启开发者模式后，可以查看发送码率，以及编码、传输、解码和画面显示等环节的运行状态。
 - **附近设备优化。** 改善设备发现与连接体验，修复 Mac 和 Windows 上附近设备数量与实际列表不一致的问题。
 - **界面优化。** 修复切换选项时按钮和文字跳动、设置内容变化时弹窗位置偏移的问题。
@@ -37,7 +37,7 @@ MoQCast Desktop v0.9.7 introduces QR code invitations for nearby devices, video 
 - **QR code invitations.** Generate a single-use QR code in Nearby. Devices on the same local network can scan it and confirm to join. Each code expires after 60 seconds.
 - **Original resolution on Mac.** Screen and window sharing now uses the original resolution by default to preserve more detail. You can also choose a 1080p or 720p limit. If the encoder cannot start, MoQCast keeps your source selected so you can adjust the video format or resolution and try again.
 - **Video format compatibility.** Check whether nearby devices support your selected video format before sharing.
-- **Audio and video bitrates.** Playback information now shows incoming audio and video bitrates separately.
+- **Audio and video bitrates.** Select Start sampling in Playback statistics to see incoming video and audio bitrates separately.
 - **Media diagnostics.** Developer mode provides outgoing bitrate statistics and diagnostics for encoding, transport, decoding, and display.
 - **Nearby improvements.** Improved device discovery and connection handling. Fixed a mismatch between the Nearby device count and the device list on Mac and Windows.
 - **Interface improvements.** Fixed buttons and text shifting when switching options, and prevented the settings dialog from moving when its contents change.
