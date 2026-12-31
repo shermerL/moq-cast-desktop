@@ -4,6 +4,52 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.9.7 - 2026-12-31
+
+### 中文
+
+MoQCast Desktop v0.9.7 新增附近设备扫码邀请、视频格式兼容提示和音视频码率统计。Mac 支持原始分辨率共享，同时优化了附近设备发现和界面操作体验。
+
+#### 更新
+
+- **扫码邀请。** 在「附近」生成一次性二维码，同一局域网内的设备扫码并确认后即可加入。二维码有效期为 60 秒，每个二维码仅可使用一次。
+- **原始分辨率共享。** Mac 共享屏幕和窗口时默认使用原始分辨率，保留更多画面细节，也可选择 1080p 或 720p 上限。编码器无法启动时，将保留已选共享来源，方便调整视频格式或分辨率后重试。
+- **视频格式兼容提示。** 开始共享前，可以查看附近设备对所选视频格式的支持情况，帮助选择合适的编码格式。
+- **音视频码率统计。** 播放信息分别显示视频和音频的实际接收码率，便于了解当前传输情况。
+- **媒体健康诊断。** 开启开发者模式后，可以查看发送码率，以及编码、传输、解码和画面显示等环节的运行状态。
+- **附近设备优化。** 改善设备发现与连接体验，修复 Mac 和 Windows 上附近设备数量与实际列表不一致的问题。
+- **界面优化。** 修复切换选项时按钮和文字跳动、设置内容变化时弹窗位置偏移的问题。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
+
+### English
+
+MoQCast Desktop v0.9.7 introduces QR code invitations for nearby devices, video format compatibility hints, and separate audio and video bitrate statistics. Mac users can now share at the original resolution. This release also improves device discovery and interface stability.
+
+#### Changes
+
+- **QR code invitations.** Generate a single-use QR code in Nearby. Devices on the same local network can scan it and confirm to join. Each code expires after 60 seconds.
+- **Original resolution on Mac.** Screen and window sharing now uses the original resolution by default to preserve more detail. You can also choose a 1080p or 720p limit. If the encoder cannot start, MoQCast keeps your source selected so you can adjust the video format or resolution and try again.
+- **Video format compatibility.** Check whether nearby devices support your selected video format before sharing.
+- **Audio and video bitrates.** Playback information now shows incoming audio and video bitrates separately.
+- **Media diagnostics.** Developer mode provides outgoing bitrate statistics and diagnostics for encoding, transport, decoding, and display.
+- **Nearby improvements.** Improved device discovery and connection handling. Fixed a mismatch between the Nearby device count and the device list on Mac and Windows.
+- **Interface improvements.** Fixed buttons and text shifting when switching options, and prevented the settings dialog from moving when its contents change.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
+
 ## 0.9.6 - 2026-12-24
 
 ### 中文
