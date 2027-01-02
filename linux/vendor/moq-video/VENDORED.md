@@ -1,10 +1,10 @@
 # moq-video for MoQCast Desktop
 
 source_repository = `https://github.com/moq-dev/moq`
-source_revision = `e26c130011c5808ed6b64abc329400312426e4af`
+source_revision = `ce11c2e22a42e97e0fe05038c887615673b7225f`
 source_path = `rs/moq-video`
-downstream_reference_tree = `5ad257823a8a503d54e36b356b4c0b5bd5308e1b`
-previous_source_revision = `925010b252f860bf3687df4ee1f4cb73b60791eb`
+downstream_reference_tree = `6243d3989aecc8e9185b14dc733ff6e8665a19e1`
+previous_source_revision = `e26c130011c5808ed6b64abc329400312426e4af`
 
 The three desktop apps use this copy of `rs/moq-video` from the revision
 above. Desktop pins the other MoQ crates to that same commit. The path

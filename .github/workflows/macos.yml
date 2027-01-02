@@ -135,9 +135,9 @@ jobs:
         working-directory: .
         run: python3 .github/scripts/prepare-ci-moq-source.py mac/Cargo.lock
 
-      - name: Test VideoToolbox H.264 parameter sets
+      - name: Test VideoToolbox parameter sets
         working-directory: linux/vendor/moq-video
-        run: cargo test --locked --no-default-features --lib -- encode::backend::videotoolbox::tests::h264_
+        run: cargo test --locked --no-default-features --lib -- encode::backend::videotoolbox::tests::h264_ decode::backend::videotoolbox::test::kept_parameter_sets_release_their_access_unit
 
       # Real mDNS and LAN smoke tests require a local network and remain a Mac/device acceptance gate.
       - name: Run default-feature tests

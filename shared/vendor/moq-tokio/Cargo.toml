@@ -5,7 +5,7 @@ authors = ["Luke Curley"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.4"
+version = "0.22.6"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -56,17 +56,17 @@ http = "1"
 httparse = { version = "1.10" }
 humantime = { version = "2.3" }
 humantime-serde = { version = "1.1.1" }
-kio = { version = "0.7.3", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["async", "runtime"] }
-kongest = { version = "0.1.3", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af" }
+kio = { version = "0.7.4", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["async", "runtime"] }
+kongest = { version = "0.1.4", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f" }
 # The QUIC state machine `quic::driver` drives, on the shared rustls provider.
-kuic = { version = "0.1.4", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["_quiesce"] }
-kuic-sock = { version = "0.1.2", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af" }
+kuic = { version = "0.1.6", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["_quiesce"] }
+kuic-sock = { version = "0.1.3", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f" }
 mdns-sd = { version = "0.22", features = ["async"] }
 # The shared rustls provider, the process default (rind's when none is), re-exported as `crypto`,
 # and the TLS configs, re-exported as `tls`. Needs no moq-net.
-moq-crypto = { version = "0.22.1", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["provider", "tls"] }
-moq-net = { version = "0.22.4", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-qmux = { version = "0.8.4", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false }
+moq-crypto = { version = "0.22.2", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["provider", "tls"] }
+moq-net = { version = "0.22.6", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["_web", "async"] }
+qmux = { version = "0.8.6", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false }
 rand = { version = "0.10.1" }
 reqwest = { version = "0.13", default-features = false }
 rind = { version = "0.5.0", default-features = false }
@@ -88,7 +88,7 @@ tracing = { version = "0.1" }
 tracing-subscriber = { version = "0.3" }
 url = { version = "2", features = ["serde"] }
 usage-rs = { version = "7.3.0", features = ["config"] }
-web-transport-proto = { version = "0.7.0" }
+web-transport-proto = { version = "0.7.1" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 tracing-android = "0.2"
