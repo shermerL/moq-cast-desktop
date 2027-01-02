@@ -4,6 +4,44 @@
 
 This file documents notable changes to MoQCast Desktop.
 
+## 0.9.8 - 2027-01-02
+
+### 中文
+
+MoQCast Desktop v0.9.8 更新了 Windows、macOS 和 Linux 的音视频传输组件，并改进了 Mac 播放 H.264 和 H.265 视频时的内存管理。
+
+#### 更新
+
+- **恢复播放。** 重新读取视频时，传输层会根据请求允许的延迟选择起点。如果读取中的缓存失效，会重新请求所需数据。
+- **Mac 视频解码。** VideoToolbox 解码器保存解码参数后，可以释放提供这些参数的原始视频帧。
+- **组件版本。** `moq-net` 和 `moq-tokio` 升至 0.22.6，`hang` 升至 0.22.7，`moq-video`、`moq-audio` 和 `moq-mux` 升至 0.22.11。
+
+#### 下载与安装
+
+- **Windows** 提供 x64 ZIP。解压后保留同目录的 `licenses` 文件夹，运行 `moqcast-windows.exe`。屏幕和窗口采集需要 Windows 10 2004 或更新版本及受支持的图形设备。
+- **macOS** 提供 Universal 2 应用，支持 macOS 14.2 及以上的 Apple 芯片和 Intel Mac。解压后打开 MoQCast。应用采用 ad hoc 签名，未经 Apple 公证。首次打开可能需要手动允许，更新后可能需要重新授予屏幕录制权限。
+- **Linux** 提供 Ubuntu 22.04、Ubuntu 24.04、Debian 12 和 Debian 13 的 x86-64 AppImage。选择对应发行版，执行 `chmod +x "文件名.AppImage"` 后运行。共享系统声音需要 PipeWire。
+
+每个下载包均附同名的 SHA-256 校验文件。Windows 的校验值对应下载的 ZIP。
+
+### English
+
+MoQCast Desktop v0.9.8 updates media transport on Windows, macOS and Linux and improves memory management during H.264 and H.265 playback on Mac.
+
+#### Changes
+
+- **Resuming playback.** The transport selects a starting point based on the requested latency budget. If cached data expires during a read, the transport requests the data again.
+- **Video decoding on Mac.** The VideoToolbox decoder can release the source frame once it has copied the parameters needed for decoding.
+- **Component versions.** Updated `moq-net` and `moq-tokio` to 0.22.6, `hang` to 0.22.7, and `moq-video`, `moq-audio` and `moq-mux` to 0.22.11.
+
+#### Downloads and installation
+
+- **Windows** ships as an x64 ZIP. Extract it, keep the `licenses` folder next to `moqcast-windows.exe`, and run the executable. Screen and window capture require Windows 10 version 2004 or later and supported graphics hardware.
+- **macOS** ships as a Universal 2 app for Apple silicon and Intel Macs running macOS 14.2 or later. Extract the ZIP and open MoQCast. The app is ad hoc signed and has not been notarized by Apple. You may need to allow the first launch or grant screen recording permission again after an update.
+- **Linux** ships as x86-64 AppImages for Ubuntu 22.04, Ubuntu 24.04, Debian 12, and Debian 13. Choose the build for your distribution and run `chmod +x "filename.AppImage"` before launching it. System audio sharing requires PipeWire.
+
+Each download has a matching SHA-256 checksum file. On Windows, verify the downloaded ZIP.
+
 ## 0.9.7 - 2026-12-31
 
 ### 中文
