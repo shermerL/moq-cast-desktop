@@ -32,7 +32,7 @@
 - 一个本地 publish Origin 与独立 remote receive Origin。健康 session 不因 mDNS Lost 被拆除。
 - Nearby、Screen Share、播放器和 Settings；播放器支持音量、静音与播放信息。
 - Relay 独立页面支持手动连接、公告列表和单路观看，`moqt://` 与 `https://` 使用系统信任或手填 SHA-256 指纹。仅在可信测试网络使用 `http://`：未填指纹时每次通过明文 HTTP 获取指纹，填入后跳过获取。媒体使用加密 WebTransport，不回退到明文 WebSocket。
-- 固定 moq-dev/moq release revision `e26c130011c5808ed6b64abc329400312426e4af`，Cargo manifest、锁文件与构建来源一致。
+- 固定 moq-dev/moq release revision `ce11c2e22a42e97e0fe05038c887615673b7225f`，Cargo manifest、锁文件与构建来源一致。
 - 结构化且不含内部身份的普通日志，以及仅供应用内部消费的 typed snapshot。
 - macOS 14.2 deployment target、bundle ID `dev.moq.moqcast.macos` 和 ad hoc 签名 Universal 2 `.app` 打包。
 

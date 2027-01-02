@@ -28,8 +28,8 @@ moqcast-lan-state = { path = "../shared/lan-state" }
 anyhow = "1"
 eframe = { version = "0.36.1", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wayland", "wgpu", "x11"] }
 gethostname = "1.1.0"
-moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false }
+moq-net = { git = "https://github.com/moq-dev/moq.git", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-tokio = { git = "https://github.com/moq-dev/moq.git", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false }
 moqcast-diagnostics = { path = "../shared/diagnostics" }
 moqcast-playback-stats = { path = "../shared/playback-stats" }
 moqcast-ui = { path = "../shared/ui" }
@@ -41,14 +41,14 @@ tracing = "0.1"
 url = "2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-hang = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["playback"] }
-moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
+hang = { git = "https://github.com/moq-dev/moq.git", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-audio = { git = "https://github.com/moq-dev/moq.git", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["playback"] }
+moq-mux = { git = "https://github.com/moq-dev/moq.git", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
 moq-video = { path = "vendor/moq-video", default-features = false, features = ["capture", "nvidia", "openh264", "pipewire"] }
 pipewire = "0.10"
 
 [dev-dependencies]
-kio = { git = "https://github.com/moq-dev/moq.git", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["runtime"] }
+kio = { git = "https://github.com/moq-dev/moq.git", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["runtime"] }
 mdns-sd = "0.22"
 tempfile = "3.27.0"
 tokio = { version = "1.53.1", features = ["macros", "test-util"] }

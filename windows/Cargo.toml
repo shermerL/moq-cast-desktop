@@ -26,8 +26,8 @@ eframe = { version = "0.36.1", default-features = false, features = ["accesskit"
 moqcast-diagnostics = { path = "../shared/diagnostics" }
 moqcast-playback-stats = { path = "../shared/playback-stats" }
 moqcast-ui = { path = "../shared/ui" }
-moq-net = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-tokio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false }
+moq-net = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-tokio = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false }
 rfd = "0.17.2"
 rind = { version = "0.5.0", default-features = false }
 tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
@@ -36,10 +36,10 @@ tracing = "0.1"
 url = "2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-hang = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["playback"] }
-moq-mux = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-video = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["capture", "openh264"] }
+hang = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["playback"] }
+moq-mux = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["capture", "openh264"] }
 rubato = { version = "=5.1.0", default-features = false }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -61,13 +61,13 @@ scuffle-av1 = "0.1.4"
 
 # Run the device-free publication shutdown tests on developer hosts too.
 [target.'cfg(not(target_os = "windows"))'.dev-dependencies]
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false }
-moq-video = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["capture"] }
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false }
+moq-video = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["capture"] }
 
 [dev-dependencies]
 mdns-sd = "0.22"
-hang = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-mux = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
+hang = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-mux = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
 tempfile = "3.27.0"
 zip = { version = "8.6.0", default-features = false }
 toml_edit = { version = "0.25.13", default-features = false, features = ["parse"] }

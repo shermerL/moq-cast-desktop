@@ -5,7 +5,7 @@ authors = ["Luke Curley <kixelated@gmail.com>"]
 repository = "https://github.com/moq-dev/moq"
 license = "MIT OR Apache-2.0"
 
-version = "0.22.5"
+version = "0.22.11"
 edition = "2024"
 rust-version = "1.96"
 publish = false
@@ -131,10 +131,10 @@ bytes = { version = "1" }
 # Frame::resize; CUDA and macOS pixel-buffer frames resize on the GPU instead.
 fast_image_resize = "6"
 # Catalog types (VideoConfig / VideoCodec) the decode consumer reads.
-hang = { version = "0.22.4", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af" }
+hang = { version = "0.22.7", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f" }
 # Pure Rust still encoders for thumbnail tracks. No platform image libraries.
 jpeg-encoder = "0.7.1"
-kio = { version = "0.7.3", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", default-features = false, features = ["runtime"] }
+kio = { version = "0.7.4", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", default-features = false, features = ["runtime"] }
 # Reading the color space an H.264 SPS signals, to label decoded pictures
 # whose backend does not, and the SPS openh264's output order relabels.
 kodecs-h264 = { version = "0.5.0" }
@@ -142,8 +142,8 @@ kodecs-h265 = { version = "0.3.0" }
 # libvpx bindings for the `vpx` feature. The library itself comes from the build
 # host; see the feature above.
 libvpx-native-sys = { version = "5.0.17", optional = true }
-moq-mux = { version = "0.22.5", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["async"] }
-moq-net = { version = "0.22.4", git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af" }
+moq-mux = { version = "0.22.11", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["async"] }
+moq-net = { version = "0.22.6", git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f" }
 # Vendored, statically linked software H.264 fallback (no system dependency).
 # Hardware encoders are preferred, but an `openh264` build falls back when
 # none is usable (a GPU-less box, or a resolution a hardware encoder rejects).
@@ -342,14 +342,14 @@ ash = { version = "0.38" }
 # `poll!`, to cancel an `encode::Sink` request exactly where a `select!` would.
 futures = { version = "0.3" }
 # `Manual::install`, a clock the capture-loop tests move while the encoder thread works.
-kio = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af", features = ["manual"] }
+kio = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f", features = ["manual"] }
 # `clock_gettime`, so the GPU workload test can report CPU time next to wall
 # latency. std has no CPU clock and the dependency is optional at build time.
 libc = { version = "0.2" }
 # Driving `encode::Sink` from a plain test thread, the way an FFI caller does.
 pollster = { version = "1.0" }
 # Runs the portal handshake test in a child with the Flatpak's environment.
-test-env = { git = "https://github.com/moq-dev/moq", rev = "e26c130011c5808ed6b64abc329400312426e4af" }
+test-env = { git = "https://github.com/moq-dev/moq", rev = "ce11c2e22a42e97e0fe05038c887615673b7225f" }
 # `start_paused`, so the capture driver tests run on mocked time.
 tokio = { version = "1.48", features = ["rt-multi-thread", "test-util"] }
 tracing-test = { version = "0.2" }
